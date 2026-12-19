@@ -2,60 +2,53 @@
 """
 QTO HONDURAS — Cuantificación de obra, APU y presupuesto (HNL/USD)
 ==================================================================
-Aplicación local de un solo archivo. Sin dependencias externas.
-Se abre en SU PROPIA VENTANA (sin pestañas ni barra de direcciones)
-usando Edge/Chrome en modo aplicación, presente en Windows 10/11.
-Opcional: ventana nativa real si instala pywebview (ver abajo).
-Pensada para empaquetar como .EXE con PyInstaller.
+Aplicación local de un solo archivo. La interfaz se muestra dentro
+de una VENTANA NATIVA PROPIA (no una pestaña del navegador).
+
+Para la ventana necesita UNA de estas librerías (elija una):
+
+  Opción A (recomendada para .exe, la más estable con PyInstaller):
+      pip install PySide6
+  Opción B (más ligera, usa WebView2 de Windows):
+      pip install pywebview
+
+Si no hay ninguna instalada, la app avisa con un diálogo y NO abre
+una pestaña. Puede correr solo el servidor con --no-window.
 
 COMPILAR A .EXE (Windows):
     pip install pyinstaller
-    pyinstaller --onefile --name QTO-Honduras qto_honduras.py
-    (opcional sin consola:  --noconsole   |  icono: --icon app.ico)
-
-VENTANA:
-    Por defecto abre una ventana propia e independiente (modo app).
-    --tab        fuerza abrir en una pestaña del navegador.
-    --native     prefiere ventana nativa (requiere: pip install pywebview).
-                 Al empaquetar con pywebview añada:
-                 --hidden-import webview.platforms.edgechromium
-    --no-window  solo servidor (sin abrir ventana ni navegador).
+    (con PySide6):
+        pyinstaller --onefile --noconsole --name QTO-Honduras qto_honduras.py
+    (con pywebview):
+        pyinstaller --onefile --noconsole --name QTO-Honduras ^
+            --collect-all webview --collect-all clr_loader ^
+            --collect-all pythonnet --hidden-import clr ^
+            --hidden-import webview.platforms.edgechromium qto_honduras.py
+    Si --onefile diera problemas de DLL, use --onedir (mismo .exe).
 
 EJECUTAR:
     python qto_honduras.py            (o doble clic al .exe)
-    Flags: --port 8765  --data-dir RUTA  --tab  --native  --no-window
+    Flags: --port 8765  --data-dir RUTA  --qt  --webview  --tab  --no-window
 
 DATOS (portable): carpeta "QTO_datos" junto al .exe / script.
 Si no es escribible, usa %APPDATA%\\QTO_Honduras.
-Proyectos, precios, historial, ajustes y respaldos viven ahí.
-
-RED: sondeo de precios en fuentes públicas (buscadores + páginas
-de proveedores), tipo de cambio USD/HNL en línea (2 APIs), e
-inflación Honduras (Banco Mundial, API pública). Todo con caché,
-tiempos límite y evidencia visible; nada se aplica sin confirmar
-(salvo que active la aplicación automática en Ajustes).
 
 Los precios base son referenciales (dic-2026) y editables.
 Verifique siempre con cotización formal del proveedor.
 """
 
 import os, sys, io, re, csv, json, math, time, uuid, gzip, zlib, ssl, socket
-import logging, argparse, threading, webbrowser, traceback, subprocess, shutil
+import zipfile, logging, argparse, threading, webbrowser, traceback
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime, date
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-try:
-    import winreg
-except Exception:
-    winreg = None
-
 APP_ID      = "QTO-HN"
 APP_NAME    = "QTO Honduras"
-VERSION     = "1.1.0"
-BASE_DATE   = date(2026, 12, 1)          # fecha de referencia del catálogo base
-UA          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-Honduras/1.0"
+VERSION     = "1.2.0"
+BASE_DATE   = date(2026, 12, 1)
+UA          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-Honduras/1.2"
 SSL_CTX     = ssl.create_default_context()
 NOW_ISO     = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
 TODAY       = lambda: date.today().isoformat()
@@ -110,7 +103,6 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 def spawn(fn, *a):
-    """Hilo daemon: nunca bloquea la salida del .exe."""
     t = threading.Thread(target=fn, args=a, daemon=True)
     t.start()
     return t
@@ -125,25 +117,25 @@ DEFAULT_SETTINGS = {
     "infl": {"valor": 4.5, "anio": 2025, "fuente": "Referencial editable"},
     "ajustar_inflacion": True,
     "aiu": {"a": 12.0, "i": 3.0, "u": 5.0},
-    "isv_modo": "incluido",          # incluido | agregar | ninguno
+    "isv_modo": "incluido",
     "isv_tasa": 15.0,
-    "prestaciones": 1.50,            # factor cargas sociales sobre MO
-    "herramientas": 5.0,             # % de MO
-    "desp_default": 5.0,             # desperdicio % por defecto en ítems con APU
+    "prestaciones": 1.50,
+    "herramientas": 5.0,
+    "desp_default": 5.0,
     "auto_aplicar": False,
     "dominios": ["larach.com", "honduras.argos.co"],
     "last_project": None,
 }
 
 # ----------------------------------------------------------------------
-# Unidades y conversiones (Honduras)
+# Unidades (Honduras)
 # ----------------------------------------------------------------------
-VARA = 0.8359          # 1 vara ≈ 0.8359 m  (1 m ≈ 1.196 varas)
+VARA = 0.8359
 LB   = 0.45359237
-QQ   = 100 * LB        # quintal = 100 lb = 45.359 kg
+QQ   = 100 * LB
 PIE  = 0.3048
 GAL  = 3.785411784
-UNITS = {  # factor a unidad SI de su categoría
+UNITS = {
  "m":("long",1.0), "vara":("long",VARA), "pie":("long",PIE), "ft":("long",PIE),
  "pulg":("long",0.0254), "cm":("long",0.01), "km":("long",1000.0),
  "m2":("area",1.0), "m²":("area",1.0), "vara2":("area",VARA*VARA), "v²":("area",VARA*VARA),
@@ -163,7 +155,6 @@ def I(id,n,cat,u,p,compra=None,step=1,aliases=""):
             "compra":compra or u,"step":step,"aliases":aliases,"url":""}
 
 CATALOG = [
- # Cementos, agregados y varios a granel
  I("cem_gris_425","Cemento gris 42.5 kg","Cementos y agregados","saco",228,"saco 42.5 kg",1,"cemento gris bolsa saco 42.5 argos bijao cenosa"),
  I("cal","Cal hidratada 25 kg","Cementos y agregados","saco",92,"saco 25 kg",1,"cal hidratada"),
  I("arena","Arena de río","Cementos y agregados","m³",500,"m³ (cuartos de m³)",0.25,"arena fina arena amarilla arena rio metro cubico"),
@@ -172,7 +163,6 @@ CATALOG = [
  I("rafaga","Ráfaga (mezcla arena-grava)","Cementos y agregados","m³",450,"m³",0.25,"rafaga material selecto base"),
  I("agua","Agua (cisterna)","Cementos y agregados","m³",60,"m³",0.5,"agua cisterna pipa"),
  I("viaje_acarreo","Acarreo de material (viaje 6 m³)","Equipo y transporte","viaje",1500,"viaje 6 m³",1,"flete acarreo volteo camion"),
- # Acero y ferretería
  I("acero_kg","Acero de refuerzo (por kg)","Acero","kg",47.5,"quintal (45.36 kg)",QQ,"hierro acero refuerzo quintal grado 40"),
  I("var38_6m","Varilla 3/8\" x 6 m (G40)","Acero","pieza",158,"pieza 6 m",1,"varilla tres octavos hierro 3/8"),
  I("var12_6m","Varilla 1/2\" x 6 m (G40)","Acero","pieza",282,"pieza 6 m",1,"varilla media pulgada hierro 1/2"),
@@ -192,24 +182,20 @@ CATALOG = [
  I("cinta_aislar","Cinta aislante","Ferretería","u",28,"u",1,"cinta electrica aislante"),
  I("sellador","Sellador de silicón (tubo)","Ferretería","u",95,"tubo",1,"silicon sellador"),
  I("plastico_negro","Polietileno negro (barrera de vapor)","Ferretería","m²",12,"m²",1,"plastico negro polietileno visqueen"),
- # Madera y tableros
  I("madera_pino","Madera de pino (pie tablar)","Madera","pt",24,"pie tablar",1,"pino costanera regla tabla madera pie tablar pt"),
  I("plycem_6mm","Placa fibrocemento Plycem 6 mm (1.22x2.44)","Madera","hoja",560,"hoja 1.22x2.44 m",1,"plycem fibrocemento cielo tabla yeso"),
- # Bloques y prefabricados
  I("bloque15","Bloque de concreto 15x20x40 (6\")","Bloques y prefabricados","u",26,"u",1,"bloque seis pulgadas 15 muro"),
  I("bloque10","Bloque de concreto 10x20x40 (4\")","Bloques y prefabricados","u",21,"u",1,"bloque cuatro pulgadas 10 tabique"),
  I("vigueta","Vigueta pretensada","Bloques y prefabricados","m",98,"m",0.5,"vigueta losa pretensada"),
  I("bovedilla","Bovedilla de concreto","Bloques y prefabricados","u",36,"u",1,"bovedilla bloque losa"),
  I("adoquin","Adoquín de concreto 6 cm","Bloques y prefabricados","m²",285,"m²",0.5,"adoquin empedrado"),
  I("poste_concreto","Poste de concreto 2.4 m","Bloques y prefabricados","u",285,"u",1,"poste cerca concreto"),
- # Cubiertas
  I("lamina_g26_8","Lámina galvanizada cal.26 — 8 pies","Cubiertas","pieza",235,"pieza 0.85x2.44 m",1,"lamina zinc galvanizada calibre 26 ocho pies"),
  I("lamina_g26_12","Lámina galvanizada cal.26 — 12 pies","Cubiertas","pieza",352,"pieza 0.85x3.66 m",1,"lamina zinc galvanizada calibre 26 doce pies"),
  I("lamina_az26_12","Lámina aluzinc cal.26 — 12 pies","Cubiertas","pieza",410,"pieza 0.85x3.66 m",1,"aluzinc lamina techo"),
  I("lamina_pvc","Lámina translúcida PVC — 8 pies","Cubiertas","pieza",320,"pieza",1,"lamina plastica transparente tragaluces"),
  I("cumalate","Cumalate galvanizado 3 m","Cubiertas","pieza",280,"pieza 3 m",1,"cumalate caballete"),
  I("impermeab","Impermeabilizante acrílico","Cubiertas","gal",450,"galón",1,"impermeabilizante sellador techo"),
- # Acabados
  I("ceramica_piso","Cerámica de piso (caja 1.5 m²)","Acabados","caja",295,"caja 1.5 m²",1,"ceramica piso baldosa"),
  I("ceramica_pared","Cerámica de pared (caja 1.4 m²)","Acabados","caja",310,"caja 1.4 m²",1,"ceramica pared bano azulejo"),
  I("porcelanato","Porcelanato (caja 1.44 m²)","Acabados","caja",520,"caja 1.44 m²",1,"porcelanato piso"),
@@ -228,7 +214,6 @@ CATALOG = [
  I("bisagra","Bisagra 3\"","Acabados","u",45,"u",1,"bisagra"),
  I("ventana_alum","Ventana aluminio c/ vidrio (por m²)","Acabados","m²",1650,"m²",0.1,"ventana aluminio vidrio"),
  I("vidrio_6mm","Vidrio claro 6 mm","Acabados","m²",520,"m²",0.1,"vidrio"),
- # Eléctrico
  I("cable_thw12","Cable THW #12","Eléctrico","m",14,"m (rollo 100 m)",1,"cable 12 thw electrico"),
  I("cable_thw10","Cable THW #10","Eléctrico","m",22,"m (rollo 100 m)",1,"cable 10 thw"),
  I("cable_thw8","Cable THW #8","Eléctrico","m",34,"m",1,"cable 8 thw"),
@@ -242,7 +227,6 @@ CATALOG = [
  I("centro_carga","Centro de carga 4 circuitos","Eléctrico","u",520,"u",1,"centro carga caja breakers"),
  I("foco_led","Foco LED 9 W","Eléctrico","u",65,"u",1,"foco led bombillo"),
  I("electrodo","Electrodo de tierra 5/8\" x 1.8 m","Eléctrico","u",240,"u",1,"varilla copperweld tierra"),
- # Hidrosanitario
  I("pvc_pres12","Tubo PVC presión 1/2\" x 6 m","Hidrosanitario","tubo",92,"tubo 6 m",1,"tubo presion media pvc agua"),
  I("pvc_pres34","Tubo PVC presión 3/4\" x 6 m","Hidrosanitario","tubo",135,"tubo 6 m",1,"tubo presion tres cuartos"),
  I("pvc_san2","Tubo PVC sanitaria 2\" x 6 m","Hidrosanitario","tubo",135,"tubo 6 m",1,"tubo sanitario dos pulgadas desague"),
@@ -261,7 +245,6 @@ CATALOG = [
  I("trampa_p","Trampa P","Hidrosanitario","u",85,"u",1,"trampa p sifon"),
  I("tanque_1100","Tanque de agua 1100 L","Hidrosanitario","u",1650,"u",1,"tinaco tanque plastico"),
  I("bomba_05","Bomba de agua 1/2 HP","Hidrosanitario","u",2350,"u",1,"bomba periferica"),
- # Mano de obra (jornal/día) — editable en Ajustes o Precios
  I("mo_ayudante","Ayudante de construcción","Mano de obra","jornal",330,"jornal",0.5,"peon ayudante"),
  I("mo_albanil","Albañil","Mano de obra","jornal",460,"jornal",0.5,"albanil oficial"),
  I("mo_maestro","Maestro de obra","Mano de obra","jornal",620,"jornal",0.5,"maestro jefe cuadrilla"),
@@ -270,7 +253,6 @@ CATALOG = [
  I("mo_electricista","Electricista","Mano de obra","jornal",540,"jornal",0.5,"electricista"),
  I("mo_plomero","Plomero","Mano de obra","jornal",520,"jornal",0.5,"plomero fontanero"),
  I("mo_pintor","Pintor","Mano de obra","jornal",430,"jornal",0.5,"pintor"),
- # Equipo (alquiler)
  I("eq_mezcladora","Mezcladora de concreto (alquiler)","Equipo y transporte","día",450,"día",0.5,"mezcladora trompo"),
  I("eq_vibrador","Vibrador de concreto (alquiler)","Equipo y transporte","día",400,"día",0.5,"vibrador"),
  I("eq_compactadora","Compactadora tipo sapo (alquiler)","Equipo y transporte","día",650,"día",0.5,"compactadora bailarina sapo"),
@@ -280,7 +262,7 @@ CATALOG = [
 CAT_BY_ID = {c["id"]: c for c in CATALOG}
 
 # ----------------------------------------------------------------------
-# Recetas APU (cantidades por unidad de ítem; rendimientos por cuadrilla/día)
+# Recetas APU
 # ----------------------------------------------------------------------
 def R(id,desc,u,mats,crew,rend,eq=None):
     return {"id":id,"desc":desc,"unidad":u,"mats":mats,"crew":crew,"rend":rend,"eq":eq or []}
@@ -357,8 +339,8 @@ RECIPES = {
 # Estado persistente
 # ----------------------------------------------------------------------
 SETTINGS = {}
-OVERRIDES = {}     # id -> {precio, fecha, fuente, url, evidencia}
-HISTORY = []       # [{insumo, precio, fecha, fuente}]
+OVERRIDES = {}
+HISTORY = []
 JOBS = {}
 LAST_BACKUP = None
 NET_LOCK = threading.Lock()
@@ -385,9 +367,6 @@ def persist_prices():
     save_json(paths()["overrides"], OVERRIDES)
     save_json(paths()["history"], HISTORY[-500:])
 
-# ----------------------------------------------------------------------
-# Precios efectivos (override > base ajustado por inflación)
-# ----------------------------------------------------------------------
 def infl_factor():
     if not SETTINGS.get("ajustar_inflacion"): return 1.0
     try:
@@ -514,7 +493,7 @@ def extract_candidates(text, url, keywords, base):
     kws = [norm(k) for k in keywords if len(k)>2]
     unit_words = ["saco","bolsa","42.5","quintal","qq","varilla","galon","lamina","bloque",
                   "metro","m2","m²","pieza","tubo","caja","hoja","jornal"]
-    seen={}; out=[]
+    seen={}
     for pat,cur in PRICE_RES:
         for m in re.finditer(pat, text, re.I):
             v = parse_num(m.group(1))
@@ -536,11 +515,9 @@ def extract_candidates(text, url, keywords, base):
             if not rango: score-=3
             key = round(v,2)
             if key in seen and seen[key]["score"]>=score: continue
-            cand={"precio":round(v,2),"moneda":moneda,"contexto":ctx[:220],
-                  "url":url,"score":score,"rango":rango}
-            seen[key]=cand
-    out=sorted(seen.values(), key=lambda c:-c["score"])
-    return out[:4]
+            seen[key]={"precio":round(v,2),"moneda":moneda,"contexto":ctx[:220],
+                       "url":url,"score":score,"rango":rango}
+    return sorted(seen.values(), key=lambda c:-c["score"])[:4]
 
 SKIP_HOSTS = ("duckduckgo.","bing.","google.","mojeek.","youtube.","facebook.","instagram.",
               "tiktok.","twitter.","x.com","pinterest.","wikipedia.","mercadolibre.com.mx",
@@ -588,7 +565,6 @@ def keywords_for(c):
     stop={"de","la","el","y","c/","x","por","(por","kg)","(incl.","solo"}
     return [w.strip('()".,') for w in base if w not in stop and len(w)>2][:10]
 
-# ---- Trabajos de red -------------------------------------------------
 def new_job(kind, total):
     j={"id":uid(),"kind":kind,"status":"corriendo","log":[],"results":{},
        "total":total,"done":0,"cancel":False,"started":NOW_ISO()}
@@ -709,7 +685,7 @@ def apply_price(iid,precio,fuente,url="",evidencia=""):
     persist_prices()
 
 # ----------------------------------------------------------------------
-# Ítems y cómputo del proyecto
+# Ítems y cómputo
 # ----------------------------------------------------------------------
 def mk_item(kind,key,cantidad,desc=None,desp=None,unidad=None,precio=None):
     if kind=="recipe":
@@ -726,7 +702,7 @@ def mk_item(kind,key,cantidad,desc=None,desp=None,unidad=None,precio=None):
         c=CAT_BY_ID[key]
         apu={"mats":[[key,1.0]],"crew":[],"rend":0,"eq":[]}
         d=desc or c["nombre"]; u=unidad or c["unidad"]; dd=0 if desp is None else desp
-    else:  # custom
+    else:
         apu={"mats":[],"crew":[],"rend":0,"eq":[]}
         d=desc or "Ítem"; u=unidad or "u"; dd=0 if desp is None else desp
     it={"id":uid(),"desc":d,"unidad":u,"cantidad":round(float(cantidad),3),
@@ -769,8 +745,7 @@ def compute_project(p):
                 edet.append([eid,c,price,imp])
             her=mo*herp/100.0
             cd=mat+mo+eq+her
-            if it.get("override") is not None:
-                cd=float(it["override"])
+            if it.get("override") is not None: cd=float(it["override"])
             aiu_v=cd*aiu_pct; pu=cd+aiu_v
             cant=float(it.get("cantidad",0)); tot=pu*cant
             if cant<=0: warns.append(f"Cantidad ≤ 0: «{it['desc']}»")
@@ -991,7 +966,7 @@ def run_calc(op,pa):
     return {"rows":rows,"items":items}
 
 # ----------------------------------------------------------------------
-# Generadores de proyectos
+# Generadores
 # ----------------------------------------------------------------------
 GEN_OPS=[
  {"op":"vivienda","nombre":"Vivienda completa (estimación paramétrica)",
@@ -1164,7 +1139,7 @@ def run_gen(op,pa):
     return {"chapters":chs,"resumen":resumen}
 
 # ----------------------------------------------------------------------
-# Exportaciones: CSV, reporte HTML, respaldo
+# Exportaciones
 # ----------------------------------------------------------------------
 def csv_presup(p,res):
     buf=io.StringIO(); w=csv.writer(buf,delimiter=";")
@@ -1494,7 +1469,7 @@ def import_csv_text(txt):
     return out
 
 # ----------------------------------------------------------------------
-# Interfaz (HTML + JS, estilos nativos del navegador)
+# Interfaz (HTML + JS, estilos nativos)
 # ----------------------------------------------------------------------
 PAGE = r'''<!doctype html>
 <html lang="es">
@@ -1684,11 +1659,13 @@ PAGE = r'''<!doctype html>
   <li>Consultas puntuales con pausa entre peticiones y caché local. Verifique siempre con cotización formal.</li>
  </ul>
  <h3>Ventana y empaquetado .exe</h3>
- <p>La aplicación abre en ventana propia e independiente (sin pestañas). Si prefiere una pestaña del navegador, ejecútela con <code>--tab</code>. Para ventana nativa real instale <code>pywebview</code> y use <code>--native</code>.</p>
- <pre>pip install pyinstaller
-pyinstaller --onefile --name QTO-Honduras qto_honduras.py
-(Opcional: --noconsole --icon app.ico)
-Con pywebview: --hidden-import webview.platforms.edgechromium</pre>
+ <p>Esta aplicación se muestra en una ventana nativa propia. Requiere <code>PySide6</code> (recomendado) o <code>pywebview</code> instalado al compilar.</p>
+ <pre>pip install pyinstaller PySide6
+pyinstaller --onefile --noconsole --name QTO-Honduras qto_honduras.py
+
+Alternativa ligera:
+pip install pyinstaller pywebview
+pyinstaller --onefile --noconsole --name QTO-Honduras --collect-all webview --collect-all clr_loader --collect-all pythonnet --hidden-import clr --hidden-import webview.platforms.edgechromium qto_honduras.py</pre>
  <p>Los datos quedan en la carpeta QTO_datos junto al ejecutable (portable).</p>
  <p id="about"></p>
 </div>
@@ -2231,10 +2208,10 @@ async function restore(){
  else alert("Error al restaurar.");
 }
 async function shutdownApp(){
- if(!confirm("¿Cerrar el servidor y salir? Guarde antes."))return;
+ if(!confirm("¿Cerrar la aplicación? Guarde antes."))return;
  await saveProject(false);
  try{ await api("/api/shutdown","POST",{}); }catch(e){}
- document.body.innerHTML="<h1>Aplicación cerrada.</h1><p>Puede cerrar esta pestaña.</p>";
+ document.body.innerHTML="<h1>Aplicación cerrada.</h1><p>Puede cerrar esta ventana.</p>";
 }
 
 boot().catch(e=>{ document.body.insertAdjacentHTML("afterbegin","<p><b>Error de inicio:</b> "+esc(e.message)+"</p>"); });
@@ -2244,86 +2221,72 @@ boot().catch(e=>{ document.body.insertAdjacentHTML("afterbegin","<p><b>Error de 
 '''
 
 # ----------------------------------------------------------------------
-# Ventana propia (modo aplicación Edge/Chrome) / nativa opcional
+# Ventana nativa propia (PySide6 / pywebview). Sin fallback a pestaña.
 # ----------------------------------------------------------------------
-def find_app_browser():
-    """Localiza Edge/Chrome/Brave/Vivaldi/Chromium para abrir ventana propia."""
-    if os.name != "nt":
-        for name in ("microsoft-edge","msedge","google-chrome","google-chrome-stable",
-                     "chrome","chromium","chromium-browser","brave-browser","vivaldi"):
-            p = shutil.which(name)
-            if p: return p
-        return None
-    pf   = os.environ.get("ProgramFiles", r"C:\Program Files")
-    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-    la   = os.environ.get("LOCALAPPDATA", "")
-    paths = [
-      os.path.join(pf86,"Microsoft","Edge","Application","msedge.exe"),
-      os.path.join(pf,  "Microsoft","Edge","Application","msedge.exe"),
-      os.path.join(pf,  "Google","Chrome","Application","chrome.exe"),
-      os.path.join(pf86,"Google","Chrome","Application","chrome.exe"),
-      os.path.join(la,  "Google","Chrome","Application","chrome.exe"),
-      os.path.join(la,  "BraveSoftware","Brave-Browser","Application","brave.exe"),
-      os.path.join(pf,  "BraveSoftware","Brave-Browser","Application","brave.exe"),
-      os.path.join(la,  "Vivaldi","Application","vivaldi.exe"),
-      os.path.join(pf,  "Chromium","Application","chrome.exe"),
-    ]
-    for p in paths:
-        if p and os.path.isfile(p): return p
-    if winreg:
-        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-            for exe in ("msedge.exe","chrome.exe"):
-                try:
-                    k = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\"+exe)
-                    v,_ = winreg.QueryValueEx(k,""); winreg.CloseKey(k)
-                    if v and os.path.isfile(v): return v
-                except Exception:
-                    pass
-    for name in ("msedge","chrome"):
-        p = shutil.which(name)
-        if p: return p
-    return None
+def _run_pyside(url):
+    from PySide6.QtWidgets import QApplication, QMainWindow
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    from PySide6.QtCore import QUrl, QTimer
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = QMainWindow()
+    win.setWindowTitle(APP_NAME)
+    view = QWebEngineView(win)
+    view.setUrl(QUrl(url))
+    win.setCentralWidget(view)
+    win.resize(1480, 940)
+    win.show()
+    def check():
+        if SHUTDOWN_EVENT.is_set():
+            win.close()
+            app.quit()
+    timer = QTimer(); timer.timeout.connect(check); timer.start(200)
+    def on_close(ev):
+        SHUTDOWN_EVENT.set()
+        ev.accept()
+    win.closeEvent = on_close
+    cprint("Ventana nativa (Qt WebEngine).")
+    app.exec()
+    return True
 
-def launch_app_window(url):
-    """Ventana independiente sin pestañas ni barra de direcciones (modo app)."""
-    exe = find_app_browser()
-    if not exe: return None
-    profile = os.path.join(DATA_DIR, "ventana_perfil")
-    try: os.makedirs(profile, exist_ok=True)
+def _run_pywebview(url):
+    import webview
+    win = webview.create_window(APP_NAME, url, width=1480, height=940, min_size=(980, 640))
+    NATIVE_WIN.append(win)
+    try: win.events.closed += lambda: SHUTDOWN_EVENT.set()
     except Exception: pass
-    args = [exe,
-            "--app="+url,
-            "--user-data-dir="+profile,
-            "--window-size=1480,940",
-            "--no-first-run","--no-default-browser-check",
-            "--disable-session-crashed-bubble","--disable-infobars",
-            "--noerrdialogs","--disable-features=Translate"]
-    try:
-        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        cprint("Ventana propia:", os.path.basename(exe), "(modo aplicación)")
-        return proc
-    except Exception as ex:
-        cprint("No se pudo abrir ventana propia:", ex)
-        return None
+    cprint("Ventana nativa (WebView2).")
+    webview.start()
+    return True
 
-def run_native_window(url):
-    """Ventana nativa real si pywebview está instalado. Bloquea hasta cerrarla."""
+def run_native_window(url, prefer="qt"):
+    order = ["qt","webview"] if prefer=="qt" else ["webview","qt"]
+    for kind in order:
+        try:
+            if kind=="qt": return _run_pyside(url)
+            else: return _run_pywebview(url)
+        except ImportError:
+            continue
+        except Exception as ex:
+            cprint(f"Shell {kind} falló:", repr(ex))
+            continue
+    return False
+
+def show_shell_error():
+    msg = ("Para abrir una VENTANA PROPIA de la aplicación instale una de estas:\n\n"
+           "    pip install PySide6        (recomendada)\n"
+           "  o\n"
+           "    pip install pywebview      (ligera, usa WebView2)\n\n"
+           "Luego vuelva a compilar el .exe.\n"
+           "Solo servidor: --no-window   |   Pestaña del navegador: --tab")
+    cprint(msg)
     try:
-        import webview
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk(); r.withdraw()
+        messagebox.showerror(APP_NAME, msg)
+        r.destroy()
     except Exception:
-        return False
-    try:
-        win = webview.create_window(APP_NAME, url, width=1480, height=940, min_size=(980,640))
-        NATIVE_WIN.append(win)
-        try: win.events.closed += lambda: SHUTDOWN_EVENT.set()
-        except Exception: pass
-        cprint("Ventana nativa (pywebview).")
-        webview.start()
-        return True
-    except Exception as ex:
-        cprint("Ventana nativa no disponible:", ex)
-        return False
+        pass
 
 # ----------------------------------------------------------------------
 # Arranque
@@ -2348,10 +2311,10 @@ def main():
     global DATA_DIR, LOG
     ap=argparse.ArgumentParser(description=f"{APP_NAME} v{VERSION}")
     ap.add_argument("--port",type=int,default=8765)
-    ap.add_argument("--tab",action="store_true",help="Abrir en pestaña del navegador en vez de ventana propia")
-    ap.add_argument("--native",action="store_true",help="Preferir ventana nativa (requiere pywebview)")
-    ap.add_argument("--no-window","--no-browser",dest="no_window",action="store_true",
-                    help="Solo servidor, sin abrir ventana ni navegador")
+    ap.add_argument("--qt",action="store_true",help="Preferir ventana Qt WebEngine (PySide6)")
+    ap.add_argument("--webview",action="store_true",help="Preferir ventana WebView2 (pywebview)")
+    ap.add_argument("--tab",action="store_true",help="Abrir en pestaña del navegador (diagnóstico)")
+    ap.add_argument("--no-window",action="store_true",help="Solo servidor, sin ventana")
     ap.add_argument("--data-dir",default=None)
     ap.add_argument("--version",action="store_true")
     args=ap.parse_args()
@@ -2368,15 +2331,15 @@ def main():
     except Exception: LOG=None
 
     load_state()
+    prefer = "webview" if args.webview else "qt"
 
     if existing_instance(args.port):
         url=f"http://127.0.0.1:{args.port}/"
         cprint("Ya hay una instancia abierta:",url)
         if not args.no_window:
-            if args.tab:
-                webbrowser.open(url)
+            if args.tab: webbrowser.open(url)
             else:
-                if not launch_app_window(url): webbrowser.open(url)
+                if not run_native_window(url, prefer): show_shell_error()
         return
 
     port=find_port(args.port)
@@ -2389,7 +2352,7 @@ def main():
     cprint(f"  {APP_NAME} v{VERSION}")
     cprint(f"  Interfaz: {url}")
     cprint(f"  Datos:    {DATA_DIR}")
-    cprint("  Cierre con la X de la ventana, Ctrl+C o «Cerrar aplicación».")
+    cprint("  Cierre con la X de la ventana o «Cerrar aplicación».")
     cprint("="*56)
 
     def watch():
@@ -2401,7 +2364,6 @@ def main():
             except Exception: pass
     threading.Thread(target=watch,daemon=True).start()
 
-    proc=None
     try:
         if args.no_window:
             SHUTDOWN_EVENT.wait()
@@ -2409,22 +2371,10 @@ def main():
             webbrowser.open(url)
             SHUTDOWN_EVENT.wait()
         else:
-            opened=False
-            if args.native:
-                opened=run_native_window(url)      # bloquea hasta cerrar la ventana
-                if opened: SHUTDOWN_EVENT.set()
-            if not opened:
-                proc=launch_app_window(url)
-                if proc:
-                    threading.Thread(target=lambda:(proc.wait(),SHUTDOWN_EVENT.set()),daemon=True).start()
-                    SHUTDOWN_EVENT.wait()
-                else:
-                    if run_native_window(url):
-                        SHUTDOWN_EVENT.set()
-                    else:
-                        cprint("Sin navegador de aplicación disponible; abriendo pestaña.")
-                        webbrowser.open(url)
-                        SHUTDOWN_EVENT.wait()
+            ok = run_native_window(url, prefer)   # bloquea hasta cerrar la ventana
+            SHUTDOWN_EVENT.set()
+            if not ok:
+                show_shell_error()
     except KeyboardInterrupt:
         SHUTDOWN_EVENT.set()
     finally:
@@ -2432,9 +2382,6 @@ def main():
         except Exception: pass
         try: httpd.server_close()
         except Exception: pass
-        if proc and proc.poll() is None:
-            try: proc.terminate()
-            except Exception: pass
         persist_settings(); persist_prices()
         cprint("Sesión finalizada.")
 
