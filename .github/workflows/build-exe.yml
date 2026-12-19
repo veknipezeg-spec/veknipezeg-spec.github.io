@@ -1,4 +1,4 @@
-name: Build Windows EXE (Verbose)
+name: Build Windows EXE
 
 on:
   workflow_dispatch:
@@ -21,9 +21,7 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "Current directory: $(Get-Location)"
-          Write-Host "--- Root items ---"
           Get-ChildItem -Force | Format-Table Name, Mode, Length -AutoSize
-          Write-Host "--- Searching for script.py ---"
           $found = Get-ChildItem -Filter "script.py" -Recurse -ErrorAction SilentlyContinue
           if (-not $found) {
             Write-Error "Could not find script.py anywhere in the repository."
@@ -35,14 +33,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: "pip"
-
-      - name: Verify Python environment
-        shell: pwsh
-        run: |
-          where.exe python
-          python --version
-          python -m pip --version
 
       - name: Check script.py syntax
         shell: pwsh
@@ -52,24 +42,14 @@ jobs:
           } else {
             (Get-ChildItem -Filter "script.py" -Recurse | Select-Object -First 1).FullName
           }
-          Write-Host "Compiling syntax check for: $target"
           python -m py_compile "$target"
 
-      - name: Upgrade pip and install PyInstaller
+      - name: Install PyInstaller and dependencies
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install --upgrade pyinstaller
-          python -m pyinstaller --version
-
-      - name: Install optional requirements.txt
-        shell: pwsh
-        run: |
+          python -m pip install --upgrade pip pyinstaller
           if (Test-Path "requirements.txt") {
-            Write-Host "Installing dependencies from requirements.txt..."
             python -m pip install -r requirements.txt
-          } else {
-            Write-Host "No requirements.txt found; continuing with standard library + PyInstaller."
           }
 
       - name: Build Windows EXE with PyInstaller
@@ -80,25 +60,7 @@ jobs:
           } else {
             (Get-ChildItem -Filter "script.py" -Recurse | Select-Object -First 1).FullName
           }
-          Write-Host "Building EXE from: $target"
-          python -m PyInstaller `
-            --noconfirm `
-            --clean `
-            --onefile `
-            --log-level INFO `
-            --name app `
-            "$target"
-
-      - name: Verify dist output
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "dist\app.exe")) {
-            Write-Host "--- dist directory contents ---"
-            Get-ChildItem -Recurse "dist" -ErrorAction SilentlyContinue
-            Write-Error "dist\app.exe was not created."
-            exit 1
-          }
-          Get-Item "dist\app.exe" | Format-List Name, FullName, Length, LastWriteTime
+          python -m PyInstaller --noconfirm --clean --onefile --name app "$target"
 
       - name: Upload EXE artifact
         if: always()
@@ -106,4 +68,4 @@ jobs:
         with:
           name: windows-exe
           path: dist/app.exe
-          if-no-files-output: warn
+          if-no-files-found: warn
