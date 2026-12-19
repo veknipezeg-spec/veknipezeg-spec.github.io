@@ -2,61 +2,52 @@
 """
 QTO HONDURAS — Cuantificación de obra, APU y presupuesto (HNL/USD)
 ==================================================================
-Aplicación local de un solo archivo. La interfaz se muestra dentro
-de una VENTANA NATIVA PROPIA (no una pestaña del navegador).
-
-Para la ventana necesita UNA de estas librerías (elija una):
-
-  Opción A (recomendada para .exe, la más estable con PyInstaller):
-      pip install PySide6
-  Opción B (más ligera, usa WebView2 de Windows):
-      pip install pywebview
-
-Si no hay ninguna instalada, la app avisa con un diálogo y NO abre
-una pestaña. Puede correr solo el servidor con --no-window.
+Aplicación de escritorio nativa (Tkinter). Ventana propia, sin
+navegador y SIN dependencias externas: solo la biblioteca estándar.
 
 COMPILAR A .EXE (Windows):
     pip install pyinstaller
-    (con PySide6):
-        pyinstaller --onefile --noconsole --name QTO-Honduras qto_honduras.py
-    (con pywebview):
-        pyinstaller --onefile --noconsole --name QTO-Honduras ^
-            --collect-all webview --collect-all clr_loader ^
-            --collect-all pythonnet --hidden-import clr ^
-            --hidden-import webview.platforms.edgechromium qto_honduras.py
-    Si --onefile diera problemas de DLL, use --onedir (mismo .exe).
+    pyinstaller --onefile --noconsole --name QTO-Honduras qto_honduras.py
+    (Tkinter se incluye automáticamente; no hace falta nada más.)
 
 EJECUTAR:
-    python qto_honduras.py            (o doble clic al .exe)
-    Flags: --port 8765  --data-dir RUTA  --qt  --webview  --tab  --no-window
+    python qto_honduras.py
+    Flags: --data-dir RUTA  --version
 
 DATOS (portable): carpeta "QTO_datos" junto al .exe / script.
 Si no es escribible, usa %APPDATA%\\QTO_Honduras.
+Compatible con los proyectos/precios de las versiones anteriores.
 
-Los precios base son referenciales (dic-2026) y editables.
-Verifique siempre con cotización formal del proveedor.
+RED: sondeo de precios en fuentes públicas, tipo de cambio USD/HNL
+en línea (2 APIs) e inflación Honduras (Banco Mundial). Todo con
+caché, tiempos límite y evidencia visible; nada se aplica sin
+confirmar (salvo aplicación automática en Ajustes).
+
+Precios base referenciales (dic-2026), editables. Verifique siempre
+con cotización formal del proveedor.
 """
 
 import os, sys, io, re, csv, json, math, time, uuid, gzip, zlib, ssl, socket
-import zipfile, logging, argparse, threading, webbrowser, traceback
+import zipfile, logging, argparse, threading, webbrowser, traceback, shutil, queue
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime, date
 from html.parser import HTMLParser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_ID      = "QTO-HN"
-APP_NAME    = "QTO Honduras"
-VERSION     = "1.2.0"
-BASE_DATE   = date(2026, 12, 1)
-UA          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-Honduras/1.2"
-SSL_CTX     = ssl.create_default_context()
-NOW_ISO     = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
-TODAY       = lambda: date.today().isoformat()
-uid         = lambda: uuid.uuid4().hex[:10]
-NATIVE_WIN  = []
+import tkinter as tk
+from tkinter import ttk, simpledialog, messagebox, filedialog
+
+APP_ID    = "QTO-HN"
+APP_NAME  = "QTO Honduras"
+VERSION   = "2.0.0"
+BASE_DATE = date(2026, 12, 1)
+UA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-Honduras/2.0"
+SSL_CTX   = ssl.create_default_context()
+NOW_ISO   = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
+TODAY     = lambda: date.today().isoformat()
+uid       = lambda: uuid.uuid4().hex[:10]
 
 # ----------------------------------------------------------------------
-# Rutas de datos (compatible .exe / portable)
+# Utilidades / persistencia
 # ----------------------------------------------------------------------
 def base_dir():
     if getattr(sys, "frozen", False):
@@ -64,10 +55,7 @@ def base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 def resolve_data_dir(cli=None):
-    if cli:
-        d = os.path.abspath(cli)
-    else:
-        d = os.path.join(base_dir(), "QTO_datos")
+    d = os.path.abspath(cli) if cli else os.path.join(base_dir(), "QTO_datos")
     try:
         os.makedirs(d, exist_ok=True)
         t = os.path.join(d, ".w")
@@ -78,6 +66,7 @@ def resolve_data_dir(cli=None):
         d = os.path.join(root, "QTO_Honduras")
         os.makedirs(d, exist_ok=True)
     os.makedirs(os.path.join(d, "projects"), exist_ok=True)
+    os.makedirs(os.path.join(d, "reports"), exist_ok=True)
     return d
 
 DATA_DIR = None
@@ -103,13 +92,8 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 def spawn(fn, *a):
-    t = threading.Thread(target=fn, args=a, daemon=True)
-    t.start()
-    return t
+    t = threading.Thread(target=fn, args=a, daemon=True); t.start(); return t
 
-# ----------------------------------------------------------------------
-# Ajustes por defecto
-# ----------------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "ciudad": "Tegucigalpa",
     "moneda": "HNL",
@@ -130,11 +114,7 @@ DEFAULT_SETTINGS = {
 # ----------------------------------------------------------------------
 # Unidades (Honduras)
 # ----------------------------------------------------------------------
-VARA = 0.8359
-LB   = 0.45359237
-QQ   = 100 * LB
-PIE  = 0.3048
-GAL  = 3.785411784
+VARA = 0.8359; LB = 0.45359237; QQ = 100*LB; PIE = 0.3048; GAL = 3.785411784
 UNITS = {
  "m":("long",1.0), "vara":("long",VARA), "pie":("long",PIE), "ft":("long",PIE),
  "pulg":("long",0.0254), "cm":("long",0.01), "km":("long",1000.0),
@@ -336,29 +316,21 @@ RECIPES = {
 }
 
 # ----------------------------------------------------------------------
-# Estado persistente
+# Estado
 # ----------------------------------------------------------------------
-SETTINGS = {}
-OVERRIDES = {}
-HISTORY = []
-JOBS = {}
-LAST_BACKUP = None
-NET_LOCK = threading.Lock()
-HOST_LAST = {}
+SETTINGS = {}; OVERRIDES = {}; HISTORY = []; JOBS = {}
+NET_LOCK = threading.Lock(); HOST_LAST = {}
 
 def paths():
-    return {
-     "settings": os.path.join(DATA_DIR,"settings.json"),
-     "overrides": os.path.join(DATA_DIR,"price_overrides.json"),
-     "history": os.path.join(DATA_DIR,"price_history.json"),
-     "projects": os.path.join(DATA_DIR,"projects"),
-    }
+    return {"settings": os.path.join(DATA_DIR,"settings.json"),
+            "overrides": os.path.join(DATA_DIR,"price_overrides.json"),
+            "history": os.path.join(DATA_DIR,"price_history.json"),
+            "projects": os.path.join(DATA_DIR,"projects")}
 
 def load_state():
     global SETTINGS, OVERRIDES, HISTORY
     p = paths()
-    SETTINGS = dict(DEFAULT_SETTINGS)
-    SETTINGS.update(load_json(p["settings"], {}))
+    SETTINGS = dict(DEFAULT_SETTINGS); SETTINGS.update(load_json(p["settings"], {}))
     OVERRIDES = load_json(p["overrides"], {})
     HISTORY = load_json(p["history"], [])
 
@@ -382,40 +354,37 @@ def effective_prices():
             out[c["id"]] = {"p":float(ov["precio"]),"fuente":ov.get("fuente","Manual"),
                             "fecha":ov.get("fecha",""),"url":ov.get("url",""),"aj":False}
         else:
-            out[c["id"]] = {"p":round(c["base"]*f,2),
-                            "fuente":"Base referencial (dic-2026)","fecha":BASE_DATE.isoformat(),
-                            "url":"","aj":abs(f-1)>1e-6}
+            out[c["id"]] = {"p":round(c["base"]*f,2),"fuente":"Base referencial (dic-2026)",
+                            "fecha":BASE_DATE.isoformat(),"url":"","aj":abs(f-1)>1e-6}
     return out
 
 def catalog_view():
     pr = effective_prices(); rows=[]
     for c in CATALOG:
         e = pr[c["id"]]
-        rows.append({**c, "efec":e["p"], "fuente":e["fuente"], "fecha":e["fecha"],
-                     "url":OVERRIDES.get(c["id"],{}).get("url", c["url"]), "aj":e["aj"]})
+        rows.append({**c,"efec":e["p"],"fuente":e["fuente"],"fecha":e["fecha"],
+                     "url":OVERRIDES.get(c["id"],{}).get("url",c["url"]),"aj":e["aj"]})
     return rows
 
 # ----------------------------------------------------------------------
-# Capa de red
+# Red
 # ----------------------------------------------------------------------
 def throttle(url):
     host = urllib.parse.urlparse(url).netloc
     with NET_LOCK:
-        last = HOST_LAST.get(host,0)
-        wait = 1.2-(time.time()-last)
+        wait = 1.2-(time.time()-HOST_LAST.get(host,0))
         if wait>0: time.sleep(wait)
         HOST_LAST[host]=time.time()
 
 def http_get(url, timeout=9, max_bytes=600000):
     throttle(url)
     req = urllib.request.Request(url, headers={
-        "User-Agent":UA, "Accept-Language":"es-HN,es;q=0.9,en;q=0.5",
+        "User-Agent":UA,"Accept-Language":"es-HN,es;q=0.9,en;q=0.5",
         "Accept":"text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5",
         "Accept-Encoding":"gzip"})
     with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
         raw = r.read(max_bytes)
-        enc_hdr = (r.headers.get("Content-Encoding") or "").lower()
-        if "gzip" in enc_hdr:
+        if "gzip" in (r.headers.get("Content-Encoding") or "").lower():
             try: raw = zlib.decompressobj(16+zlib.MAX_WBITS).decompress(raw)
             except Exception:
                 try: raw = gzip.decompress(raw)
@@ -499,11 +468,9 @@ def extract_candidates(text, url, keywords, base):
             v = parse_num(m.group(1))
             if v is None: continue
             lo=max(0,m.start()-110); hi=min(len(text),m.end()+110)
-            ctx = text[lo:hi].strip()
-            nctx = norm(ctx)
+            ctx = text[lo:hi].strip(); nctx = norm(ctx)
             moneda = "HNL"
-            if cur=="USD":
-                moneda="USD"; v=round(v*fx,2)
+            if cur=="USD": moneda="USD"; v=round(v*fx,2)
             elif cur=="JSON":
                 win = text[max(0,m.start()-160):m.end()+160]
                 if re.search(r'"priceCurrency"\s*:\s*"USD"', win) or '"USD"' in win:
@@ -556,8 +523,7 @@ def search_urls(q, kws):
             _,_,links = grab(e)
             urls = rank_urls(links, kws, priority)
             if len(urls)>=2: return urls, urllib.parse.urlparse(e).netloc
-        except Exception:
-            continue
+        except Exception: continue
     return [], None
 
 def keywords_for(c):
@@ -565,17 +531,16 @@ def keywords_for(c):
     stop={"de","la","el","y","c/","x","por","(por","kg)","(incl.","solo"}
     return [w.strip('()".,') for w in base if w not in stop and len(w)>2][:10]
 
-def new_job(kind, total):
+def new_job(kind,total):
     j={"id":uid(),"kind":kind,"status":"corriendo","log":[],"results":{},
        "total":total,"done":0,"cancel":False,"started":NOW_ISO()}
     JOBS[j["id"]]=j
-    for k in list(JOBS.keys())[:-25]:
-        JOBS.pop(k, None)
+    for k in list(JOBS.keys())[:-25]: JOBS.pop(k,None)
     return j
 
 def jlog(j,msg):
     j["log"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
-    j["log"]=j["log"][-120:]
+    j["log"]=j["log"][-200:]
 
 def job_prices(ids):
     j=new_job("precios",len(ids)); spawn(_run_prices,j,ids); return j
@@ -588,11 +553,9 @@ def _run_prices(j,ids):
             c=CAT_BY_ID.get(iid)
             if not c: continue
             jlog(j,f"Buscando: {c['nombre']} …")
-            kws=keywords_for(c); base=pr[iid]["p"]
-            cands=[]
+            kws=keywords_for(c); base=pr[iid]["p"]; cands=[]
             ovurl=OVERRIDES.get(iid,{}).get("url") or c.get("url")
-            urls=[]
-            if ovurl: urls.append(ovurl)
+            urls=[ovurl] if ovurl else []
             q=f"{c['nombre']} precio Honduras lempiras {SETTINGS.get('ciudad','')}".strip()
             found,eng = search_urls(q,kws)
             if eng: jlog(j,f"  motor: {eng} → {len(found)} páginas")
@@ -641,8 +604,7 @@ def _run_fx(j):
             SETTINGS["fx"]={"valor":round(val,4),"fecha":TODAY(),"fuente":src}
             persist_settings()
             j["results"]={"fx":SETTINGS["fx"]}
-            jlog(j,f"USD/HNL = {val:.4f} ({src})")
-            j["status"]="listo"
+            jlog(j,f"USD/HNL = {val:.4f} ({src})"); j["status"]="listo"
         else:
             j["status"]="error"; jlog(j,"Sin fuente en línea; se mantiene el valor manual.")
         j["done"]=1
@@ -654,21 +616,16 @@ def job_infl():
 
 def _run_infl(j):
     try:
-        url=("https://api.worldbank.org/v2/country/HN/indicator/FP.CPI.TOTL.ZG"
-             "?format=json&per_page=6")
+        url="https://api.worldbank.org/v2/country/HN/indicator/FP.CPI.TOTL.ZG?format=json&per_page=6"
         txt,_,_=http_get(url,timeout=10)
-        d=json.loads(txt)
-        rec=None
+        d=json.loads(txt); rec=None
         for row in d[1]:
             if row.get("value") is not None: rec=row; break
         if rec:
-            SETTINGS["infl"]={"valor":round(float(rec["value"]),2),
-                              "anio":int(rec["date"]),
+            SETTINGS["infl"]={"valor":round(float(rec["value"]),2),"anio":int(rec["date"]),
                               "fuente":"Banco Mundial (FP.CPI.TOTL.ZG)"}
-            persist_settings()
-            j["results"]={"infl":SETTINGS["infl"]}
-            jlog(j,f"Inflación Honduras {rec['date']}: {rec['value']:.2f}%")
-            j["status"]="listo"
+            persist_settings(); j["results"]={"infl":SETTINGS["infl"]}
+            jlog(j,f"Inflación Honduras {rec['date']}: {rec['value']:.2f}%"); j["status"]="listo"
         else:
             j["status"]="error"; jlog(j,"Respuesta sin datos.")
         j["done"]=1
@@ -679,22 +636,19 @@ def apply_price(iid,precio,fuente,url="",evidencia=""):
     if iid not in CAT_BY_ID: raise ValueError("insumo desconocido")
     OVERRIDES[iid]={"precio":round(float(precio),2),"fecha":TODAY(),
                     "fuente":fuente,"url":url,"evidencia":str(evidencia)[:300]}
-    HISTORY.append({"insumo":iid,"precio":round(float(precio),2),
-                    "fecha":NOW_ISO(),"fuente":fuente})
+    HISTORY.append({"insumo":iid,"precio":round(float(precio),2),"fecha":NOW_ISO(),"fuente":fuente})
     HISTORY[:] = HISTORY[-500:]
     persist_prices()
 
 # ----------------------------------------------------------------------
-# Ítems y cómputo
+# Ítems / cómputo
 # ----------------------------------------------------------------------
 def mk_item(kind,key,cantidad,desc=None,desp=None,unidad=None,precio=None):
     if kind=="recipe":
         if key not in RECIPES: raise ValueError("receta desconocida: "+str(key))
         r=RECIPES[key]
-        apu={"mats":[list(x) for x in r["mats"]],
-             "crew":[list(x) for x in r["crew"]],
-             "rend":r["rend"],
-             "eq":[list(x) for x in r["eq"]]}
+        apu={"mats":[list(x) for x in r["mats"]],"crew":[list(x) for x in r["crew"]],
+             "rend":r["rend"],"eq":[list(x) for x in r["eq"]]}
         d=desc or r["desc"]; u=unidad or r["unidad"]
         dd=SETTINGS["desp_default"] if desp is None else desp
     elif kind=="supply":
@@ -729,8 +683,7 @@ def compute_project(p):
                 elif price<=0: warns.append(f"Sin precio: {CAT_BY_ID.get(mid,{}).get('nombre',mid)}")
                 q=c*desp; imp=q*price; mat+=imp
                 mdet.append([mid,c,q,price,imp])
-                cat=CAT_BY_ID.get(mid,{}).get("cat","")
-                if cat not in ("Mano de obra","Equipo y transporte"):
+                if CAT_BY_ID.get(mid,{}).get("cat","") not in ("Mano de obra","Equipo y transporte"):
                     compras[mid]=compras.get(mid,0)+q*float(it.get("cantidad",0))
             mo=0; ldet=[]
             rend=float(apu.get("rend",0) or 0)
@@ -749,9 +702,8 @@ def compute_project(p):
             aiu_v=cd*aiu_pct; pu=cd+aiu_v
             cant=float(it.get("cantidad",0)); tot=pu*cant
             if cant<=0: warns.append(f"Cantidad ≤ 0: «{it['desc']}»")
-            items[it["id"]]={"mat":mat,"mo":mo,"eq":eq,"her":her,"cd":cd,
-                             "aiu":aiu_v,"pu":pu,"tot":tot,
-                             "mdet":mdet,"ldet":ldet,"edet":edet}
+            items[it["id"]]={"mat":mat,"mo":mo,"eq":eq,"her":her,"cd":cd,"aiu":aiu_v,
+                             "pu":pu,"tot":tot,"mdet":mdet,"ldet":ldet,"edet":edet}
             ctot+=tot
             agg["mat"]+=mat*cant; agg["mo"]+=mo*cant; agg["eq"]+=eq*cant
             agg["her"]+=her*cant; agg["cd"]+=cd*cant; agg["aiu"]+=aiu_v*cant
@@ -768,12 +720,10 @@ def compute_project(p):
     for mid,q in compras.items():
         c=CAT_BY_ID.get(mid)
         if not c: continue
-        price=pr[mid]["p"]
-        step=float(c.get("step",1) or 0)
+        price=pr[mid]["p"]; step=float(c.get("step",1) or 0)
         qc=math.ceil(q/step)*step if step>0 else round(q,2)
-        crows.append({"id":mid,"nombre":c["nombre"],"unidad":c["unidad"],
-                      "cant":round(q,3),"compra":c["compra"],"qc":round(qc,3),
-                      "precio":price,"importe":round(qc*price,2)})
+        crows.append({"id":mid,"nombre":c["nombre"],"unidad":c["unidad"],"cant":round(q,3),
+                      "compra":c["compra"],"qc":round(qc,3),"precio":price,"importe":round(qc*price,2)})
     crows.sort(key=lambda r:-r["importe"])
     pareto=[]; acc=0; tot_c=sum(r["importe"] for r in crows) or 1
     for r in crows:
@@ -782,8 +732,7 @@ def compute_project(p):
     return {"items":items,"chapters":chapters,"agg":agg,"isv":isv,"grand":grand,
             "per_m2":per_m2,"compras":crows,"pareto":pareto,"warns":warns[:40],
             "prices":{k:v["p"] for k,v in pr.items()},
-            "prest":prest,"herp":herp,"aiu_pct":aiu_pct*100,
-            "fx":SETTINGS["fx"],"moneda":SETTINGS["moneda"]}
+            "prest":prest,"herp":herp,"aiu_pct":aiu_pct*100}
 
 # ----------------------------------------------------------------------
 # Calculadoras
@@ -863,8 +812,7 @@ def run_calc(op,pa):
         items.append(mk_item("recipe",r["id"],v))
     elif op=="muro":
         L=_f(pa.get("largo"),6); H=_f(pa.get("alto"),2.8)
-        area=L*H; esp=pa.get("esp","15")
-        rid="mamp15" if esp=="15" else "mamp10"
+        area=L*H; rid="mamp15" if pa.get("esp","15")=="15" else "mamp10"
         row("Área de muro",f"{area:.2f} m²")
         row("Bloques (12.5/m² + desp.)",f"{math.ceil(area*12.5*1.05)} u")
         row("Mortero aprox.",f"{area*0.022:.3f} m³")
@@ -876,7 +824,7 @@ def run_calc(op,pa):
         d=pa.get("diam","1/2")
         if d not in BAR_KG_M: d="1/2"
         n=_f(pa.get("n"),10); L=_f(pa.get("largo"),3)
-        kgm=BAR_KG_M[d]; kg=n*L*kgm; barras=math.ceil(n*L/6.0)
+        kg=n*L*BAR_KG_M[d]; barras=math.ceil(n*L/6.0)
         row("Peso total",f"{kg:.1f} kg  ({kg/QQ:.2f} qq)")
         row("Barras de 6 m a comprar",f"{barras} piezas")
         row("Alambre de amarre",f"{kg*0.025:.1f} lb")
@@ -892,8 +840,7 @@ def run_calc(op,pa):
     elif op=="cubierta":
         a=_f(pa.get("area"),60); pies=_f(pa.get("pies"),12)
         lid="lamina_g26_8" if pies==8 else "lamina_g26_12"
-        util=0.78*(pies*0.3048-0.15)
-        hojas=math.ceil(a/util*1.03)
+        hojas=math.ceil(a/(0.78*(pies*0.3048-0.15))*1.03)
         row("Láminas (solape incl.)",f"{hojas} piezas de {pies:.0f}'")
         row("Tornillos",f"{math.ceil(a*4)} u")
         items.append(mk_item("supply",lid,hojas))
@@ -947,8 +894,7 @@ def run_calc(op,pa):
                 mk_item("recipe","acero_hab",kg,desc="Acero en vigas/soleras"),
                 mk_item("recipe","formaleta",fm,desc="Formaleta de vigas/soleras")]
     elif op=="electrico":
-        n=_f(pa.get("n"),12)
-        row("Salidas completas",f"{n:.0f} puntos")
+        n=_f(pa.get("n"),12); row("Salidas completas",f"{n:.0f} puntos")
         items.append(mk_item("recipe","elect_sal",n))
     elif op=="sanitario":
         nd=_f(pa.get("desague"),5); na=_f(pa.get("agua"),6)
@@ -957,8 +903,7 @@ def run_calc(op,pa):
         row("Descargas",f"{nd:.0f}"); row("Agua potable",f"{na:.0f}")
     elif op=="unidades":
         v=_f(pa.get("valor"),1); de=pa.get("de","vara"); a=pa.get("a","m")
-        if de not in UNITS or a not in UNITS:
-            row("Error","Unidad no reconocida.")
+        if de not in UNITS or a not in UNITS: row("Error","Unidad no reconocida.")
         else:
             cd,fd=UNITS[de]; ca,fa=UNITS[a]
             if cd!=ca: row("Error","Categorías distintas (longitud/área/volumen/masa/capacidad).")
@@ -1012,21 +957,14 @@ def run_gen(op,pa):
         area=A*L; per=2*(A+L); hab=_f(pa.get("hab"),2); banos=_f(pa.get("banos"),1)
         npu=_f(pa.get("puertas"),3); bl=pa.get("bloque","15"); techo=pa.get("techo","lamina")
         nz=math.ceil(per/3)+2
-        vz=nz*0.8*0.8*0.25
-        vc=per*0.20*0.25
-        ncol=nz; vcol=ncol*0.15*0.15*H
-        vs=per*0.15*0.20
+        vz=nz*0.8*0.8*0.25; vc=per*0.20*0.25
+        ncol=nz; vcol=ncol*0.15*0.15*H; vs=per*0.15*0.20
         vanos=(npu+1)*0.8*2.1 + area*0.12
-        aext=max(0.0,per*H-vanos*0.7)
-        aint=max(0.0,(A+L)*0.9*H-vanos*0.3)
-        amu=aext+aint
-        chs.append(_ch("1. Preliminares",[
-            mk_item("recipe","limpieza",area*1.2),
-            mk_item("recipe","trazo",area)]))
+        aext=max(0.0,per*H-vanos*0.7); aint=max(0.0,(A+L)*0.9*H-vanos*0.3); amu=aext+aint
+        chs.append(_ch("1. Preliminares",[mk_item("recipe","limpieza",area*1.2),mk_item("recipe","trazo",area)]))
         exc=vz*1.3+per*0.3*0.4
         chs.append(_ch("2. Movimiento de tierras",[
-            mk_item("recipe","exc_manual",exc),
-            mk_item("recipe","relleno",area*0.10),
+            mk_item("recipe","exc_manual",exc), mk_item("recipe","relleno",area*0.10),
             mk_item("supply","viaje_acarreo",math.ceil(exc*1.25/6))]))
         chs.append(_ch("3. Cimentación",[
             mk_item("recipe","concreto210",vz,desc="Concreto en zapatas"),
@@ -1045,20 +983,16 @@ def run_gen(op,pa):
             mk_item("recipe","mamp15" if bl=="15" else "mamp10",aext,desc="Muros exteriores"),
             mk_item("recipe","mamp10",aint,desc="Muros interiores (bloque 10)")]))
         if techo=="vigueta":
-            chs.append(_ch("6. Losa",[
-                mk_item("recipe","losa_vigueta",area*1.05),
-                mk_item("recipe","apuntalam",area*1.05)]))
+            chs.append(_ch("6. Losa",[mk_item("recipe","losa_vigueta",area*1.05),
+                                        mk_item("recipe","apuntalam",area*1.05)]))
         else:
             at=area*1.25
             r=run_calc("cubierta",{"area":at,"pies":"12","cumalate":A/3})
             chs.append(_ch("6. Cubierta",[mk_item("recipe","estruct_mad",at)]+r["items"]))
-        ac=[]
-        ac.append(mk_item("recipe","repello",amu*2,desc="Repello interior y exterior"))
-        ac.append(mk_item("recipe","pintura_full",amu*2))
-        if pa.get("ceramica","si")=="si":
-            ac.append(mk_item("recipe","ceramica_full",area))
-        else:
-            ac.append(mk_item("recipe","piso_concreto",area))
+        ac=[mk_item("recipe","repello",amu*2,desc="Repello interior y exterior"),
+            mk_item("recipe","pintura_full",amu*2)]
+        ac.append(mk_item("recipe","ceramica_full",area) if pa.get("ceramica","si")=="si"
+                  else mk_item("recipe","piso_concreto",area))
         ac.append(mk_item("recipe","puerta_inst",npu+1))
         ac.append(mk_item("recipe","ventana_inst",round(area*0.12,1)))
         chs.append(_ch("7. Acabados",ac))
@@ -1066,24 +1000,16 @@ def run_gen(op,pa):
         chs.append(_ch("8. Instalaciones eléctricas",[
             mk_item("recipe","elect_sal",sal),
             mk_item("supply","interruptor",math.ceil(hab+banos+3)),
-            mk_item("supply","centro_carga",1),
-            mk_item("supply","breaker_1x20",4),
-            mk_item("supply","foco_led",math.ceil(hab+banos+4)),
-            mk_item("supply","electrodo",1)]))
-        hd=[mk_item("recipe","zanja",12),
-            mk_item("recipe","sanit_punto",banos*4+3),
-            mk_item("recipe","agua_punto",banos*3+3),
-            mk_item("supply","pvc_san4",2),
-            mk_item("supply","registro",2),
-            mk_item("supply","inodoro",banos),
-            mk_item("supply","lavamanos",banos),
-            mk_item("supply","llave_lav",banos),
-            mk_item("supply","mezcl_ducha",banos),
-            mk_item("supply","lavatrastos",1),
-            mk_item("supply","tanque_1100",1),
-            mk_item("supply","llave_paso",banos+2)]
-        chs.append(_ch("9. Hidrosanitario",hd))
-        resumen=f"Vivienda {area:.0f} m² — {len(sum([c['items'] for c in chs],[]))} ítems"
+            mk_item("supply","centro_carga",1), mk_item("supply","breaker_1x20",4),
+            mk_item("supply","foco_led",math.ceil(hab+banos+4)), mk_item("supply","electrodo",1)]))
+        chs.append(_ch("9. Hidrosanitario",[
+            mk_item("recipe","zanja",12), mk_item("recipe","sanit_punto",banos*4+3),
+            mk_item("recipe","agua_punto",banos*3+3), mk_item("supply","pvc_san4",2),
+            mk_item("supply","registro",2), mk_item("supply","inodoro",banos),
+            mk_item("supply","lavamanos",banos), mk_item("supply","llave_lav",banos),
+            mk_item("supply","mezcl_ducha",banos), mk_item("supply","lavatrastos",1),
+            mk_item("supply","tanque_1100",1), mk_item("supply","llave_paso",banos+2)]))
+        resumen=f"Vivienda {area:.0f} m² — {sum(len(c['items']) for c in chs)} ítems"
     elif op=="perimetral":
         Lg=_f(pa.get("largo"),30); H=_f(pa.get("alto"),2.4); sep=max(0.5,_f(pa.get("sep"),3))
         n=math.ceil(Lg/sep)+1; amu=Lg*H
@@ -1099,10 +1025,8 @@ def run_gen(op,pa):
             mk_item("recipe","mamp15",amu)]
         k=int(_f(pa.get("repello"),0))
         if k>0: it.append(mk_item("recipe","repello",amu*k))
-        if pa.get("puas")=="si":
-            it.append(mk_item("supply","alambre_puas",math.ceil(Lg*3)))
-        chs=[_ch("Muro perimetral",it)]
-        resumen=f"Muro {Lg:.0f} m × {H:.1f} m"
+        if pa.get("puas")=="si": it.append(mk_item("supply","alambre_puas",math.ceil(Lg*3)))
+        chs=[_ch("Muro perimetral",it)]; resumen=f"Muro {Lg:.0f} m × {H:.1f} m"
     elif op=="losa":
         a=_f(pa.get("area"),50)
         it=[mk_item("recipe","losa_vigueta",a),mk_item("recipe","apuntalam",a)]
@@ -1163,24 +1087,21 @@ def csv_compras(res):
     return "\ufeff"+buf.getvalue()
 
 def esc(s):
-    return (str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
-            .replace('"',"&quot;"))
+    return (str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace('"',"&quot;"))
 
 def L(v): return f"L {v:,.2f}"
 
 def report_html(p):
-    res=compute_project(p); s=SETTINGS
-    aiu=p.get("aiu") or s["aiu"]
-    h=[]
-    h.append("<!doctype html><html lang=es><head><meta charset=utf-8>")
-    h.append(f"<title>Presupuesto — {esc(p.get('nombre',''))}</title></head><body>")
-    h.append(f"<h1>{esc(p.get('nombre','Proyecto'))}</h1>")
-    h.append(f"<p>Cliente: {esc(p.get('cliente','—'))} · Ubicación: {esc(p.get('ubicacion','—'))} "
-             f"· Fecha: {esc(p.get('fecha',TODAY()))} · Área: {p.get('area',0)} m²</p>")
-    h.append(f"<p>Generado: {NOW_ISO()} · {APP_NAME} v{VERSION} · Moneda: HNL (L) · "
-             f"TC referencia: {s['fx']['valor']:.4f} HNL/USD ({esc(s['fx']['fuente'])})</p><hr>")
-    h.append("<h2>Resumen por capítulo</h2><table border=1 cellpadding=4>")
-    h.append("<tr><th>Capítulo</th><th>Total (L)</th><th>%</th></tr>")
+    res=compute_project(p); s=SETTINGS; aiu=p.get("aiu") or s["aiu"]
+    h=["<!doctype html><html lang=es><head><meta charset=utf-8>",
+       f"<title>Presupuesto — {esc(p.get('nombre',''))}</title></head><body>",
+       f"<h1>{esc(p.get('nombre','Proyecto'))}</h1>",
+       f"<p>Cliente: {esc(p.get('cliente','—'))} · Ubicación: {esc(p.get('ubicacion','—'))} "
+       f"· Fecha: {esc(p.get('fecha',TODAY()))} · Área: {p.get('area',0)} m²</p>",
+       f"<p>Generado: {NOW_ISO()} · {APP_NAME} v{VERSION} · TC: {s['fx']['valor']:.4f} HNL/USD "
+       f"({esc(s['fx']['fuente'])})</p><hr>",
+       "<h2>Resumen por capítulo</h2><table border=1 cellpadding=4>",
+       "<tr><th>Capítulo</th><th>Total (L)</th><th>%</th></tr>"]
     g=res["grand"] or 1
     for c in res["chapters"]:
         h.append(f"<tr><td>{esc(c['nombre'])}</td><td align=right>{c['total']:,.2f}</td>"
@@ -1191,9 +1112,8 @@ def report_html(p):
         h.append(f"<tr><td>ISV ({s['isv_tasa']:.0f}%)</td><td align=right>{res['isv']:,.2f}</td><td></td></tr>")
     h.append(f"<tr><td><b>TOTAL</b></td><td align=right><b>{res['grand']:,.2f}</b></td><td></td></tr></table>")
     if res["per_m2"]: h.append(f"<p>Costo por m²: <b>{L(res['per_m2'])}</b></p>")
-    h.append(f"<p>Desglose: Materiales {L(a['mat'])} · Mano de obra {L(a['mo'])} · "
-             f"Equipo {L(a['eq'])} · Herramientas {L(a['her'])} · "
-             f"AIU ({res['aiu_pct']:.1f}%) {L(a['aiu'])}</p>")
+    h.append(f"<p>Materiales {L(a['mat'])} · MO {L(a['mo'])} · Equipo {L(a['eq'])} · "
+             f"Herramientas {L(a['her'])} · AIU ({res['aiu_pct']:.1f}%) {L(a['aiu'])}</p>")
     h.append("<h2>Detalle y APU</h2>")
     for ch in p.get("chapters",[]):
         h.append(f"<h3>{esc(ch['nombre'])}</h3><table border=1 cellpadding=4>")
@@ -1203,67 +1123,56 @@ def report_html(p):
             h.append(f"<tr><td>{esc(it['desc'])}</td><td>{esc(it['unidad'])}</td>"
                      f"<td align=right>{it['cantidad']}</td><td align=right>{r['pu']:,.2f}</td>"
                      f"<td align=right>{r['tot']:,.2f}</td></tr>")
-            det=["<details><summary>APU</summary><table border=1 cellpadding=3>"]
-            det.append("<tr><th>Insumo</th><th>Cant/un</th><th>Cant c/desp</th><th>Precio</th><th>Importe/un</th></tr>")
+            det=["<details><summary>APU</summary><table border=1 cellpadding=3>",
+                 "<tr><th>Insumo</th><th>Cant/un</th><th>Cant c/desp</th><th>Precio</th><th>Importe/un</th></tr>"]
             for mid,c,q,price,imp in r["mdet"]:
-                det.append(f"<tr><td>{esc(CAT_BY_ID.get(mid,{}).get('nombre',mid))}</td>"
-                           f"<td>{c}</td><td>{q:.3f}</td><td align=right>{price:,.2f}</td>"
-                           f"<td align=right>{imp:,.2f}</td></tr>")
+                det.append(f"<tr><td>{esc(CAT_BY_ID.get(mid,{}).get('nombre',mid))}</td><td>{c}</td>"
+                           f"<td>{q:.3f}</td><td align=right>{price:,.2f}</td><td align=right>{imp:,.2f}</td></tr>")
             for rid,n,rate,cost in r["ldet"]:
                 det.append(f"<tr><td>MO: {esc(CAT_BY_ID.get(rid,{}).get('nombre',rid))} ×{n} "
-                           f"(rend. {(it.get('apu') or {}).get('rend',0)}/día, factor {s['prestaciones']:.2f})</td>"
-                           f"<td></td><td></td><td align=right>{rate:,.2f}</td>"
-                           f"<td align=right>{cost:,.2f}</td></tr>")
+                           f"(rend. {(it.get('apu') or {}).get('rend',0)}/día)</td><td></td><td></td>"
+                           f"<td align=right>{rate:,.2f}</td><td align=right>{cost:,.2f}</td></tr>")
             for eid,c,price,imp in r["edet"]:
-                det.append(f"<tr><td>EQ: {esc(CAT_BY_ID.get(eid,{}).get('nombre',eid))}</td>"
-                           f"<td>{c}</td><td></td><td align=right>{price:,.2f}</td>"
-                           f"<td align=right>{imp:,.2f}</td></tr>")
-            det.append(f"<tr><td>Herramientas ({s['herramientas']:.0f}% MO)</td><td></td><td></td>"
-                       f"<td></td><td align=right>{r['her']:,.2f}</td></tr>")
+                det.append(f"<tr><td>EQ: {esc(CAT_BY_ID.get(eid,{}).get('nombre',eid))}</td><td>{c}</td>"
+                           f"<td></td><td align=right>{price:,.2f}</td><td align=right>{imp:,.2f}</td></tr>")
+            det.append(f"<tr><td>Herramientas ({s['herramientas']:.0f}% MO)</td><td></td><td></td><td></td>"
+                       f"<td align=right>{r['her']:,.2f}</td></tr>")
             det.append(f"<tr><td><b>Costo directo</b></td><td></td><td></td><td></td>"
                        f"<td align=right><b>{r['cd']:,.2f}</b></td></tr>")
             det.append(f"<tr><td>AIU {res['aiu_pct']:.1f}%</td><td></td><td></td><td></td>"
                        f"<td align=right>{r['aiu']:,.2f}</td></tr></table></details>")
             h.append(f"<tr><td colspan=5>{''.join(det)}</td></tr>")
         h.append("</table>")
-    h.append("<h2>Lista de compras (redondeada a presentación)</h2><table border=1 cellpadding=4>")
+    h.append("<h2>Lista de compras</h2><table border=1 cellpadding=4>")
     h.append("<tr><th>Insumo</th><th>Cant. técnica</th><th>Comprar</th><th>Presentación</th><th>Precio</th><th>Importe</th></tr>")
     for r in res["compras"]:
         h.append(f"<tr><td>{esc(r['nombre'])}</td><td align=right>{r['cant']} {esc(r['unidad'])}</td>"
                  f"<td align=right><b>{r['qc']}</b></td><td>{esc(r['compra'])}</td>"
                  f"<td align=right>{r['precio']:,.2f}</td><td align=right>{r['importe']:,.2f}</td></tr>")
-    h.append("</table>")
-    h.append("<h2>Insumos críticos (80% del costo de materiales)</h2><ol>")
-    for r in res["pareto"]:
-        h.append(f"<li>{esc(r['nombre'])}: {L(r['importe'])}</li>")
+    h.append("</table><h2>Insumos críticos (80% del costo)</h2><ol>")
+    for r in res["pareto"]: h.append(f"<li>{esc(r['nombre'])}: {L(r['importe'])}</li>")
     h.append("</ol>")
     modo=p.get("isv_modo",s["isv_modo"])
-    nota={"incluido":"Los precios unitarios se consideran con ISV incluido.",
-          "agregar":f"Se agrega ISV del {s['isv_tasa']:.0f}% al subtotal.",
-          "ninguno":"No se aplica ISV en este presupuesto."}.get(modo,"")
+    nota={"incluido":"Precios con ISV incluido.","agregar":f"Se agrega ISV del {s['isv_tasa']:.0f}% al subtotal.",
+          "ninguno":"No se aplica ISV."}.get(modo,"")
     h.append("<h2>Condiciones</h2><ul>")
-    h.append(f"<li>{nota}</li>")
-    h.append(f"<li>AIU aplicado: A {aiu.get('a',0)}% · I {aiu.get('i',0)}% · U {aiu.get('u',0)}%.</li>")
-    h.append(f"<li>Mano de obra con factor de prestaciones {s['prestaciones']:.2f} y herramientas {s['herramientas']:.0f}% de MO.</li>")
-    h.append("<li>Precios referenciales sujetos a cotización formal del proveedor; verifique antes de contratar.</li>")
-    h.append("</ul><hr><p>_______________________<br>Elaborado por</p>")
-    h.append("<p><button onclick='window.print()'>Imprimir / Guardar PDF</button></p>")
-    h.append("</body></html>")
+    h.append(f"<li>{nota}</li><li>AIU: A {aiu.get('a',0)}% · I {aiu.get('i',0)}% · U {aiu.get('u',0)}%.</li>")
+    h.append(f"<li>Prestaciones ×{s['prestaciones']:.2f} · Herramientas {s['herramientas']:.0f}% MO.</li>")
+    h.append("<li>Precios referenciales sujetos a cotización formal del proveedor.</li></ul>")
+    h.append("<hr><p>_______________________<br>Elaborado por</p>")
+    h.append("<p><button onclick='window.print()'>Imprimir / Guardar PDF</button></p></body></html>")
     return "".join(h)
 
-def make_backup():
-    global LAST_BACKUP
-    name=f"respaldo_QTO_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-    path=os.path.join(DATA_DIR,name)
-    with zipfile.ZipFile(path,"w",zipfile.ZIP_DEFLATED) as z:
+def make_backup(dest=None):
+    if dest is None:
+        dest=os.path.join(DATA_DIR,f"respaldo_QTO_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip")
+    with zipfile.ZipFile(dest,"w",zipfile.ZIP_DEFLATED) as z:
         for fn in ("settings.json","price_overrides.json","price_history.json"):
             fp=os.path.join(DATA_DIR,fn)
             if os.path.exists(fp): z.write(fp,fn)
-        pdir=paths()["projects"]
-        for fn in os.listdir(pdir):
-            if fn.endswith(".json"): z.write(os.path.join(pdir,fn),"projects/"+fn)
-    LAST_BACKUP=path
-    return name
+        for fn in os.listdir(paths()["projects"]):
+            if fn.endswith(".json"): z.write(os.path.join(paths()["projects"],fn),"projects/"+fn)
+    return dest
 
 def restore_backup(raw):
     z=zipfile.ZipFile(io.BytesIO(raw))
@@ -1275,165 +1184,6 @@ def restore_backup(raw):
             os.makedirs(os.path.dirname(dest),exist_ok=True)
             with open(dest,"wb") as f: f.write(z.read(n))
     load_state()
-
-# ----------------------------------------------------------------------
-# Servidor HTTP local
-# ----------------------------------------------------------------------
-SHUTDOWN_EVENT=threading.Event()
-
-class Handler(BaseHTTPRequestHandler):
-    server_version=f"QTOHN/{VERSION}"
-    def log_message(self,*a): pass
-
-    def _send(self,code,body,ctype="application/json; charset=utf-8",extra=None):
-        if isinstance(body,str): body=body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type",ctype)
-        self.send_header("Content-Length",str(len(body)))
-        self.send_header("Cache-Control","no-store")
-        if extra:
-            for k,v in extra.items(): self.send_header(k,v)
-        self.end_headers()
-        try: self.wfile.write(body)
-        except Exception: pass
-
-    def _json(self,obj,code=200):
-        self._send(code,json.dumps(obj,ensure_ascii=False,default=str))
-
-    def _body(self):
-        n=int(self.headers.get("Content-Length",0) or 0)
-        if n>8_000_000: raise ValueError("cuerpo demasiado grande")
-        return self.rfile.read(n) if n else b""
-
-    def _ok_host(self):
-        host=(self.headers.get("Host") or "").split(":")[0].lower()
-        return host in ("127.0.0.1","localhost","[::1]","::1")
-
-    def do_GET(self):
-        if not self._ok_host(): return self._send(403,"host no permitido","text/plain; charset=utf-8")
-        u=urllib.parse.urlparse(self.path); q=urllib.parse.parse_qs(u.query); path=u.path
-        try:
-            if path=="/": return self._send(200,PAGE,"text/html; charset=utf-8")
-            if path=="/favicon.ico": return self._send(204,b"","image/x-icon")
-            if path=="/api/ping": return self._json({"app":APP_ID,"version":VERSION})
-            if path=="/api/bootstrap":
-                return self._json({"settings":SETTINGS,"catalog":catalog_view(),
-                    "recipes":[{"id":r["id"],"desc":r["desc"],"unidad":r["unidad"]} for r in RECIPES.values()],
-                    "calc_ops":CALC_OPS,"gen_ops":GEN_OPS,"version":VERSION,
-                    "data_dir":DATA_DIR,"base_date":BASE_DATE.isoformat()})
-            if path=="/api/projects":
-                out=[]
-                for fn in os.listdir(paths()["projects"]):
-                    if fn.endswith(".json"):
-                        fp=os.path.join(paths()["projects"],fn)
-                        d=load_json(fp,{})
-                        out.append({"id":d.get("id",fn[:-5]),"nombre":d.get("nombre",fn),
-                                    "fecha":d.get("fecha",""),"mtime":os.path.getmtime(fp)})
-                out.sort(key=lambda x:-x["mtime"])
-                return self._json(out)
-            if path=="/api/projects/get":
-                pid=re.sub(r"[^\w-]","",q.get("id",[""])[0])
-                d=load_json(os.path.join(paths()["projects"],pid+".json"),None)
-                return self._json(d) if d else self._json({"error":"no existe"},404)
-            if path=="/api/net/job":
-                j=JOBS.get(q.get("id",[""])[0])
-                return self._json(j or {"error":"job no existe"})
-            if path=="/api/net/history":
-                iid=q.get("id",[""])[0]
-                return self._json([h for h in HISTORY if h["insumo"]==iid][-10:])
-            if path=="/api/backup":
-                return self._json({"ok":True,"file":make_backup()})
-            if path=="/report":
-                pid=re.sub(r"[^\w-]","",q.get("id",[""])[0])
-                d=load_json(os.path.join(paths()["projects"],pid+".json"),None)
-                if not d: return self._send(404,"Proyecto no guardado.","text/plain; charset=utf-8")
-                return self._send(200,report_html(d),"text/html; charset=utf-8")
-            if path=="/download":
-                kind=q.get("kind",[""])[0]; pid=re.sub(r"[^\w-]","",q.get("id",[""])[0])
-                if kind=="backup":
-                    if not LAST_BACKUP or not os.path.exists(LAST_BACKUP): make_backup()
-                    with open(LAST_BACKUP,"rb") as f: data=f.read()
-                    return self._send(200,data,"application/zip",
-                        {"Content-Disposition":f'attachment; filename="{os.path.basename(LAST_BACKUP)}"'})
-                d=load_json(os.path.join(paths()["projects"],pid+".json"),None)
-                if not d: return self._send(404,"Primero guarde el proyecto.","text/plain; charset=utf-8")
-                if kind=="json":
-                    return self._send(200,json.dumps(d,ensure_ascii=False,indent=1),
-                        "application/json",{"Content-Disposition":f'attachment; filename="proyecto_{pid}.json"'})
-                res=compute_project(d)
-                if kind=="csv_presup": txt,name=csv_presup(d,res),f"presupuesto_{pid}.csv"
-                elif kind=="csv_compras": txt,name=csv_compras(res),f"compras_{pid}.csv"
-                else: return self._send(400,"tipo inválido","text/plain; charset=utf-8")
-                return self._send(200,txt.encode("utf-8"),"text/csv; charset=utf-8",
-                                  {"Content-Disposition":f'attachment; filename="{name}"'})
-            return self._send(404,"no encontrado","text/plain; charset=utf-8")
-        except Exception as ex:
-            cprint("GET error:",traceback.format_exc())
-            return self._json({"error":str(ex)},500)
-
-    def do_POST(self):
-        if not self._ok_host(): return self._send(403,"host no permitido","text/plain; charset=utf-8")
-        origin=self.headers.get("Origin")
-        if origin and "127.0.0.1" not in origin and "localhost" not in origin:
-            return self._send(403,"origen no permitido","text/plain; charset=utf-8")
-        u=urllib.parse.urlparse(self.path); path=u.path
-        try:
-            raw=self._body()
-            if path=="/api/restore":
-                restore_backup(raw); return self._json({"ok":True})
-            d=json.loads(raw.decode("utf-8")) if raw else {}
-            if path=="/api/projects/save":
-                p=d.get("project") or d
-                pid=re.sub(r"[^\w-]","",p.get("id") or uid()); p["id"]=pid
-                save_json(os.path.join(paths()["projects"],pid+".json"),p)
-                SETTINGS["last_project"]=pid; persist_settings()
-                return self._json({"ok":True,"id":pid})
-            if path=="/api/projects/delete":
-                pid=re.sub(r"[^\w-]","",d.get("id",""))
-                fp=os.path.join(paths()["projects"],pid+".json")
-                if os.path.exists(fp): os.remove(fp)
-                return self._json({"ok":True})
-            if path=="/api/compute":
-                return self._json(compute_project(d.get("project",d)))
-            if path=="/api/mkitem":
-                return self._json(mk_item(d.get("kind","supply"),d.get("key",""),
-                    d.get("cantidad",1),d.get("desc"),d.get("desp"),d.get("unidad"),d.get("precio")))
-            if path=="/api/calc/run":
-                return self._json(run_calc(d.get("op"),d.get("params",{})))
-            if path=="/api/gen/run":
-                return self._json(run_gen(d.get("op"),d.get("params",{})))
-            if path=="/api/settings":
-                SETTINGS.update(d.get("settings",{})); persist_settings()
-                return self._json({"ok":True,"settings":SETTINGS})
-            if path=="/api/net/prices":
-                ids=[i for i in d.get("ids",[]) if i in CAT_BY_ID]
-                return self._json(job_prices(ids))
-            if path=="/api/net/fx": return self._json(job_fx())
-            if path=="/api/net/infl": return self._json(job_infl())
-            if path=="/api/net/cancel":
-                j=JOBS.get(d.get("id"))
-                if j: j["cancel"]=True
-                return self._json({"ok":True})
-            if path=="/api/net/apply":
-                apply_price(d["insumo"],d["precio"],d.get("fuente","Manual"),
-                            d.get("url",""),d.get("evidencia",""))
-                return self._json({"ok":True,"catalog":catalog_view()})
-            if path=="/api/net/source":
-                iid=d.get("insumo")
-                if iid not in CAT_BY_ID: return self._json({"error":"insumo desconocido"},400)
-                ov=OVERRIDES.setdefault(iid,{})
-                ov["url"]=d.get("url",""); persist_prices()
-                return self._json({"ok":True})
-            if path=="/api/import":
-                items=import_csv_text(d.get("csv",""))
-                return self._json({"items":items,"n":len(items)})
-            if path=="/api/shutdown":
-                self._json({"ok":True}); SHUTDOWN_EVENT.set()
-                return
-            return self._json({"error":"ruta inválida"},404)
-        except Exception as ex:
-            cprint("POST error:",traceback.format_exc())
-            return self._json({"error":str(ex)},500)
 
 def import_csv_text(txt):
     txt=str(txt).lstrip("\ufeff")
@@ -1450,12 +1200,9 @@ def import_csv_text(txt):
             for i,h in enumerate(hdr):
                 if n in h: return i
         return None
-    ci_d=col("descripcion","concepto","detalle","item")
-    ci_u=col("unidad","un")
-    ci_c=col("cantidad","cant","qty")
-    ci_p=col("precio unitario","p.unitario","p.u","precio","pu","unitario","costo")
-    out=[]
-    start=1 if ci_d is not None else 0
+    ci_d=col("descripcion","concepto","detalle","item"); ci_u=col("unidad","un")
+    ci_c=col("cantidad","cant","qty"); ci_p=col("precio unitario","p.unitario","p.u","precio","pu","unitario","costo")
+    out=[]; start=1 if ci_d is not None else 0
     for r in rows[start:]:
         if not r: continue
         desc=r[ci_d] if ci_d is not None and ci_d<len(r) else r[0]
@@ -1469,921 +1216,1098 @@ def import_csv_text(txt):
     return out
 
 # ----------------------------------------------------------------------
-# Interfaz (HTML + JS, estilos nativos)
+# Diálogos Tkinter
 # ----------------------------------------------------------------------
-PAGE = r'''<!doctype html>
-<html lang="es">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QTO Honduras</title>
-</head>
-<body>
-<h1>QTO Honduras <small>— cuantificación, APU y presupuesto</small></h1>
-<p>
- Proyecto: <select id="proj_sel" onchange="openProject(this.value)"></select>
- <button onclick="newProject()">Nuevo</button>
- <button onclick="saveProject(false)">Guardar</button>
- <button onclick="dupProject()">Duplicar</button>
- <button onclick="delProject()">Eliminar</button>
- <span id="save_lbl"></span>
- | Moneda: <select id="mon_sel" onchange="setMoneda(this.value)"><option value="HNL">Lempiras (L)</option><option value="USD">Dólares ($)</option></select>
- <span id="fx_lbl"></span>
- | <button onclick="undo()">Deshacer (Ctrl+Z)</button>
-</p>
-<p>
- <button onclick="setTab('presup')" id="tb_presup"><b>Presupuesto</b></button>
- <button onclick="setTab('precios')" id="tb_precios">Precios y red</button>
- <button onclick="setTab('calc')" id="tb_calc">Calculadoras</button>
- <button onclick="setTab('gen')" id="tb_gen">Generadores</button>
- <button onclick="setTab('compras')" id="tb_compras">Lista de compras</button>
- <button onclick="setTab('reportes')" id="tb_reportes">Reportes</button>
- <button onclick="setTab('ajustes')" id="tb_ajustes">Ajustes</button>
- <button onclick="setTab('ayuda')" id="tb_ayuda">Ayuda</button>
-</p>
-<hr>
+def money(v):
+    if v is None: return "—"
+    try: v=float(v)
+    except Exception: return "—"
+    if SETTINGS.get("moneda")=="USD":
+        fx=float(SETTINGS["fx"]["valor"]) or 26.3
+        return f"$ {v/fx:,.2f}"
+    return f"L {v:,.2f}"
 
-<div id="tab_presup">
- <fieldset><legend>Datos del proyecto</legend>
-  Nombre <input id="m_nombre" size="30" onchange="updMeta('nombre',this.value)">
-  Cliente <input id="m_cliente" size="20" onchange="updMeta('cliente',this.value)">
-  Ubicación <input id="m_ubicacion" size="20" onchange="updMeta('ubicacion',this.value)">
-  Área m² <input id="m_area" type="number" step="0.01" size="6" onchange="updMeta('area',this.value)">
-  Fecha <input id="m_fecha" type="date" onchange="updMeta('fecha',this.value)">
- </fieldset>
- <fieldset><legend>Parámetros de costo</legend>
-  A% <input id="a_a" type="number" step="0.1" size="4" onchange="updAiu()">
-  I% <input id="a_i" type="number" step="0.1" size="4" onchange="updAiu()">
-  U% <input id="a_u" type="number" step="0.1" size="4" onchange="updAiu()">
-  ISV <select id="a_isv" onchange="updMeta('isv_modo',this.value)">
-   <option value="incluido">Incluido en precios</option>
-   <option value="agregar">Agregar al subtotal</option>
-   <option value="ninguno">No aplicar</option></select>
-  <span id="param_lbl"></span>
- </fieldset>
- <p>
-  Agregar:
-  <select id="add_kind" onchange="fillAddSel()">
-   <option value="recipe">Actividad con APU</option>
-   <option value="supply">Insumo directo</option>
-   <option value="custom">Ítem libre</option>
-  </select>
-  <select id="add_key"></select>
-  <span id="add_custom" hidden>
-   <input id="add_desc" placeholder="Descripción" size="25">
-   <input id="add_unidad" placeholder="Unidad" size="5">
-   <input id="add_precio" type="number" step="0.01" placeholder="P.U. directo" size="8">
-  </span>
-  Cantidad <input id="add_cant" type="number" step="0.01" value="1" size="6">
-  Capítulo <select id="add_ch"></select>
-  <button onclick="addItem()">Agregar ítem</button>
-  | <input id="new_ch_name" placeholder="Nuevo capítulo" size="15">
-  <button onclick="addChapter()">Crear capítulo</button>
- </p>
- <table border="1" cellpadding="4" id="items_table" width="100%"></table>
- <h3>Totales</h3>
- <div id="totbox"></div>
- <div id="warns"></div>
-</div>
+class ItemDialog(tk.Toplevel):
+    def __init__(self, app, ch, it):
+        super().__init__(app.root)
+        self.app=app; self.ch=ch; self.it=it; self.result=None
+        self.title("Editar ítem"); self.transient(app.root); self.grab_set()
+        self.resizable(False,False)
+        f=ttk.Frame(self,padding=10); f.pack(fill="both",expand=True)
+        ttk.Label(f,text="Descripción").grid(row=0,column=0,sticky="w")
+        self.desc=ttk.Entry(f,width=52); self.desc.grid(row=0,column=1,columnspan=3,sticky="we",pady=2)
+        self.desc.insert(0,it["desc"])
+        ttk.Label(f,text="Unidad").grid(row=1,column=0,sticky="w")
+        self.unidad=ttk.Entry(f,width=8); self.unidad.grid(row=1,column=1,sticky="w")
+        self.unidad.insert(0,it["unidad"])
+        ttk.Label(f,text="Cantidad").grid(row=1,column=2,sticky="e")
+        self.cant=ttk.Entry(f,width=10); self.cant.grid(row=1,column=3,sticky="w")
+        self.cant.insert(0,str(it["cantidad"]))
+        ttk.Label(f,text="Desperdicio %").grid(row=2,column=0,sticky="w")
+        self.desp=ttk.Entry(f,width=8); self.desp.grid(row=2,column=1,sticky="w")
+        self.desp.insert(0,str(it.get("desp",0)))
+        ttk.Label(f,text="P. directo (vacío=auto)").grid(row=2,column=2,sticky="e")
+        self.ov=ttk.Entry(f,width=10); self.ov.grid(row=2,column=3,sticky="w")
+        if it.get("override") is not None: self.ov.insert(0,str(it["override"]))
+        ttk.Label(f,text="Capítulo").grid(row=3,column=0,sticky="w")
+        self.chcb=ttk.Combobox(f,state="readonly",width=30,
+                               values=[c["nombre"] for c in app.P["chapters"]])
+        self.chcb.grid(row=3,column=1,columnspan=3,sticky="w")
+        self.chcb.current(app.P["chapters"].index(ch))
+        bf=ttk.Frame(f); bf.grid(row=4,column=0,columnspan=4,pady=(10,0),sticky="e")
+        ttk.Button(bf,text="Aceptar",command=self.ok).pack(side="left",padx=4)
+        ttk.Button(bf,text="Cancelar",command=self.destroy).pack(side="left")
+        self.bind("<Return>",lambda e:self.ok()); self.bind("<Escape>",lambda e:self.destroy())
+        self.desc.focus_set()
+    def ok(self):
+        cant=parse_num(self.cant.get()); desp=parse_num(self.desp.get())
+        ov=self.ov.get().strip(); ovn=parse_num(ov) if ov else None
+        if cant is None: messagebox.showerror("Valor inválido","Cantidad inválida.",parent=self); return
+        self.result={"desc":self.desc.get().strip() or "Ítem","unidad":self.unidad.get().strip() or "u",
+                     "cantidad":cant,"desp":desp if desp is not None else 0.0,
+                     "override":ovn,"ch_idx":self.chcb.current()}
+        self.destroy()
 
-<div id="tab_precios" hidden>
- <fieldset><legend>Tipo de cambio e inflación</legend>
-  <span id="fx_info"></span>
-  <button onclick="refreshFx()">Actualizar TC en línea</button>
-  <button onclick="refreshInfl()">Actualizar inflación (Banco Mundial)</button>
-  <p>TC manual: <input id="fx_manual" type="number" step="0.0001" size="8">
-   <button onclick="setFxManual()">Fijar</button>
-   Inflación anual % manual: <input id="infl_manual" type="number" step="0.1" size="5">
-   <button onclick="setInflManual()">Fijar</button>
-   <label><input type="checkbox" id="ajustar_infl" onchange="SET.ajustar_inflacion=this.checked;saveSettings();compute()"> Ajustar precios base por inflación</label></p>
- </fieldset>
- <p>
-  Filtro <input id="pfilter" size="25" oninput="renderPrices()" placeholder="nombre, categoría, alias…">
-  <button onclick="startPrices(selectedIds())">Buscar en red (seleccionados)</button>
-  <button onclick="startPrices(CAT.map(c=>c.id))">Buscar TODO (lento)</button>
-  <button onclick="cancelJob()">Cancelar sondeo</button>
-  <span id="job_lbl"></span>
- </p>
- <table border="1" cellpadding="3" id="ptable" width="100%"></table>
- <h3>Candidatos encontrados</h3>
- <div id="cands"><p>Sin sondeo aún. Seleccione insumos y pulse «Buscar en red». Cada candidato muestra su evidencia y fuente; aplique solo los que considere válidos.</p></div>
- <h3>Bitácora de red</h3>
- <pre id="netlog"></pre>
-</div>
+class RowDialog(tk.Toplevel):
+    def __init__(self, app, section, current=None):
+        super().__init__(app.root)
+        self.result=None; self.title("Insumo"); self.transient(app.root); self.grab_set()
+        self.resizable(False,False)
+        if section=="crew": pool=[c for c in CATALOG if c["cat"]=="Mano de obra"]
+        elif section=="eq": pool=[c for c in CATALOG if c["cat"]=="Equipo y transporte"]
+        else: pool=[c for c in CATALOG if c["cat"] not in ("Mano de obra","Equipo y transporte")]
+        self.pool=pool
+        f=ttk.Frame(self,padding=10); f.pack(fill="both",expand=True)
+        ttk.Label(f,text="Insumo / recurso").grid(row=0,column=0,sticky="w")
+        self.cb=ttk.Combobox(f,state="readonly",width=48,values=[c["nombre"] for c in pool])
+        self.cb.grid(row=0,column=1,pady=2)
+        ttk.Label(f,text="Cantidad por unidad").grid(row=1,column=0,sticky="w")
+        self.q=ttk.Entry(f,width=12); self.q.grid(row=1,column=1,sticky="w")
+        if current:
+            ids=[c["id"] for c in pool]
+            if current[0] in ids: self.cb.current(ids.index(current[0]))
+            elif pool: self.cb.current(0)
+            self.q.insert(0,str(current[1]))
+        else:
+            if pool: self.cb.current(0)
+            self.q.insert(0,"1")
+        bf=ttk.Frame(f); bf.grid(row=2,column=0,columnspan=2,pady=(10,0),sticky="e")
+        ttk.Button(bf,text="Aceptar",command=self.ok).pack(side="left",padx=4)
+        ttk.Button(bf,text="Cancelar",command=self.destroy).pack(side="left")
+        self.bind("<Return>",lambda e:self.ok()); self.bind("<Escape>",lambda e:self.destroy())
+    def ok(self):
+        i=self.cb.current()
+        if i<0: return
+        q=parse_num(self.q.get())
+        if q is None: messagebox.showerror("Valor inválido","Cantidad inválida.",parent=self); return
+        self.result=[self.pool[i]["id"],q]; self.destroy()
 
-<div id="tab_calc" hidden>
- <p>Operación: <select id="calc_op" onchange="calcForm()"></select>
-  <button onclick="runCalc()">Calcular</button></p>
- <div id="calc_form"></div>
- <div id="calc_out"></div>
-</div>
+class ApuDialog(tk.Toplevel):
+    def __init__(self, app, it):
+        super().__init__(app.root)
+        self.app=app; self.it=it
+        self.title("APU — "+it["desc"]); self.transient(app.root); self.geometry("860x640")
+        top=ttk.Frame(self,padding=8); top.pack(fill="both",expand=True)
+        ttk.Label(top,text=f"Unidad: {it['unidad']} · Desperdicio: {it.get('desp',0)}%").pack(anchor="w")
+        self.cost_lbl=ttk.Label(top,text=""); self.cost_lbl.pack(anchor="w",pady=(0,6))
+        nb=ttk.Notebook(top); nb.pack(fill="both",expand=True)
+        self.trees={}
+        for sec,title,cols in (
+            ("mats","Materiales",("insumo","cant","precio","importe")),
+            ("crew","Mano de obra",("recurso","cuadrilla","jornal","costo")),
+            ("eq","Equipo",("insumo","cant","precio","importe"))):
+            fr=ttk.Frame(nb,padding=6); nb.add(fr,text=title)
+            if sec=="crew":
+                rf=ttk.Frame(fr); rf.pack(fill="x")
+                ttk.Label(rf,text="Rendimiento de cuadrilla ("+it["unidad"]+"/día):").pack(side="left")
+                self.rend=ttk.Entry(rf,width=8); self.rend.pack(side="left",padx=4)
+                self.rend.insert(0,str(it["apu"].get("rend",0)))
+                self.rend.bind("<FocusOut>",self.rend_changed); self.rend.bind("<Return>",self.rend_changed)
+            tv=ttk.Treeview(fr,columns=cols,show="headings",height=10)
+            for c,w in zip(cols,(340,90,110,120)):
+                tv.heading(c,text=c.capitalize()); tv.column(c,width=w,anchor="e" if c!="insumo" and c!="recurso" else "w")
+            tv.pack(fill="both",expand=True)
+            tv.bind("<Double-1>",lambda e,s=sec:self.edit_row(s))
+            bf=ttk.Frame(fr); bf.pack(fill="x",pady=4)
+            ttk.Button(bf,text="Agregar",command=lambda s=sec:self.add_row(s)).pack(side="left")
+            ttk.Button(bf,text="Editar",command=lambda s=sec:self.edit_row(s)).pack(side="left",padx=4)
+            ttk.Button(bf,text="Quitar",command=lambda s=sec:self.del_row(s)).pack(side="left")
+            self.trees[sec]=tv
+        ttk.Button(top,text="Cerrar",command=self.destroy).pack(anchor="e",pady=(6,0))
+        self.refresh()
+    def rend_changed(self,e=None):
+        v=parse_num(self.rend.get())
+        self.it["apu"]["rend"]=v if v is not None else 0.0
+        self.app.mark_dirty(); self.refresh()
+    def refresh(self):
+        pr=effective_prices(); it=self.it; apu=it["apu"]; desp=1+float(it.get("desp",0))/100
+        mat=0
+        tv=self.trees["mats"]; tv.delete(*tv.get_children(""))
+        for i,(mid,c) in enumerate(apu.get("mats",[])):
+            p=pr.get(mid,{}).get("p",0); imp=c*desp*p; mat+=imp
+            tv.insert("", "end", iid=str(i), values=(CAT_BY_ID.get(mid,{}).get("nombre",mid),c,money(p),money(imp)))
+        mo=0; rend=float(apu.get("rend",0) or 0)
+        tv=self.trees["crew"]; tv.delete(*tv.get_children(""))
+        for i,(rid,n) in enumerate(apu.get("crew",[])):
+            rate=pr.get(rid,{}).get("p",0); cost=rate*n/rend*float(SETTINGS["prestaciones"]) if rend>0 else 0
+            mo+=cost
+            tv.insert("", "end", iid=str(i), values=(CAT_BY_ID.get(rid,{}).get("nombre",rid),n,money(rate),money(cost)))
+        eq=0
+        tv=self.trees["eq"]; tv.delete(*tv.get_children(""))
+        for i,(eid,c) in enumerate(apu.get("eq",[])):
+            p=pr.get(eid,{}).get("p",0); imp=c*p; eq+=imp
+            tv.insert("", "end", iid=str(i), values=(CAT_BY_ID.get(eid,{}).get("nombre",eid),c,money(p),money(imp)))
+        her=mo*float(SETTINGS["herramientas"])/100
+        cd=mat+mo+eq+her
+        if it.get("override") is not None: cd=float(it["override"])
+        aiu=self.app.aiu_pct()/100
+        self.cost_lbl.config(text=f"Costo directo: {money(cd)}  ·  P.U. con AIU: {money(cd*(1+aiu))}")
+    def add_row(self,sec):
+        d=RowDialog(self.app,sec); self.wait_window(d)
+        if d.result:
+            self.it["apu"][sec].append(d.result)
+            self.app.mark_dirty(); self.refresh()
+    def edit_row(self,sec):
+        tv=self.trees[sec]; sel=tv.selection()
+        if not sel: return
+        i=int(sel[0]); cur=self.it["apu"][sec][i]
+        d=RowDialog(self.app,sec,cur); self.wait_window(d)
+        if d.result:
+            self.it["apu"][sec][i]=d.result
+            self.app.mark_dirty(); self.refresh()
+    def del_row(self,sec):
+        tv=self.trees[sec]; sel=tv.selection()
+        if not sel: return
+        self.it["apu"][sec].pop(int(sel[0]))
+        self.app.mark_dirty(); self.refresh()
 
-<div id="tab_gen" hidden>
- <p>Tipo: <select id="gen_op" onchange="genForm()"></select>
-  <button onclick="runGen()">Generar vista previa</button></p>
- <div id="gen_form"></div>
- <div id="gen_out"></div>
-</div>
-
-<div id="tab_compras" hidden>
- <p><button onclick="dl('csv_compras')">Exportar CSV de compras</button>
- Consolidado de materiales con redondeo a presentación comercial (sacos, piezas, cajas, quintales…).</p>
- <div id="compras_box"></div>
-</div>
-
-<div id="tab_reportes" hidden>
- <p>
-  <button onclick="openReport()">Reporte completo (imprimir / PDF)</button>
-  <button onclick="dl('csv_presup')">CSV presupuesto</button>
-  <button onclick="dl('csv_compras')">CSV compras</button>
-  <button onclick="dl('json')">Proyecto JSON</button>
- </p>
- <p>Importar CSV (columnas: descripcion; unidad; cantidad; precio):<br>
-  <input type="file" id="imp_file" accept=".csv,.txt">
-  <button onclick="importCsv()">Importar al presupuesto</button></p>
- <div id="rep_summary"></div>
-</div>
-
-<div id="tab_ajustes" hidden>
- <fieldset><legend>General</legend>
-  Ciudad <input id="s_ciudad" size="15">
-  Factor prestaciones MO <input id="s_prest" type="number" step="0.01" size="5">
-  Herramientas % MO <input id="s_herr" type="number" step="0.1" size="5">
-  Desperdicio % por defecto <input id="s_desp" type="number" step="0.1" size="5">
-  ISV % <input id="s_isvt" type="number" step="0.1" size="5">
-  <label><input type="checkbox" id="s_auto"> Aplicar automáticamente candidatos de alta confianza</label>
-  <p><button onclick="saveSettingsFromForm()">Guardar ajustes</button></p>
- </fieldset>
- <fieldset><legend>Dominios priorizados en búsquedas (uno por línea)</legend>
-  <textarea id="s_doms" rows="4" cols="50"></textarea>
- </fieldset>
- <fieldset><legend>Jornales y equipo (L/día o L/hora)</legend>
-  <table border="1" cellpadding="3" id="mo_table"></table>
- </fieldset>
- <fieldset><legend>Datos y respaldo</legend>
-  <p>Carpeta de datos: <code id="s_dir"></code></p>
-  <button onclick="backup()">Crear respaldo .zip</button>
-  <span id="bk_lbl"></span>
-  <p>Restaurar respaldo: <input type="file" id="rs_file" accept=".zip">
-   <button onclick="restore()">Restaurar</button></p>
-  <button onclick="shutdownApp()">Cerrar aplicación</button>
- </fieldset>
-</div>
-
-<div id="tab_ayuda" hidden>
- <h3>Unidades usadas en Honduras</h3>
- <table border="1" cellpadding="4">
-  <tr><th>Unidad</th><th>Equivalencia</th></tr>
-  <tr><td>Vara</td><td>0.8359 m (1 m ≈ 1.196 varas)</td></tr>
-  <tr><td>Quintal (qq)</td><td>100 lb = 45.36 kg</td></tr>
-  <tr><td>Saco de cemento</td><td>42.5 kg</td></tr>
-  <tr><td>Pie tablar (pt)</td><td>1" × 12" × 1' de madera</td></tr>
-  <tr><td>Bloque estándar</td><td>15×20×40 cm (6") · 12.5 bloques/m²</td></tr>
-  <tr><td>Galón</td><td>3.785 L</td></tr>
- </table>
- <h3>Cómo se calcula cada precio unitario (APU)</h3>
- <ul>
-  <li><b>Materiales</b>: cantidades por unidad × precio efectivo × (1 + desperdicio%).</li>
-  <li><b>Mano de obra</b>: Σ(jornal × cuadrilla) ÷ rendimiento diario × factor de prestaciones.</li>
-  <li><b>Equipo</b>: alquiler por unidad de ítem.</li>
-  <li><b>Herramientas</b>: % de la mano de obra.</li>
-  <li><b>Costo directo</b> = materiales + MO + equipo + herramientas. Luego se aplica <b>AIU</b> (Administración, Imprevistos, Utilidad).</li>
-  <li><b>ISV</b>: 15% en Honduras; configurable como incluido, agregado o no aplicado.</li>
- </ul>
- <h3>Precios y red</h3>
- <ul>
-  <li>Los precios base son referenciales (dic-2026) y totalmente editables.</li>
-  <li>«Buscar en red» consulta buscadores públicos y páginas de proveedores; extrae montos en L/$ con su contexto y los propone como candidatos. Usted confirma.</li>
-  <li>Puede fijar una URL de proveedor por insumo (botón «Fuente») para sondeos directos.</li>
-  <li>El tipo de cambio se obtiene de dos APIs públicas; la inflación de Honduras del Banco Mundial y se usa para envejecer precios base antiguos.</li>
-  <li>Consultas puntuales con pausa entre peticiones y caché local. Verifique siempre con cotización formal.</li>
- </ul>
- <h3>Ventana y empaquetado .exe</h3>
- <p>Esta aplicación se muestra en una ventana nativa propia. Requiere <code>PySide6</code> (recomendado) o <code>pywebview</code> instalado al compilar.</p>
- <pre>pip install pyinstaller PySide6
-pyinstaller --onefile --noconsole --name QTO-Honduras qto_honduras.py
-
-Alternativa ligera:
-pip install pyinstaller pywebview
-pyinstaller --onefile --noconsole --name QTO-Honduras --collect-all webview --collect-all clr_loader --collect-all pythonnet --hidden-import clr --hidden-import webview.platforms.edgechromium qto_honduras.py</pre>
- <p>Los datos quedan en la carpeta QTO_datos junto al ejecutable (portable).</p>
- <p id="about"></p>
-</div>
-
-<script>
-"use strict";
-let B=null, SET=null, CAT=[], CATID={}, RECIPES=[], P=null, C=null;
-let UNDO=[], LASTCANDS={}, JOBID=null, JOBTIMER=null, GENPRE=null, CALCPRE=null;
-let CALCOPS=[], GENOPS=[], MON="HNL", FXV=26.3, CANDSIG="";
-const $=id=>document.getElementById(id);
-const esc=s=>String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-const nf=new Intl.NumberFormat("es-HN",{minimumFractionDigits:2,maximumFractionDigits:2});
-function money(v){ if(v==null||isNaN(v)) return "—";
- if(MON==="USD"){ return "$ "+nf.format(v/FXV); } return "L "+nf.format(v); }
-function debounce(fn,ms){ let t; return (...a)=>{clearTimeout(t); t=setTimeout(()=>fn(...a),ms);}; }
-function normJs(s){ return String(s).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,""); }
-function safeUrl(u){ return /^https?:\/\//i.test(String(u))?String(u):"#"; }
-function parseMoneyJs(v){
- let t=String(v==null?"":v).trim().replace(/[Ll$%\s]/g,"");
- if(!t) return NaN;
- if(t.includes(",")&&t.includes(".")){
-  if(t.lastIndexOf(",")>t.lastIndexOf(".")) t=t.replace(/\./g,"").replace(",",".");
-  else t=t.replace(/,/g,"");
- } else if(t.includes(",")){
-  const p=t.split(","); t=(p.length===2&&p[1].length===2)?t.replace(",","."):t.replace(/,/g,"");
- } else if(t.includes(".")){
-  const p=t.split("."); if(p.length>2||(p.length===2&&p[1].length===3&&p[0].length<=3)) t=t.replace(/\./g,"");
- }
- return parseFloat(t);
-}
-
-async function api(path,method="GET",body=null){
- const opt={method,headers:{}};
- if(body!==null){ opt.headers["Content-Type"]="application/json"; opt.body=JSON.stringify(body); }
- const r=await fetch(path,opt);
- if(!r.ok){ let m; try{m=(await r.json()).error;}catch(e){m=r.statusText;} throw new Error(m||("HTTP "+r.status)); }
- return r.json();
-}
-
-async function boot(){
- B=await api("/api/bootstrap");
- SET=B.settings; CAT=B.catalog; RECIPES=B.recipes; CALCOPS=B.calc_ops; GENOPS=B.gen_ops;
- CATID={}; CAT.forEach(c=>CATID[c.id]=c);
- MON=SET.moneda||"HNL"; FXV=SET.fx.valor;
- $("mon_sel").value=MON;
- $("about").textContent="Versión "+B.version+" · datos en "+B.data_dir+" · precios base "+B.base_date;
- $("s_dir").textContent=B.data_dir;
- await refreshProjects();
- const last=SET.last_project;
- let opened=false;
- if(last){ try{ const d=await api("/api/projects/get?id="+last); if(d&&d.id){P=d;opened=true;} }catch(e){} }
- if(!opened) P=blankProject();
- fillCalcOps(); fillGenOps(); renderAll(); compute();
-}
-function blankProject(){
- return {id:(crypto.randomUUID?crypto.randomUUID().replace(/-/g,"").slice(0,10):String(Date.now())),
-  nombre:"Proyecto nuevo",cliente:"",ubicacion:SET.ciudad,fecha:new Date().toISOString().slice(0,10),
-  area:0,aiu:{...SET.aiu},isv_modo:SET.isv_modo,
-  chapters:[{id:"c"+Date.now(),nombre:"1. General",items:[]}]};
-}
-async function refreshProjects(){
- const list=await api("/api/projects");
- $("proj_sel").innerHTML='<option value="">— abrir —</option>'+
-  list.map(p=>`<option value="${p.id}" ${P&&P.id===p.id?"selected":""}>${esc(p.nombre)}</option>`).join("");
-}
-async function openProject(id){ if(!id) return;
- try{ const d=await api("/api/projects/get?id="+id); if(d&&d.id){ pushUndo(); P=d; renderAll(); compute(); } }
- catch(e){ alert("No se pudo abrir: "+e.message); } }
-function newProject(){ pushUndo(); P=blankProject(); renderAll(); compute(); }
-async function saveProject(auto){
- try{ await api("/api/projects/save","POST",{project:P});
-  $("save_lbl").textContent=" guardado "+new Date().toLocaleTimeString();
-  if(!auto) refreshProjects();
- }catch(e){ $("save_lbl").textContent=" error al guardar: "+e.message; }
-}
-const autosave=debounce(()=>saveProject(true),1200);
-async function dupProject(){ pushUndo(); P.id=blankProject().id; P.nombre=P.nombre+" (copia)";
- renderAll(); await saveProject(false); refreshProjects(); }
-async function delProject(){ if(!confirm("¿Eliminar el proyecto actual del disco?")) return;
- await api("/api/projects/delete","POST",{id:P.id}); P=blankProject(); renderAll(); compute(); refreshProjects(); }
-function pushUndo(){ UNDO.push(JSON.stringify(P)); if(UNDO.length>40)UNDO.shift(); }
-function undo(){ if(!UNDO.length) return; P=JSON.parse(UNDO.pop()); renderAll(); compute(); refreshProjects(); }
-document.addEventListener("keydown",e=>{ if(e.ctrlKey&&e.key.toLowerCase()==="z"){e.preventDefault();undo();} });
-
-function setTab(t){
- ["presup","precios","calc","gen","compras","reportes","ajustes","ayuda"].forEach(x=>{
-  $("tab_"+x).hidden=(x!==t);
-  const btn=$("tb_"+x); const txt=btn.textContent;
-  btn.innerHTML=(x===t)?"<b>"+esc(txt)+"</b>":esc(txt);
- });
- if(t==="precios") renderPrices();
- if(t==="compras") renderCompras();
- if(t==="ajustes") renderSettings();
- if(t==="reportes") renderRepSummary();
-}
-async function setMoneda(m){ MON=m; SET.moneda=m;
- try{ await api("/api/settings","POST",{settings:{moneda:m}}); }catch(e){}
- renderComputed(); renderPrices(); }
-function renderAll(){
- $("m_nombre").value=P.nombre||""; $("m_cliente").value=P.cliente||"";
- $("m_ubicacion").value=P.ubicacion||""; $("m_area").value=P.area||"";
- $("m_fecha").value=P.fecha||"";
- $("a_a").value=P.aiu.a; $("a_i").value=P.aiu.i; $("a_u").value=P.aiu.u;
- $("a_isv").value=P.isv_modo||"incluido";
- $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD ("+SET.fx.fuente+")";
- fillAddSel(); fillChSel(); renderItems();
-}
-function updMeta(k,v){ P[k]=(k==="area")?(parseFloat(v)||0):v; if(k==="nombre")refreshProjects(); markDirty(); }
-function updAiu(){ P.aiu={a:parseFloat($("a_a").value)||0,i:parseFloat($("a_i").value)||0,u:parseFloat($("a_u").value)||0}; markDirty(); }
-function markDirty(){ compute(); autosave(); }
-
-function ensureChapter(){ if(!P.chapters.length) P.chapters.push({id:"c"+Date.now(),nombre:"1. General",items:[]}); }
-function fillChSel(){ $("add_ch").innerHTML=P.chapters.map(c=>`<option value="${c.id}">${esc(c.nombre)}</option>`).join(""); }
-function fillAddSel(){
- const k=$("add_kind").value;
- $("add_custom").hidden=(k!=="custom");
- if(k==="recipe") $("add_key").innerHTML=RECIPES.map(r=>`<option value="${r.id}">${esc(r.desc)} (${esc(r.unidad)})</option>`).join("");
- else if(k==="supply"){
-  const cats={}; CAT.forEach(c=>{ if(c.cat!=="Mano de obra"){(cats[c.cat]=cats[c.cat]||[]).push(c);} });
-  $("add_key").innerHTML=Object.keys(cats).map(g=>`<optgroup label="${esc(g)}">`+
-   cats[g].map(c=>`<option value="${c.id}">${esc(c.nombre)} — ${money(c.efec)}/${esc(c.unidad)}</option>`).join("")+"</optgroup>").join("");
- } else $("add_key").innerHTML="";
-}
-async function addItem(){
- ensureChapter();
- const kind=$("add_kind").value, cant=parseFloat($("add_cant").value)||1;
- const chid=$("add_ch").value||P.chapters[0].id;
- let it;
- try{
-  if(kind==="custom") it=await api("/api/mkitem","POST",{kind:"custom",cantidad:cant,
-    desc:$("add_desc").value||"Ítem",unidad:$("add_unidad").value||"u",
-    precio:parseFloat($("add_precio").value)||null});
-  else it=await api("/api/mkitem","POST",{kind,key:$("add_key").value,cantidad:cant});
- }catch(e){ alert("No se pudo crear el ítem: "+e.message); return; }
- pushUndo();
- P.chapters.find(c=>c.id===chid).items.push(it);
- renderItems(); markDirty();
-}
-function addChapter(){ const n=$("new_ch_name").value.trim()||("Capítulo "+(P.chapters.length+1));
- pushUndo(); P.chapters.push({id:"c"+Date.now()+Math.floor(Math.random()*1000),nombre:n,items:[]}); $("new_ch_name").value="";
- fillChSel(); renderItems(); markDirty(); }
-function delChapter(id){ if(!confirm("¿Eliminar capítulo y sus ítems?"))return; pushUndo();
- P.chapters=P.chapters.filter(c=>c.id!==id); fillChSel(); renderItems(); markDirty(); }
-function updChName(id,v){ const c=P.chapters.find(x=>x.id===id); if(c){c.nombre=v; fillChSel(); renderItems(); autosave();} }
-function findItem(id){ for(const c of P.chapters) for(const it of c.items) if(it.id===id) return [c,it]; return [null,null]; }
-function upd(id,field,v){ const [,it]=findItem(id); if(!it)return;
- if(field==="cantidad"||field==="desp") it[field]=parseFloat(v)||0;
- else if(field==="override"){ const n=parseFloat(v); it.override=(v===""||v==null||isNaN(n))?null:n; }
- else it[field]=v;
- markDirty(); }
-function moveItem(id,chid){ const [c,it]=findItem(id); if(!c||!it||c.id===chid)return; pushUndo();
- c.items=c.items.filter(x=>x.id!==id); P.chapters.find(x=>x.id===chid).items.push(it);
- renderItems(); markDirty(); }
-async function dupItem(id){ const [c,it]=findItem(id); if(!it)return; pushUndo();
- const cp=JSON.parse(JSON.stringify(it)); cp.id=(Math.random().toString(16).slice(2,12));
- c.items.push(cp); renderItems(); markDirty(); }
-function delItem(id){ const [c]=findItem(id); if(!c)return; pushUndo();
- c.items=c.items.filter(x=>x.id!==id); renderItems(); markDirty(); }
-
-function renderItems(){
- let h="";
- for(const c of P.chapters){
-  h+=`<tr><td colspan="11"><b><input value="${esc(c.nombre)}" size="30" onchange="updChName('${c.id}',this.value)"></b>
-   <button onclick="delChapter('${c.id}')">eliminar capítulo</button>
-   <span id="cht_${c.id}"></span></td></tr>`;
-  h+=`<tr><th>Descripción</th><th>Un</th><th>Cantidad</th><th>Desp%</th><th>P. directo</th><th>P.U.</th><th>Total</th><th>Capítulo</th><th>APU</th><th></th><th></th></tr>`;
-  for(const it of c.items){
-   h+=`<tr>
-    <td><input value="${esc(it.desc)}" size="34" onchange="upd('${it.id}','desc',this.value)"></td>
-    <td><input value="${esc(it.unidad)}" size="4" onchange="upd('${it.id}','unidad',this.value)"></td>
-    <td><input type="number" step="0.01" value="${it.cantidad}" size="6" onchange="upd('${it.id}','cantidad',this.value)"></td>
-    <td><input type="number" step="0.1" value="${it.desp}" size="4" onchange="upd('${it.id}','desp',this.value)"></td>
-    <td><input type="number" step="0.01" value="${it.override==null?"":it.override}" placeholder="auto" size="7" onchange="upd('${it.id}','override',this.value)"></td>
-    <td align="right" id="pu_${it.id}"></td>
-    <td align="right" id="tot_${it.id}"></td>
-    <td><select onchange="moveItem('${it.id}',this.value)">`+
-      P.chapters.map(x=>`<option value="${x.id}" ${x.id===c.id?"selected":""}>${esc(x.nombre)}</option>`).join("")+
-    `</select></td>
-    <td><button onclick="toggleApu('${it.id}')">APU</button></td>
-    <td><button onclick="dupItem('${it.id}')">⧉</button></td>
-    <td><button onclick="delItem('${it.id}')">✕</button></td></tr>
-    <tr id="apu_${it.id}" hidden><td colspan="11"></td></tr>`;
-  }
- }
- $("items_table").innerHTML=h;
- renderComputed();
-}
-function toggleApu(id){
- const tr=$("apu_"+id);
- if(!tr.hidden){ tr.hidden=true; return; }
- const [,it]=findItem(id); if(!it)return;
- const pr=C?C.prices:{};
- let h="<table border=1 cellpadding=3><tr><th colspan=5>Materiales (por unidad)</th></tr>";
- h+="<tr><th>Insumo</th><th>Cant/un</th><th>Precio</th><th>Importe</th><th></th></tr>";
- it.apu.mats.forEach((m,i)=>{
-  h+=`<tr><td><select onchange="apuUpd('${id}','mats',${i},0,this.value)">`+
-   CAT.map(c=>`<option value="${c.id}" ${c.id===m[0]?"selected":""}>${esc(c.nombre)}</option>`).join("")+
-   `</select></td>
-   <td><input type="number" step="0.001" value="${m[1]}" size="7" onchange="apuUpd('${id}','mats',${i},1,this.value)"></td>
-   <td align=right>${money(pr[m[0]]||0)}</td>
-   <td align=right>${money((pr[m[0]]||0)*m[1]*(1+it.desp/100))}</td>
-   <td><button onclick="apuDel('${id}','mats',${i})">✕</button></td></tr>`;
- });
- h+=`<tr><td colspan=5><button onclick="apuAdd('${id}','mats')">+ material</button></td></tr>`;
- h+=`<tr><th colspan=5>Mano de obra — rendimiento de cuadrilla: <input type="number" step="0.1" value="${it.apu.rend}" size="6" onchange="apuRend('${id}',this.value)"> ${esc(it.unidad)}/día</th></tr>`;
- it.apu.crew.forEach((m,i)=>{
-  h+=`<tr><td><select onchange="apuUpd('${id}','crew',${i},0,this.value)">`+
-   CAT.filter(c=>c.cat==="Mano de obra").map(c=>`<option value="${c.id}" ${c.id===m[0]?"selected":""}>${esc(c.nombre)}</option>`).join("")+
-   `</select></td><td>× <input type="number" step="1" value="${m[1]}" size="3" onchange="apuUpd('${id}','crew',${i},1,this.value)"></td>
-   <td align=right>${money(pr[m[0]]||0)}/jornal</td><td colspan=2><button onclick="apuDel('${id}','crew',${i})">✕</button></td></tr>`;
- });
- h+=`<tr><td colspan=5><button onclick="apuAdd('${id}','crew')">+ mano de obra</button></td></tr>`;
- h+=`<tr><th colspan=5>Equipo</th></tr>`;
- it.apu.eq.forEach((m,i)=>{
-  h+=`<tr><td><select onchange="apuUpd('${id}','eq',${i},0,this.value)">`+
-   CAT.filter(c=>c.cat==="Equipo y transporte").map(c=>`<option value="${c.id}" ${c.id===m[0]?"selected":""}>${esc(c.nombre)}</option>`).join("")+
-   `</select></td><td><input type="number" step="0.01" value="${m[1]}" size="6" onchange="apuUpd('${id}','eq',${i},1,this.value)"></td>
-   <td align=right>${money(pr[m[0]]||0)}</td><td align=right>${money((pr[m[0]]||0)*m[1])}</td>
-   <td><button onclick="apuDel('${id}','eq',${i})">✕</button></td></tr>`;
- });
- h+=`<tr><td colspan=5><button onclick="apuAdd('${id}','eq')">+ equipo</button></td></tr></table>`;
- tr.firstElementChild.innerHTML=h; tr.hidden=false;
-}
-function apuUpd(id,sec,i,f,v){ const [,it]=findItem(id);
- it.apu[sec][i][f]=(f===1)?(parseFloat(v)||0):v; toggleApuRefresh(id); markDirty(); }
-function apuRend(id,v){ const [,it]=findItem(id); it.apu.rend=parseFloat(v)||0; markDirty(); }
-function apuDel(id,sec,i){ const [,it]=findItem(id); it.apu[sec].splice(i,1); toggleApuRefresh(id); markDirty(); }
-function apuAdd(id,sec){ const [,it]=findItem(id);
- const def=sec==="mats"?["cem_gris_425",1]:sec==="crew"?["mo_ayudante",1]:["eq_mezcladora",0.1];
- it.apu[sec].push(def); toggleApuRefresh(id); markDirty(); }
-function toggleApuRefresh(id){ $("apu_"+id).hidden=true; toggleApu(id); }
-
-const compute=debounce(async function(){
- try{ C=await api("/api/compute","POST",{project:P}); renderComputed(); }
- catch(e){ $("warns").innerHTML="<p><b>Error de cómputo:</b> "+esc(e.message)+"</p>"; }
-},150);
-
-function renderComputed(){
- if(!C) return;
- $("param_lbl").textContent=" · Prestaciones ×"+C.prest.toFixed(2)+" · Herramientas "+C.herp+"% MO";
- for(const c of P.chapters){
-  const ct=C.chapters.find(x=>x.id===c.id);
-  const el=$("cht_"+c.id); if(el&&ct) el.textContent=" — "+money(ct.total);
-  for(const it of c.items){
-   const r=C.items[it.id]; if(!r)continue;
-   const pu=$("pu_"+it.id), tt=$("tot_"+it.id);
-   if(pu) pu.textContent=money(r.pu);
-   if(tt) tt.innerHTML="<b>"+money(r.tot)+"</b>";
-  }
- }
- const a=C.agg;
- let h='<table border="1" cellpadding="4">';
- h+=`<tr><td>Materiales</td><td align=right>${money(a.mat)}</td></tr>`;
- h+=`<tr><td>Mano de obra (c/ prestaciones)</td><td align=right>${money(a.mo)}</td></tr>`;
- h+=`<tr><td>Equipo</td><td align=right>${money(a.eq)}</td></tr>`;
- h+=`<tr><td>Herramientas</td><td align=right>${money(a.her)}</td></tr>`;
- h+=`<tr><td><b>Costo directo</b></td><td align=right><b>${money(a.cd)}</b></td></tr>`;
- h+=`<tr><td>AIU (${C.aiu_pct.toFixed(1)}%)</td><td align=right>${money(a.aiu)}</td></tr>`;
- h+=`<tr><td><b>Subtotal</b></td><td align=right><b>${money(a.sub)}</b></td></tr>`;
- if(C.isv>0) h+=`<tr><td>ISV (${SET.isv_tasa}%)</td><td align=right>${money(C.isv)}</td></tr>`;
- h+=`<tr><td><b>TOTAL</b></td><td align=right><b>${money(C.grand)}</b></td></tr>`;
- if(C.per_m2) h+=`<tr><td>Costo por m²</td><td align=right>${money(C.per_m2)}</td></tr>`;
- h+="</table>";
- $("totbox").innerHTML=h;
- $("warns").innerHTML=C.warns.length?("<p><b>Avisos:</b></p><ul>"+C.warns.map(w=>"<li>"+esc(w)+"</li>").join("")+"</ul>"):"";
- if(!$("tab_compras").hidden) renderCompras();
-}
-
-/* ---------- Precios y red ---------- */
-function renderPrices(){
- $("fx_info").innerHTML="USD/HNL: <b>"+SET.fx.valor+"</b> ("+esc(SET.fx.fuente)+", "+esc(SET.fx.fecha)+") · "+
-  "Inflación HN: <b>"+SET.infl.valor+"%</b> ("+esc(SET.infl.fuente)+(SET.infl.anio?", "+SET.infl.anio:"")+")";
- $("fx_manual").value=SET.fx.valor; $("infl_manual").value=SET.infl.valor;
- $("ajustar_infl").checked=!!SET.ajustar_inflacion;
- const f=normJs($("pfilter").value||"");
- let h="<tr><th></th><th>Insumo</th><th>Categoría</th><th>Un</th><th>Base</th><th>Efectivo</th><th>Fuente</th><th>Fecha</th><th>Acciones</th></tr>";
- for(const c of CAT){
-  if(f && !normJs(c.nombre+" "+c.cat+" "+c.aliases).includes(f)) continue;
-  h+=`<tr><td><input type="checkbox" class="psel" value="${c.id}"></td>
-   <td>${esc(c.nombre)}</td><td>${esc(c.cat)}</td><td>${esc(c.unidad)}</td>
-   <td align=right>${money(c.base)}</td>
-   <td align=right><b>${money(c.efec)}</b>${c.aj?" <small>(ajustado IPC)</small>":""}</td>
-   <td><small>${esc(c.fuente)}${c.url?' · <a href="'+esc(safeUrl(c.url))+'" target="_blank" rel="noopener">enlace</a>':""}</small></td>
-   <td><small>${esc(c.fecha)}</small></td>
-   <td><button onclick="startPrices(['${c.id}'])">Red</button>
-    <button onclick="editPrice('${c.id}')">Editar</button>
-    <button onclick="setSource('${c.id}')">Fuente</button>
-    <button onclick="showHist('${c.id}')">Historial</button></td></tr>`;
- }
- $("ptable").innerHTML=h;
-}
-function selectedIds(){ return Array.from(document.querySelectorAll(".psel:checked")).map(x=>x.value); }
-function busy(){ return !!JOBTIMER; }
-async function startPrices(ids){
- if(busy()){ alert("Hay un sondeo en curso. Espere a que termine o cancélelo."); return; }
- if(!ids.length){ alert("Seleccione al menos un insumo (casillas) o use «Buscar TODO»."); return; }
- CANDSIG=""; LASTCANDS={};
- $("cands").innerHTML="<p>Sondeando… los candidatos aparecerán aquí con su evidencia.</p>";
- const j=await api("/api/net/prices","POST",{ids});
- JOBID=j.id; pollJob();
-}
-async function refreshFx(){ if(busy()){alert("Hay un sondeo en curso.");return;} const j=await api("/api/net/fx","POST",{}); JOBID=j.id; pollJob(); }
-async function refreshInfl(){ if(busy()){alert("Hay un sondeo en curso.");return;} const j=await api("/api/net/infl","POST",{}); JOBID=j.id; pollJob(); }
-async function cancelJob(){ if(JOBID) await api("/api/net/cancel","POST",{id:JOBID}); }
-function pollJob(){
- if(JOBTIMER) clearInterval(JOBTIMER);
- JOBTIMER=setInterval(async ()=>{
-  if(!JOBID) return;
-  let j; try{ j=await api("/api/net/job?id="+JOBID); }catch(e){ return; }
-  $("job_lbl").textContent=" "+j.kind+": "+j.done+"/"+j.total+" ("+j.status+")";
-  $("netlog").textContent=(j.log||[]).join("\n");
-  $("netlog").scrollTop=$("netlog").scrollHeight;
-  if(j.kind==="precios" && j.results){
-   const sig=j.done+"|"+Object.values(j.results).reduce((a,v)=>a+v.length,0);
-   if(sig!==CANDSIG){ CANDSIG=sig; renderCands(j.results); }
-  }
-  if(j.status!=="corriendo"){
-   clearInterval(JOBTIMER); JOBTIMER=null;
-   if(j.kind==="fx"&&j.results&&j.results.fx){ SET.fx=j.results.fx; FXV=SET.fx.valor;
-    $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD ("+SET.fx.fuente+")"; renderPrices(); renderComputed(); }
-   if(j.kind==="infl"&&j.results&&j.results.infl){ SET.infl=j.results.infl; await reloadCatalog(); renderPrices(); compute(); }
-   if(j.kind==="precios"){ await reloadCatalog(); renderPrices(); compute(); }
-  }
- },1000);
-}
-async function reloadCatalog(){
- const d=await (await fetch("/api/bootstrap")).json();
- SET=d.settings; CAT=d.catalog; CATID={}; CAT.forEach(c=>CATID[c.id]=c);
- FXV=SET.fx.valor; MON=SET.moneda||MON; $("mon_sel").value=MON;
- $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD ("+SET.fx.fuente+")";
- fillAddSel();
-}
-function renderCands(results){
- LASTCANDS=results;
- let h="";
- for(const iid of Object.keys(results)){
-  const c=CATID[iid]; const cs=results[iid];
-  h+="<h4>"+esc(c?c.nombre:iid)+" <small>(efectivo actual: "+money(c?c.efec:0)+")</small></h4>";
-  if(!cs.length){ h+="<p>Sin candidatos. Fije una URL de proveedor con «Fuente» o edite manualmente.</p>"; continue; }
-  h+='<table border="1" cellpadding="3"><tr><th>Precio</th><th>Moneda orig.</th><th>Confianza</th><th>Rango</th><th>Evidencia</th><th>Fuente</th><th></th></tr>';
-  cs.forEach((cd,i)=>{
-   h+=`<tr><td align=right><b>${money(cd.precio)}</b></td><td>${esc(cd.moneda)}</td>
-    <td>${cd.score}</td><td>${cd.rango?"ok":"⚠ fuera de rango"}</td>
-    <td><small>${esc(cd.contexto)}</small></td>
-    <td><a href="${esc(safeUrl(cd.url))}" target="_blank" rel="noopener">${esc(hostOf(cd.url))}</a></td>
-    <td><button onclick="applyCand('${iid}',${i})">Aplicar</button></td></tr>`;
-  });
-  h+="</table>";
- }
- $("cands").innerHTML=h||"<p>Sin resultados.</p>";
-}
-function hostOf(u){ try{return new URL(u).hostname;}catch(e){return u;} }
-async function applyCand(iid,i){
- const cd=(LASTCANDS[iid]||[])[i]; if(!cd) return;
- await api("/api/net/apply","POST",{insumo:iid,precio:cd.precio,
-  fuente:"Red: "+hostOf(cd.url),url:cd.url,evidencia:cd.contexto});
- await reloadCatalog(); renderPrices(); compute();
- alert("Precio aplicado a "+(CATID[iid]?CATID[iid].nombre:iid));
-}
-async function editPrice(id){
- const c=CATID[id]; if(!c) return;
- const v=prompt("Nuevo precio en Lempiras para:\n"+c.nombre+" ("+c.unidad+")",c.efec);
- if(v===null) return;
- const n=parseMoneyJs(v);
- if(!(n>0)){ alert("Valor inválido"); return; }
- await api("/api/net/apply","POST",{insumo:id,precio:n,fuente:"Manual"});
- await reloadCatalog(); renderPrices(); renderSettings(); compute();
-}
-async function applyMo(id){
- const el=$("mo_"+id); if(!el) return;
- const n=parseMoneyJs(el.value);
- if(!(n>0)){ alert("Valor inválido"); return; }
- await api("/api/net/apply","POST",{insumo:id,precio:n,fuente:"Manual (Ajustes)"});
- await reloadCatalog(); renderPrices(); renderSettings(); compute();
-}
-async function setSource(id){
- const c=CATID[id]; if(!c) return;
- const u=prompt("URL de página del proveedor para sondeo directo de:\n"+c.nombre,c.url||"https://");
- if(u===null) return;
- await api("/api/net/source","POST",{insumo:id,url:u.trim()});
- await reloadCatalog(); renderPrices();
-}
-async function showHist(id){
- const hs=await api("/api/net/history?id="+id);
- $("cands").innerHTML="<h4>Historial — "+esc(CATID[id]?CATID[id].nombre:id)+"</h4>"+
-  (hs.length?("<table border=1 cellpadding=3><tr><th>Fecha</th><th>Precio</th><th>Fuente</th></tr>"+
-   hs.map(x=>`<tr><td>${esc(x.fecha)}</td><td align=right>${money(x.precio)}</td><td>${esc(x.fuente)}</td></tr>`).join("")+"</table>")
-   :"<p>Sin registros.</p>");
-}
-async function setFxManual(){
- const v=parseFloat($("fx_manual").value); if(!(v>0))return;
- SET.fx={valor:v,fecha:new Date().toISOString().slice(0,10),fuente:"Manual"};
- FXV=v; await api("/api/settings","POST",{settings:{fx:SET.fx}});
- $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD (Manual)"; renderPrices(); renderComputed();
-}
-async function setInflManual(){
- const v=parseFloat($("infl_manual").value); if(isNaN(v))return;
- SET.infl={valor:v,anio:SET.infl.anio||new Date().getFullYear(),fuente:"Manual"};
- await api("/api/settings","POST",{settings:{infl:SET.infl}});
- await reloadCatalog(); renderPrices(); compute();
-}
-async function saveSettings(){ try{ await api("/api/settings","POST",{settings:SET}); }catch(e){} }
-
-/* ---------- Calculadoras ---------- */
-function fillCalcOps(){ $("calc_op").innerHTML=CALCOPS.map(o=>`<option value="${o.op}">${esc(o.nombre)}</option>`).join(""); calcForm(); }
-function paramForm(ops,op,prefix){
- const o=ops.find(x=>x.op===op); if(!o) return "";
- return o.params.map(p=>{
-  if(p.t==="sel") return esc(p.l)+' <select id="'+prefix+p.k+'">'+p.opts.map(x=>`<option ${x===p.d?"selected":""}>${esc(x)}</option>`).join("")+"</select> ";
-  return esc(p.l)+' <input id="'+prefix+p.k+'" type="number" step="0.01" value="'+p.d+'" size="7"> ';
- }).join(" · ");
-}
-function readParams(ops,op,prefix){
- const o=ops.find(x=>x.op===op); const out={};
- if(o) o.params.forEach(p=>{ const el=$(prefix+p.k); if(el) out[p.k]=el.value; });
- return out;
-}
-function calcForm(){ $("calc_form").innerHTML=paramForm(CALCOPS,$("calc_op").value,"cp_"); $("calc_out").innerHTML=""; }
-async function runCalc(){
- const op=$("calc_op").value;
- try{ CALCPRE=await api("/api/calc/run","POST",{op,params:readParams(CALCOPS,op,"cp_")}); }
- catch(e){ alert("Error de cálculo: "+e.message); return; }
- let h="<table border=1 cellpadding=4><tr><th>Concepto</th><th>Resultado</th></tr>";
- CALCPRE.rows.forEach(r=>h+=`<tr><td>${esc(r[0])}</td><td><b>${esc(r[1])}</b></td></tr>`);
- h+="</table>";
- if(CALCPRE.items.length){
-  h+="<p>Ítems listos para el presupuesto:</p><ul>"+
-   CALCPRE.items.map(i=>`<li>${esc(i.desc)} — ${i.cantidad} ${esc(i.unidad)}</li>`).join("")+"</ul>";
-  h+='<p>Capítulo destino: <select id="calc_ch">'+P.chapters.map(c=>`<option value="${c.id}">${esc(c.nombre)}</option>`).join("")+
-   '</select> <button onclick="addCalcItems()">Agregar al presupuesto</button></p>';
- }
- $("calc_out").innerHTML=h;
-}
-function addCalcItems(){
- if(!CALCPRE||!CALCPRE.items.length) return;
- ensureChapter();
- const sel=$("calc_ch"); const chid=(sel&&sel.value)||P.chapters[0].id;
- pushUndo();
- P.chapters.find(c=>c.id===chid).items.push(...CALCPRE.items);
- renderItems(); markDirty(); setTab("presup");
-}
-
-/* ---------- Generadores ---------- */
-function fillGenOps(){ $("gen_op").innerHTML=GENOPS.map(o=>`<option value="${o.op}">${esc(o.nombre)}</option>`).join(""); genForm(); }
-function genForm(){ $("gen_form").innerHTML=paramForm(GENOPS,$("gen_op").value,"gp_"); $("gen_out").innerHTML=""; }
-async function runGen(){
- const op=$("gen_op").value;
- try{ GENPRE=await api("/api/gen/run","POST",{op,params:readParams(GENOPS,op,"gp_")}); }
- catch(e){ alert("Error al generar: "+e.message); return; }
- let n=0; GENPRE.chapters.forEach(c=>n+=c.items.length);
- let h="<p><b>"+esc(GENPRE.resumen)+"</b> — "+GENPRE.chapters.length+" capítulos, "+n+" ítems.</p><ul>";
- GENPRE.chapters.forEach(c=>{ h+="<li>"+esc(c.nombre)+" ("+c.items.length+" ítems)</li>"; });
- h+="</ul><p><button onclick=\"applyGen('add')\">Añadir al proyecto actual</button> "+
-    "<button onclick=\"applyGen('replace')\">Reemplazar todo el proyecto</button></p>";
- $("gen_out").innerHTML=h;
-}
-function applyGen(mode){
- if(!GENPRE) return;
- pushUndo();
- if(mode==="replace"){ P.chapters=GENPRE.chapters;
-  const gp=readParams(GENOPS,$("gen_op").value,"gp_");
-  if(gp.ancho&&gp.largo) P.area=parseFloat(gp.ancho)*parseFloat(gp.largo);
-  else if(gp.area) P.area=parseFloat(gp.area);
- } else P.chapters.push(...GENPRE.chapters);
- ensureChapter(); fillChSel(); renderItems(); markDirty(); setTab("presup");
-}
-
-/* ---------- Compras / reportes ---------- */
-function renderCompras(){
- if(!C){ $("compras_box").innerHTML="<p>Calcule primero el presupuesto.</p>"; return; }
- let h='<table border="1" cellpadding="4"><tr><th>Insumo</th><th>Cant. técnica</th><th>Comprar</th><th>Presentación</th><th>P. unit</th><th>Importe</th></tr>';
- let tot=0;
- C.compras.forEach(r=>{ tot+=r.importe;
-  h+=`<tr><td>${esc(r.nombre)}</td><td align=right>${r.cant} ${esc(r.unidad)}</td>
-   <td align=right><b>${r.qc}</b></td><td>${esc(r.compra)}</td>
-   <td align=right>${money(r.precio)}</td><td align=right>${money(r.importe)}</td></tr>`; });
- h+=`<tr><td colspan=5><b>Total materiales (compra redondeada)</b></td><td align=right><b>${money(tot)}</b></td></tr></table>`;
- $("compras_box").innerHTML=h;
-}
-function renderRepSummary(){
- if(!C) return;
- let h="<h3>Capítulos</h3><table border=1 cellpadding=4><tr><th>Capítulo</th><th>Total</th><th>%</th></tr>";
- C.chapters.forEach(c=>{ h+=`<tr><td>${esc(c.nombre)}</td><td align=right>${money(c.total)}</td><td align=right>${(c.total/(C.grand||1)*100).toFixed(1)}%</td></tr>`; });
- h+="</table><h3>Insumos críticos (80% del costo)</h3><ol>"+
-  C.pareto.map(r=>`<li>${esc(r.nombre)} — ${money(r.importe)}</li>`).join("")+"</ol>";
- $("rep_summary").innerHTML=h;
-}
-async function dl(kind){ await saveProject(true); window.location="/download?kind="+kind+"&id="+P.id; }
-async function openReport(){
- const w=window.open("","_blank");
- await saveProject(true);
- const u="/report?id="+P.id;
- if(w){ try{w.opener=null;}catch(e){} w.location=u; } else window.location=u;
-}
-async function importCsv(){
- const f=$("imp_file").files[0]; if(!f){alert("Seleccione un archivo CSV.");return;}
- const txt=await f.text();
- let r; try{ r=await api("/api/import","POST",{csv:txt}); }catch(e){ alert("Error al importar: "+e.message); return; }
- if(!r.n){alert("No se reconocieron filas.");return;}
- pushUndo();
- P.chapters.push({id:"c"+Date.now(),nombre:"Importado CSV",items:r.items});
- fillChSel(); renderItems(); markDirty(); alert(r.n+" ítems importados.");
-}
-
-/* ---------- Ajustes ---------- */
-function renderSettings(){
- $("s_ciudad").value=SET.ciudad; $("s_prest").value=SET.prestaciones;
- $("s_herr").value=SET.herramientas; $("s_desp").value=SET.desp_default;
- $("s_isvt").value=SET.isv_tasa; $("s_auto").checked=!!SET.auto_aplicar;
- $("s_doms").value=(SET.dominios||[]).join("\n");
- let h="<tr><th>Recurso</th><th>Precio (L)</th><th></th></tr>";
- CAT.filter(c=>c.cat==="Mano de obra"||c.cat==="Equipo y transporte").forEach(c=>{
-  h+=`<tr><td>${esc(c.nombre)} (${esc(c.unidad)})</td>
-   <td><input type="number" step="1" id="mo_${c.id}" value="${c.efec}" size="8"></td>
-   <td><button onclick="applyMo('${c.id}')">Aplicar</button></td></tr>`;
- });
- $("mo_table").innerHTML=h;
-}
-async function saveSettingsFromForm(){
- const s={ciudad:$("s_ciudad").value,
-  prestaciones:parseFloat($("s_prest").value)||1.5,
-  herramientas:parseFloat($("s_herr").value)||0,
-  desp_default:parseFloat($("s_desp").value)||0,
-  isv_tasa:parseFloat($("s_isvt").value)||15,
-  auto_aplicar:$("s_auto").checked,
-  dominios:$("s_doms").value.split("\n").map(x=>x.trim()).filter(Boolean)};
- const r=await api("/api/settings","POST",{settings:s});
- SET=r.settings; alert("Ajustes guardados."); compute(); renderPrices();
-}
-async function backup(){
- const r=await api("/api/backup");
- $("bk_lbl").innerHTML=' <a href="/download?kind=backup">'+esc(r.file)+"</a> (descargar)";
-}
-async function restore(){
- const f=$("rs_file").files[0]; if(!f){alert("Seleccione el .zip de respaldo.");return;}
- if(!confirm("Esto reemplaza ajustes, precios y proyectos. ¿Continuar?"))return;
- const buf=await f.arrayBuffer();
- const r=await fetch("/api/restore",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:buf});
- if(r.ok){ alert("Restaurado. La página se recargará."); location.reload(); }
- else alert("Error al restaurar.");
-}
-async function shutdownApp(){
- if(!confirm("¿Cerrar la aplicación? Guarde antes."))return;
- await saveProject(false);
- try{ await api("/api/shutdown","POST",{}); }catch(e){}
- document.body.innerHTML="<h1>Aplicación cerrada.</h1><p>Puede cerrar esta ventana.</p>";
-}
-
-boot().catch(e=>{ document.body.insertAdjacentHTML("afterbegin","<p><b>Error de inicio:</b> "+esc(e.message)+"</p>"); });
-</script>
-</body>
-</html>
-'''
+class OpenDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.result=None; self.title("Abrir proyecto"); self.transient(app.root); self.grab_set()
+        self.geometry("520x380")
+        f=ttk.Frame(self,padding=8); f.pack(fill="both",expand=True)
+        self.lb=tk.Listbox(f); self.lb.pack(fill="both",expand=True)
+        self.items=[]
+        for fn in os.listdir(paths()["projects"]):
+            if fn.endswith(".json"):
+                fp=os.path.join(paths()["projects"],fn)
+                d=load_json(fp,{})
+                self.items.append((d.get("id",fn[:-5]),d.get("nombre",fn),d.get("fecha",""),os.path.getmtime(fp)))
+        self.items.sort(key=lambda x:-x[3])
+        for pid,nombre,fecha,_ in self.items:
+            self.lb.insert("end",f"{nombre}   [{fecha}]")
+        if self.items: self.lb.selection_set(0)
+        self.lb.bind("<Double-1>",lambda e:self.ok())
+        bf=ttk.Frame(f); bf.pack(fill="x",pady=6)
+        ttk.Button(bf,text="Abrir",command=self.ok).pack(side="left")
+        ttk.Button(bf,text="Cancelar",command=self.destroy).pack(side="left",padx=6)
+    def ok(self):
+        s=self.lb.curselection()
+        if s: self.result=self.items[s[0]][0]
+        self.destroy()
 
 # ----------------------------------------------------------------------
-# Ventana nativa propia (PySide6 / pywebview). Sin fallback a pestaña.
+# Aplicación principal
 # ----------------------------------------------------------------------
-def _run_pyside(url):
-    from PySide6.QtWidgets import QApplication, QMainWindow
-    from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtCore import QUrl, QTimer
-    app = QApplication.instance() or QApplication(sys.argv)
-    win = QMainWindow()
-    win.setWindowTitle(APP_NAME)
-    view = QWebEngineView(win)
-    view.setUrl(QUrl(url))
-    win.setCentralWidget(view)
-    win.resize(1480, 940)
-    win.show()
-    def check():
-        if SHUTDOWN_EVENT.is_set():
-            win.close()
-            app.quit()
-    timer = QTimer(); timer.timeout.connect(check); timer.start(200)
-    def on_close(ev):
-        SHUTDOWN_EVENT.set()
-        ev.accept()
-    win.closeEvent = on_close
-    cprint("Ventana nativa (Qt WebEngine).")
-    app.exec()
-    return True
+class App:
+    def __init__(self, root):
+        self.root=root
+        root.title(f"{APP_NAME} — Cuantificación y Presupuesto")
+        root.geometry("1420x880"); root.minsize(1040,660)
+        self.P=None; self.C=None; self.undo=[]
+        self.job=None; self._log_idx=0; self._cand_n=-1; self.cand_map={}
+        self._save_after=None
+        self.calc_items=[]; self.gen_pre=None
+        self.calc_widgets={}; self.gen_widgets={}
+        self._build_menu(); self._build_top(); self._build_tabs(); self._build_status()
+        self.load_last_or_new()
+        root.bind("<Control-z>",lambda e:self.undo_last())
+        root.bind("<Control-s>",lambda e:self.save_project())
+        root.bind("<Control-n>",lambda e:self.new_project())
+        root.bind("<Control-o>",lambda e:self.open_project())
+        root.protocol("WM_DELETE_WINDOW",self.on_close)
+        self.root.after(300,self._poll_job)
 
-def _run_pywebview(url):
-    import webview
-    win = webview.create_window(APP_NAME, url, width=1480, height=940, min_size=(980, 640))
-    NATIVE_WIN.append(win)
-    try: win.events.closed += lambda: SHUTDOWN_EVENT.set()
-    except Exception: pass
-    cprint("Ventana nativa (WebView2).")
-    webview.start()
-    return True
+    # ---------- helpers ----------
+    def status(self,msg): self.status_lbl.config(text=msg)
+    def aiu_pct(self):
+        a=self.P.get("aiu",SETTINGS["aiu"])
+        return float(a.get("a",0))+float(a.get("i",0))+float(a.get("u",0))
+    def push_undo(self):
+        self.undo.append(json.dumps(self.P)); self.undo=self.undo[-40:]
+    def undo_last(self):
+        if not self.undo: return
+        self.P=json.loads(self.undo.pop()); self.reload_project_ui(); self.mark_dirty()
+    def mark_dirty(self):
+        self.recompute()
+        if self._save_after: self.root.after_cancel(self._save_after)
+        self._save_after=self.root.after(1200,self.save_project)
+    def blank_project(self):
+        return {"id":uid(),"nombre":"Proyecto nuevo","cliente":"","ubicacion":SETTINGS["ciudad"],
+                "fecha":TODAY(),"area":0,"aiu":dict(SETTINGS["aiu"]),"isv_modo":SETTINGS["isv_modo"],
+                "chapters":[{"id":uid(),"nombre":"1. General","items":[]}]}
+    def load_last_or_new(self):
+        pid=SETTINGS.get("last_project"); d=None
+        if pid: d=load_json(os.path.join(paths()["projects"],re.sub(r"[^\w-]","",pid)+".json"),None)
+        self.P=d if d and d.get("id") else self.blank_project()
+        self.reload_project_ui(); self.recompute()
+    def reload_project_ui(self):
+        for k,w in self.meta.items():
+            w.delete(0,"end"); w.insert(0,str(self.P.get(k,"") or ""))
+        a=self.P.get("aiu",SETTINGS["aiu"])
+        for k,w in self.aiu_w.items():
+            w.delete(0,"end"); w.insert(0,str(a.get(k,0)))
+        self.isv_cb.set(self.P.get("isv_modo","incluido"))
+        self.root.title(f"{APP_NAME} — {self.P.get('nombre','Proyecto')}")
+        self.refresh_chapter_controls()
+    def find_item(self,iid):
+        if not iid or not iid.startswith("it_"): return None,None
+        rid=iid[3:]
+        for ch in self.P["chapters"]:
+            for it in ch["items"]:
+                if it["id"]==rid: return ch,it
+        return None,None
+    def sel_item(self):
+        s=self.tree.selection()
+        return self.find_item(s[0]) if s else (None,None)
 
-def run_native_window(url, prefer="qt"):
-    order = ["qt","webview"] if prefer=="qt" else ["webview","qt"]
-    for kind in order:
+    # ---------- menu / top / status ----------
+    def _build_menu(self):
+        m=tk.Menu(self.root); self.root.config(menu=m)
+        ar=tk.Menu(m,tearoff=0)
+        ar.add_command(label="Nuevo proyecto\tCtrl+N",command=self.new_project)
+        ar.add_command(label="Abrir proyecto…\tCtrl+O",command=self.open_project)
+        ar.add_command(label="Guardar\tCtrl+S",command=self.save_project)
+        ar.add_command(label="Duplicar proyecto",command=self.dup_project)
+        ar.add_command(label="Eliminar proyecto",command=self.del_project)
+        ar.add_separator()
+        ar.add_command(label="Importar CSV…",command=self.import_csv)
+        ar.add_command(label="Exportar CSV presupuesto…",command=lambda:self.export_csv("presup"))
+        ar.add_command(label="Exportar CSV compras…",command=lambda:self.export_csv("compras"))
+        ar.add_command(label="Reporte HTML (imprimir/PDF)…",command=self.open_report)
+        ar.add_separator()
+        ar.add_command(label="Crear respaldo .zip…",command=self.backup)
+        ar.add_command(label="Restaurar respaldo…",command=self.restore)
+        ar.add_separator()
+        ar.add_command(label="Salir",command=self.on_close)
+        m.add_cascade(label="Archivo",menu=ar)
+        ed=tk.Menu(m,tearoff=0)
+        ed.add_command(label="Deshacer\tCtrl+Z",command=self.undo_last)
+        m.add_cascade(label="Editar",menu=ed)
+        ay=tk.Menu(m,tearoff=0)
+        ay.add_command(label="Ayuda",command=lambda:self.nb.select(self.tab_ayuda))
+        ay.add_command(label="Acerca de",command=lambda:messagebox.showinfo(
+            "Acerca de",f"{APP_NAME} v{VERSION}\nVentana nativa Tkinter · sin dependencias externas\nDatos: {DATA_DIR}"))
+        m.add_cascade(label="Ayuda",menu=ay)
+
+    def _build_top(self):
+        f=ttk.Frame(self.root,padding=(8,6)); f.pack(fill="x")
+        self.meta={}
+        for i,(k,l,w) in enumerate((("nombre","Proyecto",30),("cliente","Cliente",18),
+                                    ("ubicacion","Ubicación",16),("area","Área m²",8),("fecha","Fecha",10))):
+            ttk.Label(f,text=l+":").grid(row=0,column=i*2,sticky="e",padx=(6,2))
+            e=ttk.Entry(f,width=w); e.grid(row=0,column=i*2+1,sticky="w")
+            e.bind("<FocusOut>",lambda ev,kk=k:self.meta_changed(kk))
+            e.bind("<Return>",lambda ev,kk=k:self.meta_changed(kk))
+            self.meta[k]=e
+        f2=ttk.Frame(self.root,padding=(8,0)); f2.pack(fill="x")
+        ttk.Label(f2,text="AIU  A%").pack(side="left")
+        self.aiu_w={}
+        for k in ("a","i","u"):
+            e=ttk.Entry(f2,width=5); e.pack(side="left",padx=(2,6))
+            e.bind("<FocusOut>",lambda ev:self.aiu_changed()); e.bind("<Return>",lambda ev:self.aiu_changed())
+            self.aiu_w[k]=e
+            if k!="u": ttk.Label(f2,text=k.upper()+"%").pack(side="left")
+        ttk.Label(f2,text="ISV").pack(side="left",padx=(10,2))
+        self.isv_cb=ttk.Combobox(f2,state="readonly",width=20,
+                                 values=["incluido","agregar","ninguno"])
+        self.isv_cb.pack(side="left"); self.isv_cb.bind("<<ComboboxSelected>>",lambda e:self.aiu_changed())
+        ttk.Label(f2,text="Moneda").pack(side="left",padx=(10,2))
+        self.mon_cb=ttk.Combobox(f2,state="readonly",width=6,values=["HNL","USD"])
+        self.mon_cb.pack(side="left"); self.mon_cb.set(SETTINGS.get("moneda","HNL"))
+        self.mon_cb.bind("<<ComboboxSelected>>",self.mon_changed)
+        self.fx_lbl=ttk.Label(f2,text=""); self.fx_lbl.pack(side="left",padx=10)
+        ttk.Button(f2,text="Deshacer (Ctrl+Z)",command=self.undo_last).pack(side="right")
+        self.update_fx_label()
+
+    def _build_status(self):
+        self.status_lbl=ttk.Label(self.root,text="Listo",anchor="w",padding=(8,3))
+        self.status_lbl.pack(fill="x",side="bottom")
+
+    def _build_tabs(self):
+        self.nb=ttk.Notebook(self.root); self.nb.pack(fill="both",expand=True,padx=8,pady=6)
+        self.tab_presup=ttk.Frame(self.nb); self.nb.add(self.tab_presup,text="Presupuesto")
+        self.tab_precios=ttk.Frame(self.nb); self.nb.add(self.tab_precios,text="Precios y red")
+        self.tab_calc=ttk.Frame(self.nb); self.nb.add(self.tab_calc,text="Calculadoras")
+        self.tab_gen=ttk.Frame(self.nb); self.nb.add(self.tab_gen,text="Generadores")
+        self.tab_compras=ttk.Frame(self.nb); self.nb.add(self.tab_compras,text="Lista de compras")
+        self.tab_rep=ttk.Frame(self.nb); self.nb.add(self.tab_rep,text="Reportes")
+        self.tab_aj=ttk.Frame(self.nb); self.nb.add(self.tab_aj,text="Ajustes")
+        self.tab_ayuda=ttk.Frame(self.nb); self.nb.add(self.tab_ayuda,text="Ayuda")
+        self._build_presup(); self._build_precios(); self._build_calc(); self._build_gen()
+        self._build_compras(); self._build_reportes(); self._build_ajustes(); self._build_ayuda()
+
+    # ---------- Presupuesto ----------
+    def _build_presup(self):
+        t=self.tab_presup
+        bar=ttk.Frame(t,padding=6); bar.pack(fill="x")
+        ttk.Label(bar,text="Agregar:").pack(side="left")
+        self.add_kind=ttk.Combobox(bar,state="readonly",width=16,
+                                   values=["Actividad con APU","Insumo directo","Ítem libre"])
+        self.add_kind.pack(side="left",padx=4); self.add_kind.current(0)
+        self.add_kind.bind("<<ComboboxSelected>>",self.fill_add_key)
+        self.add_key=ttk.Combobox(bar,state="readonly",width=44); self.add_key.pack(side="left",padx=4)
+        self.add_desc=ttk.Entry(bar,width=24); self.add_uni=ttk.Entry(bar,width=6); self.add_pre=ttk.Entry(bar,width=9)
+        ttk.Label(bar,text="Cant.").pack(side="left",padx=(8,2))
+        self.add_cant=ttk.Entry(bar,width=8); self.add_cant.pack(side="left"); self.add_cant.insert(0,"1")
+        ttk.Label(bar,text="Capítulo").pack(side="left",padx=(8,2))
+        self.add_ch=ttk.Combobox(bar,state="readonly",width=18); self.add_ch.pack(side="left")
+        ttk.Button(bar,text="Agregar ítem",command=self.add_item).pack(side="left",padx=6)
+        bar2=ttk.Frame(t,padding=(6,0)); bar2.pack(fill="x")
+        ttk.Button(bar2,text="Editar ítem",command=self.edit_item).pack(side="left")
+        ttk.Button(bar2,text="APU del ítem",command=self.open_apu).pack(side="left",padx=4)
+        ttk.Button(bar2,text="Duplicar ítem",command=self.dup_item).pack(side="left")
+        ttk.Button(bar2,text="Eliminar ítem",command=self.del_item).pack(side="left",padx=4)
+        ttk.Label(bar2,text="   Nuevo capítulo:").pack(side="left")
+        self.new_ch=ttk.Entry(bar2,width=18); self.new_ch.pack(side="left",padx=4)
+        ttk.Button(bar2,text="Crear",command=self.add_chapter).pack(side="left")
+        ttk.Button(bar2,text="Renombrar capítulo",command=self.rename_chapter).pack(side="left",padx=4)
+        ttk.Button(bar2,text="Eliminar capítulo",command=self.del_chapter).pack(side="left")
+        mid=ttk.Frame(t); mid.pack(fill="both",expand=True,padx=6,pady=6)
+        cols=("unidad","cant","desp","pu","total")
+        self.tree=ttk.Treeview(mid,columns=cols,show="tree headings",selectmode="browse")
+        self.tree.heading("#0",text="Descripción"); self.tree.column("#0",width=430,anchor="w")
+        for c,w,a in (("unidad",60,"center"),("cant",80,"e"),("desp",60,"e"),("pu",120,"e"),("total",130,"e")):
+            self.tree.heading(c,text={"unidad":"Un","cant":"Cantidad","desp":"Desp%","pu":"P.U.","total":"Total"}[c])
+            self.tree.column(c,width=w,anchor=a)
+        self.tree.tag_configure("cap",font=("TkDefaultFont",10,"bold"))
+        ys=ttk.Scrollbar(mid,orient="vertical",command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ys.set)
+        self.tree.pack(side="left",fill="both",expand=True); ys.pack(side="left",fill="y")
+        self.tree.bind("<Double-1>",lambda e:self.edit_item())
+        self.tree.bind("<Delete>",lambda e:self.del_item())
+        bot=ttk.Frame(t); bot.pack(fill="x",padx=6,pady=(0,6))
+        self.tot_lbl=ttk.Label(bot,text="",justify="left"); self.tot_lbl.pack(side="left",anchor="w")
+        self.warn_txt=tk.Text(bot,height=4,width=60,wrap="word"); self.warn_txt.pack(side="right",fill="x",expand=True)
+        self.warn_txt.configure(state="disabled")
+        self.fill_add_key()
+
+    def fill_add_key(self,e=None):
+        k=self.add_kind.current()
+        for w in (self.add_desc,self.add_uni,self.add_pre): w.pack_forget()
+        if k==0:
+            self.add_key.pack(side="left",padx=4)
+            self._add_pool=[("recipe",r["id"],f"{r['desc']} ({r['unidad']})") for r in RECIPES.values()]
+        elif k==1:
+            self.add_key.pack(side="left",padx=4)
+            self._add_pool=[("supply",c["id"],f"{c['nombre']} — {money(c['base'])}/{c['unidad']}")
+                            for c in CATALOG if c["cat"]!="Mano de obra"]
+        else:
+            self.add_key.pack_forget()
+            self.add_desc.pack(side="left",padx=2); self.add_desc.delete(0,"end"); self.add_desc.insert(0,"Descripción")
+            self.add_uni.pack(side="left",padx=2); self.add_uni.delete(0,"end"); self.add_uni.insert(0,"u")
+            self.add_pre.pack(side="left",padx=2); self.add_pre.delete(0,"end")
+            self._add_pool=[]
+            return
+        self.add_key["values"]=[x[2] for x in self._add_pool]
+        if self._add_pool: self.add_key.current(0)
+
+    def refresh_chapter_controls(self):
+        names=[c["nombre"] for c in self.P["chapters"]]
+        self.add_ch["values"]=names
+        if names: self.add_ch.current(0)
+
+    def add_item(self):
+        if not self.P["chapters"]:
+            self.P["chapters"].append({"id":uid(),"nombre":"1. General","items":[]})
+            self.refresh_chapter_controls()
+        ci=self.add_ch.current(); ci=ci if ci>=0 else 0
+        ch=self.P["chapters"][ci]
+        cant=parse_num(self.add_cant.get()) or 1.0
+        k=self.add_kind.current()
         try:
-            if kind=="qt": return _run_pyside(url)
-            else: return _run_pywebview(url)
-        except ImportError:
-            continue
+            if k==2:
+                it=mk_item("custom","",cant,desc=self.add_desc.get().strip() or "Ítem",
+                           unidad=self.add_uni.get().strip() or "u",precio=parse_num(self.add_pre.get()))
+            else:
+                i=self.add_key.current()
+                if i<0: return
+                kind,key,_=self._add_pool[i]
+                it=mk_item(kind,key,cant)
         except Exception as ex:
-            cprint(f"Shell {kind} falló:", repr(ex))
-            continue
-    return False
+            messagebox.showerror("Error",str(ex)); return
+        self.push_undo(); ch["items"].append(it); self.mark_dirty()
+        self.status(f"Agregado: {it['desc']}")
 
-def show_shell_error():
-    msg = ("Para abrir una VENTANA PROPIA de la aplicación instale una de estas:\n\n"
-           "    pip install PySide6        (recomendada)\n"
-           "  o\n"
-           "    pip install pywebview      (ligera, usa WebView2)\n\n"
-           "Luego vuelva a compilar el .exe.\n"
-           "Solo servidor: --no-window   |   Pestaña del navegador: --tab")
-    cprint(msg)
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-        r = tk.Tk(); r.withdraw()
-        messagebox.showerror(APP_NAME, msg)
-        r.destroy()
-    except Exception:
-        pass
+    def add_chapter(self):
+        n=self.new_ch.get().strip() or f"Capítulo {len(self.P['chapters'])+1}"
+        self.push_undo(); self.P["chapters"].append({"id":uid(),"nombre":n,"items":[]})
+        self.new_ch.delete(0,"end"); self.refresh_chapter_controls(); self.mark_dirty()
+
+    def _sel_chapter(self):
+        s=self.tree.selection()
+        if not s: return None
+        iid=s[0]
+        if iid.startswith("ch_"):
+            rid=iid[3:]
+            return next((c for c in self.P["chapters"] if c["id"]==rid),None)
+        ch,_=self.find_item(iid); return ch
+
+    def rename_chapter(self):
+        ch=self._sel_chapter()
+        if not ch: messagebox.showinfo("Seleccione capítulo","Seleccione un capítulo en la tabla."); return
+        n=simpledialog.askstring("Renombrar capítulo","Nombre:",initialvalue=ch["nombre"],parent=self.root)
+        if n: self.push_undo(); ch["nombre"]=n; self.refresh_chapter_controls(); self.mark_dirty()
+
+    def del_chapter(self):
+        ch=self._sel_chapter()
+        if not ch: messagebox.showinfo("Seleccione capítulo","Seleccione un capítulo en la tabla."); return
+        if not messagebox.askyesno("Eliminar capítulo",f"¿Eliminar «{ch['nombre']}» y sus {len(ch['items'])} ítems?"): return
+        self.push_undo(); self.P["chapters"]=[c for c in self.P["chapters"] if c["id"]!=ch["id"]]
+        self.refresh_chapter_controls(); self.mark_dirty()
+
+    def edit_item(self):
+        ch,it=self.sel_item()
+        if not it: return
+        d=ItemDialog(self,self.root and ch,it); self.root.wait_window(d)
+        if not d.result: return
+        self.push_undo()
+        r=d.result
+        it["desc"]=r["desc"]; it["unidad"]=r["unidad"]; it["cantidad"]=r["cantidad"]
+        it["desp"]=r["desp"]; it["override"]=r["override"]
+        ni=r["ch_idx"]
+        if ni>=0 and self.P["chapters"][ni]["id"]!=ch["id"]:
+            ch["items"]=[x for x in ch["items"] if x["id"]!=it["id"]]
+            self.P["chapters"][ni]["items"].append(it)
+        self.mark_dirty()
+
+    def open_apu(self):
+        ch,it=self.sel_item()
+        if not it: messagebox.showinfo("Seleccione ítem","Seleccione un ítem para editar su APU."); return
+        ApuDialog(self,it)
+
+    def dup_item(self):
+        ch,it=self.sel_item()
+        if not it: return
+        self.push_undo(); cp=json.loads(json.dumps(it)); cp["id"]=uid(); ch["items"].append(cp); self.mark_dirty()
+
+    def del_item(self):
+        ch,it=self.sel_item()
+        if not it: return
+        self.push_undo(); ch["items"]=[x for x in ch["items"] if x["id"]!=it["id"]]; self.mark_dirty()
+
+    def meta_changed(self,k):
+        v=self.meta[k].get()
+        self.P[k]=(parse_num(v) or 0.0) if k=="area" else v
+        if k=="nombre": self.root.title(f"{APP_NAME} — {self.P.get('nombre','Proyecto')}")
+        self.mark_dirty()
+
+    def aiu_changed(self):
+        self.P["aiu"]={k:(parse_num(w.get()) or 0.0) for k,w in self.aiu_w.items()}
+        self.P["isv_modo"]=self.isv_cb.get()
+        self.mark_dirty()
+
+    def mon_changed(self,e=None):
+        SETTINGS["moneda"]=self.mon_cb.get(); persist_settings()
+        self.recompute(); self.refresh_catalog()
+
+    def update_fx_label(self):
+        fx=SETTINGS["fx"]
+        self.fx_lbl.config(text=f"TC {fx['valor']:.4f} L/USD ({fx['fuente']})")
+
+    # ---------- cómputo / refresco ----------
+    def recompute(self):
+        self.C=compute_project(self.P)
+        self.refresh_tree(); self.refresh_totals(); self.refresh_compras(); self.refresh_rep_summary()
+
+    def refresh_tree(self):
+        t=self.tree
+        sel=t.selection(); closed={i for i in t.get_children("") if not t.item(i,"open")}
+        t.delete(*t.get_children(""))
+        for ch in self.P["chapters"]:
+            cid="ch_"+ch["id"]
+            ct=next((c["total"] for c in self.C["chapters"] if c["id"]==ch["id"]),0)
+            t.insert("", "end", iid=cid, text=ch["nombre"],
+                     values=("","","","",money(ct)),tags=("cap",),open=(cid not in closed))
+            for it in ch["items"]:
+                r=self.C["items"].get(it["id"])
+                if not r: continue
+                t.insert(cid,"end",iid="it_"+it["id"],text=it["desc"],
+                         values=(it["unidad"],it["cantidad"],it.get("desp",0),money(r["pu"]),money(r["tot"])))
+        if sel and t.exists(sel[0]): t.selection_set(sel[0]); t.see(sel[0])
+
+    def refresh_totals(self):
+        a=self.C["agg"]; C=self.C
+        txt=(f"Materiales {money(a['mat'])}   ·   MO {money(a['mo'])}   ·   Equipo {money(a['eq'])}   ·   "
+             f"Herramientas {money(a['her'])}\n"
+             f"Costo directo {money(a['cd'])}   ·   AIU ({C['aiu_pct']:.1f}%) {money(a['aiu'])}   ·   "
+             f"Subtotal {money(a['sub'])}\n")
+        if C["isv"]>0: txt+=f"ISV ({SETTINGS['isv_tasa']:.0f}%) {money(C['isv'])}   ·   "
+        txt+=f"TOTAL {money(C['grand'])}"
+        if C["per_m2"]: txt+=f"   ·   Costo/m² {money(C['per_m2'])}"
+        self.tot_lbl.config(text=txt)
+        self.warn_txt.configure(state="normal"); self.warn_txt.delete("1.0","end")
+        self.warn_txt.insert("end","\n".join("• "+w for w in C["warns"]) or "Sin avisos.")
+        self.warn_txt.configure(state="disabled")
+
+    # ---------- proyecto ----------
+    def new_project(self):
+        self.push_undo(); self.P=self.blank_project(); self.reload_project_ui(); self.mark_dirty()
+        self.status("Proyecto nuevo.")
+    def open_project(self):
+        d=OpenDialog(self); self.root.wait_window(d)
+        if not d.result: return
+        p=load_json(os.path.join(paths()["projects"],d.result+".json"),None)
+        if p: self.push_undo(); self.P=p; self.reload_project_ui(); self.recompute(); self.status("Proyecto abierto.")
+    def save_project(self):
+        if not self.P: return
+        pid=re.sub(r"[^\w-]","",self.P.get("id") or uid()); self.P["id"]=pid
+        save_json(os.path.join(paths()["projects"],pid+".json"),self.P)
+        SETTINGS["last_project"]=pid; persist_settings()
+        self.status("Guardado "+datetime.now().strftime("%H:%M:%S"))
+    def dup_project(self):
+        self.push_undo(); self.P["id"]=uid(); self.P["nombre"]=self.P.get("nombre","Proyecto")+" (copia)"
+        self.reload_project_ui(); self.save_project()
+    def del_project(self):
+        if not messagebox.askyesno("Eliminar","¿Eliminar el proyecto actual del disco?"): return
+        fp=os.path.join(paths()["projects"],self.P["id"]+".json")
+        if os.path.exists(fp): os.remove(fp)
+        self.P=self.blank_project(); self.reload_project_ui(); self.recompute()
+
+    # ---------- Precios y red ----------
+    def _build_precios(self):
+        t=self.tab_precios
+        fx=ttk.LabelFrame(t,text="Tipo de cambio e inflación",padding=6); fx.pack(fill="x",padx=6,pady=6)
+        self.fxinfo=ttk.Label(fx,text=""); self.fxinfo.grid(row=0,column=0,columnspan=6,sticky="w")
+        ttk.Button(fx,text="Actualizar TC en línea",command=self.refresh_fx).grid(row=1,column=0,sticky="w",pady=4)
+        ttk.Button(fx,text="Actualizar inflación (Banco Mundial)",command=self.refresh_infl).grid(row=1,column=1,sticky="w",padx=6)
+        ttk.Label(fx,text="TC manual:").grid(row=2,column=0,sticky="e")
+        self.fx_manual=ttk.Entry(fx,width=10); self.fx_manual.grid(row=2,column=1,sticky="w")
+        ttk.Button(fx,text="Fijar",command=self.set_fx_manual).grid(row=2,column=2,sticky="w")
+        ttk.Label(fx,text="Inflación % manual:").grid(row=2,column=3,sticky="e")
+        self.infl_manual=ttk.Entry(fx,width=8); self.infl_manual.grid(row=2,column=4,sticky="w")
+        ttk.Button(fx,text="Fijar",command=self.set_infl_manual).grid(row=2,column=5,sticky="w")
+        self.aj_infl=tk.BooleanVar(value=bool(SETTINGS.get("ajustar_inflacion")))
+        ttk.Checkbutton(fx,text="Ajustar precios base por inflación",variable=self.aj_infl,
+                        command=self.toggle_aj_infl).grid(row=3,column=0,columnspan=3,sticky="w")
+        bar=ttk.Frame(t,padding=(6,0)); bar.pack(fill="x")
+        ttk.Label(bar,text="Filtro:").pack(side="left")
+        self.pfilter=ttk.Entry(bar,width=28); self.pfilter.pack(side="left",padx=4)
+        self.pfilter.bind("<KeyRelease>",lambda e:self.refresh_catalog())
+        ttk.Button(bar,text="Buscar en red (selección)",command=self.search_selected).pack(side="left",padx=6)
+        ttk.Button(bar,text="Buscar TODO (lento)",command=self.search_all).pack(side="left")
+        ttk.Button(bar,text="Cancelar sondeo",command=self.cancel_job).pack(side="left",padx=6)
+        ttk.Button(bar,text="Editar precio",command=self.edit_price).pack(side="left")
+        ttk.Button(bar,text="Fuente URL",command=self.set_source).pack(side="left",padx=4)
+        ttk.Button(bar,text="Historial",command=self.show_history).pack(side="left")
+        self.job_lbl=ttk.Label(bar,text=""); self.job_lbl.pack(side="left",padx=8)
+        mid=ttk.Frame(t); mid.pack(fill="both",expand=True,padx=6,pady=6)
+        cols=("cat","unidad","base","efec","fuente","fecha")
+        self.ptree=ttk.Treeview(mid,columns=cols,show="tree headings",selectmode="extended",height=12)
+        self.ptree.heading("#0",text="Insumo"); self.ptree.column("#0",width=330,anchor="w")
+        for c,w,a in (("cat",150,"w"),("unidad",60,"center"),("base",90,"e"),("efec",100,"e"),
+                      ("fuente",200,"w"),("fecha",90,"center")):
+            self.ptree.heading(c,text=c.capitalize()); self.ptree.column(c,width=w,anchor=a)
+        ys=ttk.Scrollbar(mid,orient="vertical",command=self.ptree.yview)
+        self.ptree.configure(yscrollcommand=ys.set)
+        self.ptree.pack(side="left",fill="both",expand=True); ys.pack(side="left",fill="y")
+        self.ptree.bind("<Double-1>",lambda e:self.edit_price())
+        cf=ttk.LabelFrame(t,text="Candidatos encontrados (doble clic o Aplicar)",padding=6)
+        cf.pack(fill="x",padx=6,pady=(0,4))
+        cols2=("insumo","precio","moneda","conf","rango","fuente","evidencia")
+        self.ctree=ttk.Treeview(cf,columns=cols2,show="headings",height=6)
+        for c,w,a in (("insumo",200,"w"),("precio",90,"e"),("moneda",60,"center"),("conf",50,"center"),
+                      ("rango",70,"center"),("fuente",140,"w"),("evidencia",420,"w")):
+            self.ctree.heading(c,text=c.capitalize()); self.ctree.column(c,width=w,anchor=a)
+        self.ctree.pack(fill="x")
+        self.ctree.bind("<Double-1>",lambda e:self.apply_candidate())
+        ttk.Button(cf,text="Aplicar candidato seleccionado",command=self.apply_candidate).pack(anchor="e",pady=4)
+        lf=ttk.LabelFrame(t,text="Bitácora de red",padding=4); lf.pack(fill="x",padx=6,pady=(0,6))
+        self.netlog=tk.Text(lf,height=6,wrap="none"); self.netlog.pack(fill="x")
+        self.netlog.configure(state="disabled")
+        self.refresh_catalog()
+
+    def refresh_catalog(self):
+        self.catrows=catalog_view()
+        fx=SETTINGS["fx"]; infl=SETTINGS["infl"]
+        self.fxinfo.config(text=f"USD/HNL: {fx['valor']} ({fx['fuente']}, {fx['fecha']})   ·   "
+                                f"Inflación HN: {infl['valor']}% ({infl['fuente']}"
+                                + (f", {infl.get('anio')}" if infl.get('anio') else "")+")")
+        self.fx_manual.delete(0,"end"); self.fx_manual.insert(0,str(fx["valor"]))
+        self.infl_manual.delete(0,"end"); self.infl_manual.insert(0,str(infl["valor"]))
+        self.update_fx_label()
+        f=norm(self.pfilter.get()) if hasattr(self,"pfilter") else ""
+        self.ptree.delete(*self.ptree.get_children(""))
+        for c in self.catrows:
+            if f and f not in norm(c["nombre"]+" "+c["cat"]+" "+c["aliases"]): continue
+            self.ptree.insert("", "end", iid=c["id"], text=c["nombre"],
+                              values=(c["cat"],c["unidad"],money(c["base"]),
+                                      money(c["efec"])+(" *" if c["aj"] else ""),c["fuente"],c["fecha"]))
+
+    def _busy(self):
+        if self.job and self.job["status"]=="corriendo":
+            messagebox.showinfo("Sondeo en curso","Espere a que termine o cancélelo."); return True
+        return False
+
+    def search_selected(self):
+        ids=list(self.ptree.selection())
+        if not ids: messagebox.showinfo("Seleccione insumos","Seleccione uno o más insumos en la tabla."); return
+        self._start_prices(ids)
+    def search_all(self):
+        if not messagebox.askyesno("Buscar todo","Se sondearán todos los insumos. Puede tardar varios minutos. ¿Continuar?"): return
+        self._start_prices([c["id"] for c in CATALOG])
+    def _start_prices(self,ids):
+        if self._busy(): return
+        self._log_idx=0; self._cand_n=-1; self.cand_map={}
+        self.netlog.configure(state="normal"); self.netlog.delete("1.0","end"); self.netlog.configure(state="disabled")
+        self.ctree.delete(*self.ctree.get_children(""))
+        self.job=job_prices(ids); self.status("Sondeo de precios iniciado…")
+
+    def refresh_fx(self):
+        if self._busy(): return
+        self._log_idx=0; self.job=job_fx()
+    def refresh_infl(self):
+        if self._busy(): return
+        self._log_idx=0; self.job=job_infl()
+    def cancel_job(self):
+        if self.job: self.job["cancel"]=True; self.status("Cancelando sondeo…")
+
+    def _poll_job(self):
+        j=self.job
+        if j:
+            self.netlog.configure(state="normal")
+            while self._log_idx < len(j["log"]):
+                self.netlog.insert("end",j["log"][self._log_idx]+"\n"); self._log_idx+=1
+            self.netlog.see("end"); self.netlog.configure(state="disabled")
+            self.job_lbl.config(text=f"{j['kind']}: {j['done']}/{j['total']} ({j['status']})")
+            if j["kind"]=="precios":
+                n=sum(len(v) for v in j["results"].values())
+                if n!=self._cand_n: self._cand_n=n; self.render_candidates(j["results"])
+            if j["status"]!="corriendo":
+                self.job=None; self.job_lbl.config(text="")
+                self.refresh_catalog(); self.recompute(); self.refresh_rates()
+                self.status("Sondeo finalizado.")
+        self.root.after(300,self._poll_job)
+
+    def render_candidates(self,results):
+        self.ctree.delete(*self.ctree.get_children("")); self.cand_map={}
+        i=0
+        for iid,cs in results.items():
+            name=CAT_BY_ID.get(iid,{}).get("nombre",iid)
+            for cd in cs:
+                rid=f"c{i}"; i+=1
+                self.cand_map[rid]=(iid,cd)
+                host=urllib.parse.urlparse(cd["url"]).netloc
+                self.ctree.insert("", "end", iid=rid,
+                    values=(name,money(cd["precio"]),cd["moneda"],cd["score"],
+                            "ok" if cd["rango"] else "⚠ rango",host,cd["contexto"]))
+
+    def apply_candidate(self):
+        s=self.ctree.selection()
+        if not s: return
+        iid,cd=self.cand_map[s[0]]
+        apply_price(iid,cd["precio"],"Red: "+urllib.parse.urlparse(cd["url"]).netloc,cd["url"],cd["contexto"])
+        self.refresh_catalog(); self.recompute(); self.refresh_rates()
+        messagebox.showinfo("Precio aplicado",f"{CAT_BY_ID[iid]['nombre']}: {money(cd['precio'])}")
+
+    def edit_price(self):
+        s=self.ptree.selection()
+        if not s: return
+        iid=s[0]; c=CAT_BY_ID[iid]
+        cur=effective_prices()[iid]["p"]
+        v=simpledialog.askstring("Editar precio",f"{c['nombre']} ({c['unidad']})\nNuevo precio en L:",
+                                 initialvalue=str(cur),parent=self.root)
+        if v is None: return
+        n=parse_num(v)
+        if not n: messagebox.showerror("Valor inválido","Precio inválido."); return
+        apply_price(iid,n,"Manual")
+        self.refresh_catalog(); self.recompute(); self.refresh_rates()
+
+    def set_source(self):
+        s=self.ptree.selection()
+        if not s: return
+        iid=s[0]; c=CAT_BY_ID[iid]
+        cur=OVERRIDES.get(iid,{}).get("url","")
+        u=simpledialog.askstring("Fuente URL",f"Página del proveedor para:\n{c['nombre']}",
+                                 initialvalue=cur or "https://",parent=self.root)
+        if u is None: return
+        OVERRIDES.setdefault(iid,{})["url"]=u.strip(); persist_prices(); self.refresh_catalog()
+
+    def show_history(self):
+        s=self.ptree.selection()
+        if not s: return
+        iid=s[0]
+        hs=[h for h in HISTORY if h["insumo"]==iid][-12:]
+        txt="\n".join(f"{h['fecha']}   {money(h['precio'])}   {h['fuente']}" for h in hs) or "Sin registros."
+        messagebox.showinfo("Historial — "+CAT_BY_ID[iid]["nombre"],txt)
+
+    def set_fx_manual(self):
+        v=parse_num(self.fx_manual.get())
+        if not v: return
+        SETTINGS["fx"]={"valor":v,"fecha":TODAY(),"fuente":"Manual"}; persist_settings()
+        self.refresh_catalog(); self.recompute()
+    def set_infl_manual(self):
+        v=parse_num(self.infl_manual.get())
+        if v is None: return
+        SETTINGS["infl"]={"valor":v,"anio":SETTINGS["infl"].get("anio",date.today().year),"fuente":"Manual"}
+        persist_settings(); self.refresh_catalog(); self.recompute()
+    def toggle_aj_infl(self):
+        SETTINGS["ajustar_inflacion"]=bool(self.aj_infl.get()); persist_settings()
+        self.refresh_catalog(); self.recompute()
+
+    # ---------- Calculadoras ----------
+    def _build_calc(self):
+        t=self.tab_calc
+        bar=ttk.Frame(t,padding=6); bar.pack(fill="x")
+        ttk.Label(bar,text="Operación:").pack(side="left")
+        self.calc_cb=ttk.Combobox(bar,state="readonly",width=46,values=[o["nombre"] for o in CALC_OPS])
+        self.calc_cb.pack(side="left",padx=6); self.calc_cb.current(0)
+        self.calc_cb.bind("<<ComboboxSelected>>",lambda e:self.calc_form())
+        ttk.Button(bar,text="Calcular",command=self.run_calc_ui).pack(side="left",padx=6)
+        self.calc_form_f=ttk.LabelFrame(t,text="Parámetros",padding=6); self.calc_form_f.pack(fill="x",padx=6)
+        res=ttk.Frame(t); res.pack(fill="both",expand=True,padx=6,pady=6)
+        self.calc_res=ttk.Treeview(res,columns=("v",),show="headings",height=8)
+        self.calc_res.heading("v",text="Resultado"); self.calc_res.column("v",width=500,anchor="w")
+        self.calc_res.pack(side="left",fill="both",expand=True)
+        bf=ttk.Frame(t,padding=6); bf.pack(fill="x")
+        ttk.Label(bf,text="Capítulo destino:").pack(side="left")
+        self.calc_ch=ttk.Combobox(bf,state="readonly",width=22); self.calc_ch.pack(side="left",padx=6)
+        ttk.Button(bf,text="Agregar ítems al presupuesto",command=self.add_calc_items).pack(side="left")
+        self.calc_form()
+
+    def _param_form(self,frame,ops,op,store):
+        for w in frame.winfo_children(): w.destroy()
+        store.clear()
+        o=next(x for x in ops if x["op"]==op)
+        for i,p in enumerate(o["params"]):
+            ttk.Label(frame,text=p["l"]).grid(row=i,column=0,sticky="w",padx=4,pady=2)
+            if p["t"]=="sel":
+                w=ttk.Combobox(frame,state="readonly",width=12,values=p["opts"]); w.set(p["d"])
+            else:
+                w=ttk.Entry(frame,width=12); w.insert(0,str(p["d"]))
+            w.grid(row=i,column=1,sticky="w"); store[p["k"]]=w
+
+    def calc_form(self):
+        self._param_form(self.calc_form_f,CALC_OPS,CALC_OPS[self.calc_cb.current()]["op"],self.calc_widgets)
+
+    def run_calc_ui(self):
+        op=CALC_OPS[self.calc_cb.current()]["op"]
+        pa={k:w.get() for k,w in self.calc_widgets.items()}
+        r=run_calc(op,pa); self.calc_items=r["items"]
+        self.calc_res.delete(*self.calc_res.get_children(""))
+        for a,b in r["rows"]: self.calc_res.insert("", "end", values=(f"{a}: {b}",))
+        for it in self.calc_items:
+            self.calc_res.insert("", "end", values=(f"→ {it['desc']} — {it['cantidad']} {it['unidad']}",))
+        self.calc_ch["values"]=[c["nombre"] for c in self.P["chapters"]]
+        if self.P["chapters"]: self.calc_ch.current(0)
+
+    def add_calc_items(self):
+        if not self.calc_items: return
+        if not self.P["chapters"]:
+            self.P["chapters"].append({"id":uid(),"nombre":"1. General","items":[]})
+        ci=self.calc_ch.current(); ci=ci if ci>=0 else 0
+        self.push_undo(); self.P["chapters"][ci]["items"].extend(self.calc_items)
+        self.refresh_chapter_controls(); self.mark_dirty(); self.nb.select(self.tab_presup)
+        self.status(f"{len(self.calc_items)} ítems agregados.")
+
+    # ---------- Generadores ----------
+    def _build_gen(self):
+        t=self.tab_gen
+        bar=ttk.Frame(t,padding=6); bar.pack(fill="x")
+        ttk.Label(bar,text="Tipo:").pack(side="left")
+        self.gen_cb=ttk.Combobox(bar,state="readonly",width=46,values=[o["nombre"] for o in GEN_OPS])
+        self.gen_cb.pack(side="left",padx=6); self.gen_cb.current(0)
+        self.gen_cb.bind("<<ComboboxSelected>>",lambda e:self.gen_form())
+        ttk.Button(bar,text="Generar vista previa",command=self.run_gen_ui).pack(side="left",padx=6)
+        self.gen_form_f=ttk.LabelFrame(t,text="Parámetros",padding=6); self.gen_form_f.pack(fill="x",padx=6)
+        self.gen_res=ttk.Treeview(t,columns=("n",),show="tree headings",height=10)
+        self.gen_res.heading("#0",text="Capítulo"); self.gen_res.heading("n",text="Ítems")
+        self.gen_res.column("#0",width=420); self.gen_res.column("n",width=80,anchor="center")
+        self.gen_res.pack(fill="both",expand=True,padx=6,pady=6)
+        bf=ttk.Frame(t,padding=6); bf.pack(fill="x")
+        ttk.Button(bf,text="Añadir al proyecto actual",command=lambda:self.apply_gen("add")).pack(side="left")
+        ttk.Button(bf,text="Reemplazar todo el proyecto",command=lambda:self.apply_gen("replace")).pack(side="left",padx=8)
+        self.gen_lbl=ttk.Label(bf,text=""); self.gen_lbl.pack(side="left",padx=10)
+        self.gen_form()
+
+    def gen_form(self):
+        self._param_form(self.gen_form_f,GEN_OPS,GEN_OPS[self.gen_cb.current()]["op"],self.gen_widgets)
+
+    def run_gen_ui(self):
+        op=GEN_OPS[self.gen_cb.current()]["op"]
+        pa={k:w.get() for k,w in self.gen_widgets.items()}
+        self.gen_pre=run_gen(op,pa)
+        self.gen_res.delete(*self.gen_res.get_children(""))
+        for ch in self.gen_pre["chapters"]:
+            cid=self.gen_res.insert("", "end", text=ch["nombre"], values=(len(ch["items"]),), open=False)
+            for it in ch["items"]:
+                self.gen_res.insert(cid,"end",text=f"  {it['desc']} — {it['cantidad']} {it['unidad']}",values=("",))
+        self.gen_lbl.config(text=self.gen_pre["resumen"])
+
+    def apply_gen(self,mode):
+        if not self.gen_pre: return
+        self.push_undo()
+        if mode=="replace":
+            self.P["chapters"]=self.gen_pre["chapters"]
+            pa={k:w.get() for k,w in self.gen_widgets.items()}
+            if pa.get("ancho") and pa.get("largo"):
+                self.P["area"]=(parse_num(pa["ancho"]) or 0)*(parse_num(pa["largo"]) or 0)
+            elif pa.get("area"): self.P["area"]=parse_num(pa["area"]) or 0
+        else:
+            self.P["chapters"].extend(self.gen_pre["chapters"])
+        self.reload_project_ui(); self.mark_dirty(); self.nb.select(self.tab_presup)
+        self.status("Generador aplicado.")
+
+    # ---------- Compras ----------
+    def _build_compras(self):
+        t=self.tab_compras
+        bar=ttk.Frame(t,padding=6); bar.pack(fill="x")
+        ttk.Button(bar,text="Exportar CSV de compras",command=lambda:self.export_csv("compras")).pack(side="left")
+        self.compras_tot=ttk.Label(bar,text=""); self.compras_tot.pack(side="left",padx=12)
+        mid=ttk.Frame(t); mid.pack(fill="both",expand=True,padx=6,pady=6)
+        cols=("unidad","cant","qc","compra","precio","importe")
+        self.ctree2=ttk.Treeview(mid,columns=cols,show="tree headings")
+        self.ctree2.heading("#0",text="Insumo"); self.ctree2.column("#0",width=320,anchor="w")
+        for c,w,a in (("unidad",60,"center"),("cant",90,"e"),("qc",90,"e"),("compra",160,"w"),
+                      ("precio",100,"e"),("importe",120,"e")):
+            self.ctree2.heading(c,text={"unidad":"Un","cant":"Cant. técnica","qc":"Comprar",
+                                        "compra":"Presentación","precio":"P. unit","importe":"Importe"}[c])
+            self.ctree2.column(c,width=w,anchor=a)
+        ys=ttk.Scrollbar(mid,orient="vertical",command=self.ctree2.yview)
+        self.ctree2.configure(yscrollcommand=ys.set)
+        self.ctree2.pack(side="left",fill="both",expand=True); ys.pack(side="left",fill="y")
+
+    def refresh_compras(self):
+        if not hasattr(self,"ctree2"): return
+        self.ctree2.delete(*self.ctree2.get_children(""))
+        tot=0
+        for r in self.C["compras"]:
+            tot+=r["importe"]
+            self.ctree2.insert("", "end", text=r["nombre"],
+                values=(r["unidad"],r["cant"],r["qc"],r["compra"],money(r["precio"]),money(r["importe"])))
+        self.compras_tot.config(text=f"Total materiales (compra redondeada): {money(tot)}")
+
+    # ---------- Reportes ----------
+    def _build_reportes(self):
+        t=self.tab_rep
+        bar=ttk.Frame(t,padding=6); bar.pack(fill="x")
+        ttk.Button(bar,text="Reporte HTML (imprimir/PDF)",command=self.open_report).pack(side="left")
+        ttk.Button(bar,text="CSV presupuesto",command=lambda:self.export_csv("presup")).pack(side="left",padx=6)
+        ttk.Button(bar,text="CSV compras",command=lambda:self.export_csv("compras")).pack(side="left")
+        ttk.Button(bar,text="Proyecto JSON",command=self.export_json).pack(side="left",padx=6)
+        ttk.Button(bar,text="Importar CSV",command=self.import_csv).pack(side="left")
+        mid=ttk.Frame(t); mid.pack(fill="both",expand=True,padx=6,pady=6)
+        self.rep_tree=ttk.Treeview(mid,columns=("total","pct"),show="tree headings",height=10)
+        self.rep_tree.heading("#0",text="Capítulo"); self.rep_tree.heading("total",text="Total")
+        self.rep_tree.heading("pct",text="%"); self.rep_tree.column("#0",width=380)
+        self.rep_tree.column("total",width=140,anchor="e"); self.rep_tree.column("pct",width=70,anchor="e")
+        self.rep_tree.pack(side="left",fill="both",expand=True)
+        self.pareto_lb=tk.Listbox(mid,width=52); self.pareto_lb.pack(side="left",fill="y",padx=8)
+
+    def refresh_rep_summary(self):
+        if not hasattr(self,"rep_tree"): return
+        self.rep_tree.delete(*self.rep_tree.get_children(""))
+        g=self.C["grand"] or 1
+        for c in self.C["chapters"]:
+            self.rep_tree.insert("", "end", text=c["nombre"], values=(money(c["total"]),f"{c['total']/g*100:.1f}%"))
+        self.pareto_lb.delete(0,"end")
+        self.pareto_lb.insert("end","Insumos críticos (80% del costo):")
+        for r in self.C["pareto"]:
+            self.pareto_lb.insert("end",f"  {r['nombre']} — {money(r['importe'])}")
+
+    def export_csv(self,kind):
+        self.save_project()
+        name="presupuesto" if kind=="presup" else "compras"
+        fp=filedialog.asksaveasfilename(defaultextension=".csv",initialfile=f"{name}_{self.P['id']}.csv",
+                                        filetypes=[("CSV","*.csv")])
+        if not fp: return
+        txt=csv_presup(self.P,self.C) if kind=="presup" else csv_compras(self.C)
+        with open(fp,"w",encoding="utf-8",newline="") as f: f.write(txt)
+        self.status("CSV exportado: "+fp)
+
+    def export_json(self):
+        fp=filedialog.asksaveasfilename(defaultextension=".json",initialfile=f"proyecto_{self.P['id']}.json",
+                                        filetypes=[("JSON","*.json")])
+        if not fp: return
+        save_json(fp,self.P); self.status("Proyecto exportado.")
+
+    def open_report(self):
+        self.save_project()
+        fp=os.path.join(DATA_DIR,"reports",f"presupuesto_{self.P['id']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html")
+        with open(fp,"w",encoding="utf-8") as f: f.write(report_html(self.P))
+        webbrowser.open("file:///"+os.path.abspath(fp).replace("\\","/"))
+        self.status("Reporte generado (se abre para imprimir/PDF): "+fp)
+
+    def import_csv(self):
+        fp=filedialog.askopenfilename(filetypes=[("CSV","*.csv"),("Texto","*.txt"),("Todos","*.*")])
+        if not fp: return
+        with open(fp,"r",encoding="utf-8-sig",errors="replace") as f: txt=f.read()
+        items=import_csv_text(txt)
+        if not items: messagebox.showinfo("Importar","No se reconocieron filas."); return
+        self.push_undo(); self.P["chapters"].append({"id":uid(),"nombre":"Importado CSV","items":items})
+        self.refresh_chapter_controls(); self.mark_dirty()
+        messagebox.showinfo("Importar",f"{len(items)} ítems importados.")
+
+    # ---------- Ajustes ----------
+    def _build_ajustes(self):
+        t=self.tab_aj
+        g=ttk.LabelFrame(t,text="General",padding=6); g.pack(fill="x",padx=6,pady=6)
+        self.s_w={}
+        for i,(k,l) in enumerate((("ciudad","Ciudad"),("prestaciones","Factor prestaciones MO"),
+                                  ("herramientas","Herramientas % MO"),("desp_default","Desperdicio % por defecto"),
+                                  ("isv_tasa","ISV %"))):
+            ttk.Label(g,text=l+":").grid(row=i,column=0,sticky="w",pady=2)
+            e=ttk.Entry(g,width=14); e.grid(row=i,column=1,sticky="w"); self.s_w[k]=e
+        self.s_auto=tk.BooleanVar(value=bool(SETTINGS.get("auto_aplicar")))
+        ttk.Checkbutton(g,text="Aplicar automáticamente candidatos de alta confianza",
+                        variable=self.s_auto).grid(row=5,column=0,columnspan=2,sticky="w",pady=4)
+        ttk.Button(g,text="Guardar ajustes",command=self.save_settings).grid(row=6,column=0,sticky="w",pady=4)
+        d=ttk.LabelFrame(t,text="Dominios priorizados en búsquedas (uno por línea)",padding=6)
+        d.pack(fill="x",padx=6,pady=6)
+        self.s_doms=tk.Text(d,height=4,width=50); self.s_doms.pack(fill="x")
+        r=ttk.LabelFrame(t,text="Jornales y equipo (L/día o L/hora)",padding=6); r.pack(fill="both",expand=True,padx=6,pady=6)
+        self.rates=ttk.Treeview(r,columns=("unidad","precio"),show="tree headings",height=8)
+        self.rates.heading("#0",text="Recurso"); self.rates.heading("unidad",text="Unidad")
+        self.rates.heading("precio",text="Precio (L)")
+        self.rates.column("#0",width=340); self.rates.column("unidad",width=80,anchor="center")
+        self.rates.column("precio",width=110,anchor="e")
+        self.rates.pack(side="left",fill="both",expand=True)
+        ttk.Button(r,text="Editar precio seleccionado",command=self.edit_rate).pack(side="left",padx=8,anchor="n")
+        b=ttk.LabelFrame(t,text="Datos y respaldo",padding=6); b.pack(fill="x",padx=6,pady=6)
+        ttk.Label(b,text=f"Carpeta de datos: {DATA_DIR}").pack(anchor="w")
+        bf=ttk.Frame(b); bf.pack(fill="x",pady=4)
+        ttk.Button(bf,text="Crear respaldo .zip",command=self.backup).pack(side="left")
+        ttk.Button(bf,text="Restaurar respaldo",command=self.restore).pack(side="left",padx=6)
+        ttk.Button(bf,text="Salir",command=self.on_close).pack(side="right")
+        self.load_settings_ui(); self.refresh_rates()
+
+    def load_settings_ui(self):
+        for k,w in self.s_w.items():
+            w.delete(0,"end"); w.insert(0,str(SETTINGS.get(k,"")))
+        self.s_auto.set(bool(SETTINGS.get("auto_aplicar")))
+        self.s_doms.delete("1.0","end"); self.s_doms.insert("end","\n".join(SETTINGS.get("dominios",[])))
+        self.aj_infl.set(bool(SETTINGS.get("ajustar_inflacion")))
+
+    def save_settings(self):
+        for k,w in self.s_w.items():
+            v=w.get().strip()
+            SETTINGS[k]=v if k=="ciudad" else (parse_num(v) if parse_num(v) is not None else SETTINGS[k])
+        SETTINGS["auto_aplicar"]=bool(self.s_auto.get())
+        SETTINGS["dominios"]=[x.strip() for x in self.s_doms.get("1.0","end").splitlines() if x.strip()]
+        persist_settings(); self.recompute(); self.refresh_catalog()
+        messagebox.showinfo("Ajustes","Ajustes guardados.")
+
+    def refresh_rates(self):
+        if not hasattr(self,"rates"): return
+        pr=effective_prices()
+        self.rates.delete(*self.rates.get_children(""))
+        for c in CATALOG:
+            if c["cat"] in ("Mano de obra","Equipo y transporte"):
+                self.rates.insert("", "end", iid=c["id"], text=c["nombre"],
+                                  values=(c["unidad"],f"{pr[c['id']]['p']:,.2f}"))
+
+    def edit_rate(self):
+        s=self.rates.selection()
+        if not s: return
+        iid=s[0]; cur=effective_prices()[iid]["p"]
+        v=simpledialog.askstring("Editar precio",CAT_BY_ID[iid]["nombre"]+"\nNuevo precio en L:",
+                                 initialvalue=str(cur),parent=self.root)
+        if v is None: return
+        n=parse_num(v)
+        if not n: messagebox.showerror("Valor inválido","Precio inválido."); return
+        apply_price(iid,n,"Manual (Ajustes)")
+        self.refresh_rates(); self.refresh_catalog(); self.recompute()
+
+    def backup(self):
+        fp=filedialog.asksaveasfilename(defaultextension=".zip",
+            initialfile=f"respaldo_QTO_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
+            filetypes=[("ZIP","*.zip")])
+        if not fp: return
+        self.save_project(); make_backup(fp); self.status("Respaldo creado: "+fp)
+        messagebox.showinfo("Respaldo","Respaldo creado.")
+
+    def restore(self):
+        fp=filedialog.askopenfilename(filetypes=[("ZIP","*.zip")])
+        if not fp: return
+        if not messagebox.askyesno("Restaurar","Esto reemplaza ajustes, precios y proyectos. ¿Continuar?"): return
+        with open(fp,"rb") as f: restore_backup(f.read())
+        self.load_settings_ui(); self.refresh_rates(); self.refresh_catalog()
+        self.load_last_or_new(); self.status("Respaldo restaurado.")
+
+    # ---------- Ayuda ----------
+    def _build_ayuda(self):
+        txt=tk.Text(self.tab_ayuda,wrap="word",padx=10,pady=10)
+        txt.pack(fill="both",expand=True)
+        txt.insert("end",
+"UNIDADES USADAS EN HONDURAS\n"
+"  Vara = 0.8359 m (1 m ≈ 1.196 varas)\n"
+"  Quintal (qq) = 100 lb = 45.36 kg\n"
+"  Saco de cemento = 42.5 kg\n"
+"  Pie tablar (pt) = 1\" × 12\" × 1' de madera\n"
+"  Bloque estándar 15×20×40 cm (6\") · 12.5 bloques/m²\n"
+"  Galón = 3.785 L\n\n"
+"CÓMO SE CALCULA CADA PRECIO UNITARIO (APU)\n"
+"  Materiales: cantidades por unidad × precio efectivo × (1 + desperdicio%).\n"
+"  Mano de obra: Σ(jornal × cuadrilla) ÷ rendimiento diario × factor de prestaciones.\n"
+"  Equipo: alquiler por unidad de ítem.\n"
+"  Herramientas: % de la mano de obra.\n"
+"  Costo directo = materiales + MO + equipo + herramientas. Luego se aplica AIU.\n"
+"  ISV: 15% en Honduras; configurable como incluido, agregado o no aplicado.\n\n"
+"PRECIOS Y RED\n"
+"  Los precios base son referenciales (dic-2026) y totalmente editables.\n"
+"  «Buscar en red» consulta buscadores públicos y páginas de proveedores; extrae montos\n"
+"  en L/$ con su contexto y los propone como candidatos. Usted confirma.\n"
+"  Puede fijar una URL de proveedor por insumo (botón «Fuente») para sondeos directos.\n"
+"  El tipo de cambio se obtiene de dos APIs públicas; la inflación de Honduras del\n"
+"  Banco Mundial se usa para envejecer precios base antiguos.\n"
+"  Verifique siempre con cotización formal del proveedor.\n\n"
+"EMPACQUETADO COMO .EXE\n"
+"  pip install pyinstaller\n"
+"  pyinstaller --onefile --noconsole --name QTO-Honduras qto_honduras.py\n"
+"  Tkinter se incluye automáticamente; no se necesita ninguna otra dependencia.\n"
+"  Los datos quedan en la carpeta QTO_datos junto al ejecutable (portable).\n\n"
+f"{APP_NAME} v{VERSION} · Datos: {DATA_DIR}\n")
+        txt.configure(state="disabled")
+
+    # ---------- cierre ----------
+    def on_close(self):
+        try:
+            if self.job: self.job["cancel"]=True
+            self.save_project(); persist_settings(); persist_prices()
+        except Exception: pass
+        self.root.destroy()
 
 # ----------------------------------------------------------------------
 # Arranque
 # ----------------------------------------------------------------------
-def find_port(preferred):
-    for p in range(preferred, preferred+25):
-        try:
-            s=socket.socket(); s.bind(("127.0.0.1",p)); s.close(); return p
-        except OSError: continue
-    return preferred
-
-def existing_instance(port):
-    try:
-        req=urllib.request.Request(f"http://127.0.0.1:{port}/api/ping")
-        with urllib.request.urlopen(req,timeout=1.2) as r:
-            d=json.loads(r.read().decode())
-            return d.get("app")==APP_ID
-    except Exception:
-        return False
-
 def main():
     global DATA_DIR, LOG
     ap=argparse.ArgumentParser(description=f"{APP_NAME} v{VERSION}")
-    ap.add_argument("--port",type=int,default=8765)
-    ap.add_argument("--qt",action="store_true",help="Preferir ventana Qt WebEngine (PySide6)")
-    ap.add_argument("--webview",action="store_true",help="Preferir ventana WebView2 (pywebview)")
-    ap.add_argument("--tab",action="store_true",help="Abrir en pestaña del navegador (diagnóstico)")
-    ap.add_argument("--no-window",action="store_true",help="Solo servidor, sin ventana")
     ap.add_argument("--data-dir",default=None)
     ap.add_argument("--version",action="store_true")
     args=ap.parse_args()
     if args.version:
         cprint(f"{APP_NAME} {VERSION}"); return
-
     DATA_DIR=resolve_data_dir(args.data_dir)
     try:
-        LOG=logging.getLogger("qto")
-        LOG.setLevel(logging.INFO)
+        LOG=logging.getLogger("qto"); LOG.setLevel(logging.INFO)
         fh=logging.FileHandler(os.path.join(DATA_DIR,"qto.log"),encoding="utf-8")
-        fh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-        LOG.addHandler(fh)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(message)s")); LOG.addHandler(fh)
     except Exception: LOG=None
-
     load_state()
-    prefer = "webview" if args.webview else "qt"
-
-    if existing_instance(args.port):
-        url=f"http://127.0.0.1:{args.port}/"
-        cprint("Ya hay una instancia abierta:",url)
-        if not args.no_window:
-            if args.tab: webbrowser.open(url)
-            else:
-                if not run_native_window(url, prefer): show_shell_error()
-        return
-
-    port=find_port(args.port)
-    url=f"http://127.0.0.1:{port}/"
-    httpd=ThreadingHTTPServer(("127.0.0.1",port),Handler)
-    httpd.daemon_threads=True
-    threading.Thread(target=httpd.serve_forever,kwargs={"poll_interval":0.3},daemon=True).start()
-
-    cprint("="*56)
-    cprint(f"  {APP_NAME} v{VERSION}")
-    cprint(f"  Interfaz: {url}")
-    cprint(f"  Datos:    {DATA_DIR}")
-    cprint("  Cierre con la X de la ventana o «Cerrar aplicación».")
-    cprint("="*56)
-
-    def watch():
-        SHUTDOWN_EVENT.wait()
-        try: httpd.shutdown()
-        except Exception: pass
-        for w in NATIVE_WIN:
-            try: w.destroy()
-            except Exception: pass
-    threading.Thread(target=watch,daemon=True).start()
-
     try:
-        if args.no_window:
-            SHUTDOWN_EVENT.wait()
-        elif args.tab:
-            webbrowser.open(url)
-            SHUTDOWN_EVENT.wait()
-        else:
-            ok = run_native_window(url, prefer)   # bloquea hasta cerrar la ventana
-            SHUTDOWN_EVENT.set()
-            if not ok:
-                show_shell_error()
-    except KeyboardInterrupt:
-        SHUTDOWN_EVENT.set()
-    finally:
-        try: httpd.shutdown()
-        except Exception: pass
-        try: httpd.server_close()
-        except Exception: pass
-        persist_settings(); persist_prices()
-        cprint("Sesión finalizada.")
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception: pass
+    root=tk.Tk()
+    try:
+        style=ttk.Style()
+        if "vista" in style.theme_names(): style.theme_use("vista")
+    except Exception: pass
+    App(root)
+    cprint(f"{APP_NAME} v{VERSION} · datos en {DATA_DIR}")
+    root.mainloop()
 
 if __name__=="__main__":
     main()
