@@ -1,2153 +1,2303 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# ============================================================================
-#  QTO·HN  v3.1.0 — CUANTIFICACIÓN Y PRESUPUESTO DE OBRA · HONDURAS
-#  Python 3.9+ · SOLO BIBLIOTECA ESTÁNDAR · LISTO PARA PYINSTALLER
-#
-#  COMPILAR A .EXE (Windows):
-#     python -m pip install pyinstaller
-#     pyinstaller --onefile --name QTO_HN qto_hn.py
-#     (opcional: --noconsole --icon obra.ico)
-#     Ejecutable: dist\QTO_HN.exe
-#
-#  DATOS: qto_hn_datos.db junto al .exe (o %LOCALAPPDATA%\QTO_HN si no escribible)
-#  RED:  solo conexiones salientes HTTPS. Servidor escucha ÚNICAMENTE 127.0.0.1.
-# ============================================================================
-import os, sys, io, re, csv, json, math, time, html, uuid, gzip, ssl, socket
-import threading, traceback, webbrowser, unicodedata, difflib
-import urllib.request, urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""
+QTO HONDURAS — Cuantificación de obra, APU y presupuesto (HNL/USD)
+==================================================================
+Aplicación local de un solo archivo. Sin dependencias externas.
+Sirve una interfaz web local (estilos nativos del navegador) y se
+abre en el navegador predeterminado. Pensada para empaquetar como
+.EXE con PyInstaller.
+
+COMPILAR A .EXE (Windows):
+    pip install pyinstaller
+    pyinstaller --onefile --name QTO-Honduras qto_honduras.py
+    (opcional sin consola:  --noconsole   |  icono: --icon app.ico)
+
+EJECUTAR:
+    python qto_honduras.py            (o doble clic al .exe)
+    Flags: --port 8765  --no-browser  --data-dir RUTA
+
+DATOS (portable): carpeta "QTO_datos" junto al .exe / script.
+Si no es escribible, usa %APPDATA%\\QTO_Honduras.
+Proyectos, precios, historial, ajustes y respaldos viven ahí.
+
+RED: sondeo de precios en fuentes públicas (buscadores + páginas
+de proveedores), tipo de cambio USD/HNL en línea (2 APIs), e
+inflación Honduras (Banco Mundial, API pública). Todo con caché,
+tiempos límite y evidencia visible; nada se aplica sin confirmar
+(salvo que active la aplicación automática en Ajustes).
+
+Los precios base son referenciales (dic-2026) y editables.
+Verifique siempre con cotización formal del proveedor.
+"""
+
+import os, sys, io, re, csv, json, math, time, uuid, gzip, zlib, ssl, socket
+import logging, argparse, threading, webbrowser, traceback
+import urllib.request, urllib.parse, urllib.error
 from datetime import datetime, date
-from collections import deque, OrderedDict
-import sqlite3
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.1.0"
-APP     = "QTO·HN"
-INICIO  = time.time()
-PUERTO  = 8420
-SRV     = None
-LOGS    = deque(maxlen=400)
-JOBS    = OrderedDict()
-JOB_N   = [0]
-JLOCK   = threading.Lock()
+APP_ID      = "QTO-HN"
+APP_NAME    = "QTO Honduras"
+VERSION     = "1.0.1"
+BASE_DATE   = date(2026, 12, 1)          # fecha de referencia del catálogo base
+UA          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-Honduras/1.0"
+SSL_CTX     = ssl.create_default_context()
+NOW_ISO     = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
+TODAY       = lambda: date.today().isoformat()
+uid         = lambda: uuid.uuid4().hex[:10]
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+# ----------------------------------------------------------------------
+# Rutas de datos (compatible .exe / portable)
+# ----------------------------------------------------------------------
+def base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
 
-def cprint(*a):
-    try: print(*a, flush=True)
-    except Exception: pass
-
-def log(msg, nivel="INFO"):
-    linea = f"[{datetime.now().strftime('%H:%M:%S')}] {nivel}: {msg}"
-    LOGS.appendleft(linea); cprint(linea)
-
-def now_iso(): return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-def hoy():     return datetime.now().strftime("%Y-%m-%d")
-
-# ---------------------------------------------------------------------------
-#  RUTAS / DIRECTORIO DE DATOS (compatible .exe congelado)
-# ---------------------------------------------------------------------------
-if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-def _escribible(d):
+def resolve_data_dir(cli=None):
+    if cli:
+        d = os.path.abspath(cli)
+    else:
+        d = os.path.join(base_dir(), "QTO_datos")
     try:
-        p = os.path.join(d, ".qto_test")
-        open(p, "w").write("x"); os.remove(p); return True
+        os.makedirs(d, exist_ok=True)
+        t = os.path.join(d, ".w")
+        with open(t, "w", encoding="utf-8") as f: f.write("ok")
+        os.remove(t)
     except Exception:
-        return False
-
-DATA_DIR = BASE_DIR if _escribible(BASE_DIR) else os.path.join(
-    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "QTO_HN")
-os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.path.join(DATA_DIR, "qto_hn_datos.db")
-
-DB = sqlite3.connect(DB_PATH, check_same_thread=False)
-DB.row_factory = sqlite3.Row
-DBLOCK = threading.Lock()
-
-def db_exec(sql, args=()):
-    with DBLOCK:
-        c = DB.execute(sql, args); DB.commit(); return c
-
-def db_q(sql, args=()):
-    with DBLOCK:
-        return DB.execute(sql, args).fetchall()
-
-def meta_get(k, d=None):
-    r = db_q("SELECT v FROM meta WHERE k=?", (k,))
-    return r[0]["v"] if r else d
-
-def meta_set(k, v):
-    db_exec("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=?",
-            (k, str(v), str(v)))
-
-def init_db():
-    with DBLOCK:
-        DB.executescript("""
-        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
-        CREATE TABLE IF NOT EXISTS override(key TEXT PRIMARY KEY, precio REAL,
-            fuente TEXT, url TEXT, nota TEXT, ts TEXT);
-        CREATE TABLE IF NOT EXISTS custom_items(key TEXT PRIMARY KEY, nombre TEXT,
-            cat TEXT, unidad TEXT, precio REAL, ts TEXT);
-        CREATE TABLE IF NOT EXISTS fx(id INTEGER PRIMARY KEY AUTOINCREMENT,
-            rate REAL, source TEXT, ts TEXT);
-        CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT, dominio TEXT, url TEXT, titulo TEXT, precio REAL,
-            moneda TEXT, key_sug TEXT, score REAL, estado TEXT DEFAULT 'pendiente');
-        CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nombre TEXT, ciudad TEXT, area REAL, tipo TEXT, data TEXT,
-            creado TEXT, modif TEXT);
-        """)
-        DB.commit()
-
-# ---------------------------------------------------------------------------
-#  CATÁLOGO MAESTRO — PRECIOS DE REFERENCIA HONDURAS (HNL), BASE 2025-10-01
-#  (key, nombre, categoría, unidad, precio_base, alias de búsqueda)
-# ---------------------------------------------------------------------------
-FECHA_BASE = "2025-10-01"
-CATS = ["AGLOMERANTES","AGREGADOS","MAMPOSTERÍA","ACERO Y ALAMBRES","MADERA",
-        "CUBIERTA","PISOS Y ACABADOS","PINTURA","CIELO RASO","ELÉCTRICO",
-        "SANITARIO","PUERTAS Y VENTANAS","VARIOS","MANO DE OBRA","EQUIPO"]
-
-CAT = [
-("cem_gris","Cemento gris Portland 42.5 kg (bolsa)","AGLOMERANTES","bolsa",248.0,"cemento|cemento gris|bolsa de cemento|cemento 42.5|portland|cempro|fortaleza"),
-("arena","Arena de río lavada (m³)","AGREGADOS","m3",650.0,"arena|arena lavada|arena de rio|arena amarilla"),
-("grava","Grava 3/4\" (m³)","AGREGADOS","m3",720.0,"grava|piedra|piedrin|piedra cuarta|grava 3/4|material granular"),
-("mat_selecto","Material selecto para relleno (m³)","AGREGADOS","m3",480.0,"material selecto|relleno|base granular|material de relleno"),
-("bloque15","Bloque de concreto 15×20×40 cm","MAMPOSTERÍA","unidad",18.5,"bloque 15|bloque de 15|bloque 15x20x40|block 15"),
-("bloque10","Bloque de concreto 10×20×40 cm","MAMPOSTERÍA","unidad",15.5,"bloque 10|bloque de 10|block 10"),
-("bloque20","Bloque de concreto 20×20×40 cm","MAMPOSTERÍA","unidad",24.0,"bloque 20|bloque de 20|block 20"),
-("ladrillo","Ladrillo de barro (unidad)","MAMPOSTERÍA","unidad",6.5,"ladrillo|ladrillo de barro|ladrillo rojo"),
-("var38","Varilla 3/8\" G60 × 6 m (#3)","ACERO Y ALAMBRES","unidad",133.0,"varilla 3/8|hierro 3/8|acero 3/8|varilla 3|3/8"),
-("var12","Varilla 1/2\" G60 × 6 m (#4)","ACERO Y ALAMBRES","unidad",236.0,"varilla 1/2|hierro 1/2|acero 1/2|varilla 4|1/2"),
-("var58","Varilla 5/8\" G60 × 6 m (#5)","ACERO Y ALAMBRES","unidad",368.0,"varilla 5/8|hierro 5/8|acero 5/8|varilla 5|5/8"),
-("var34","Varilla 3/4\" G60 × 6 m (#6)","ACERO Y ALAMBRES","unidad",530.0,"varilla 3/4|hierro 3/4|acero 3/4|varilla 6|3/4"),
-("var1","Varilla 1\" G60 × 6 m (#8)","ACERO Y ALAMBRES","unidad",942.0,"varilla 1|hierro 1 pulgada|acero 1"),
-("alambron","Alambrón 1/4\" (kg)","ACERO Y ALAMBRES","kg",42.0,"alambron|alambrón|alambron 1/4|estribos 1/4"),
-("alambre_amarre","Alambre de amarre recocido (kg)","ACERO Y ALAMBRES","kg",55.0,"alambre de amarre|alambre recocido|alambre negro"),
-("malla","Malla electrosoldada 6×6-10/10 (m²)","ACERO Y ALAMBRES","m2",95.0,"malla electrosoldada|malla 6x6|electrosoldada|malla de piso"),
-("clavos","Clavos de acero (kg)","ACERO Y ALAMBRES","kg",48.0,"clavos|clavo"),
-("madera_pino","Madera de pino cepillada (pie tablar)","MADERA","pt",25.0,"madera|pino|pie tablar|regla|costanera|2x3|2x4"),
-("lamina","Lámina aluzinc cal.26 0.80×3.66 m","CUBIERTA","unidad",415.0,"lamina|lámina|aluzinc|zinc|lamina de zinc|lamina 12 pies|techo"),
-("cumbrera","Cumbrera aluzinc 2.44 m","CUBIERTA","unidad",195.0,"cumbrera|caballete"),
-("tornillo_techo","Tornillo p/techo c/arandela 2\"","CUBIERTA","unidad",4.5,"tornillo de techo|tornillo con arandela|tornillo lamina"),
-("perfil_metal","Perfín estructural metálico (kg)","CUBIERTA","kg",65.0,"perfin|perfín|costanera metalica|perfil metalico|canal c"),
-("ceramica","Cerámica de piso (m²)","PISOS Y ACABADOS","m2",240.0,"ceramica|cerámica|piso ceramico|baldosa|azulejo piso"),
-("porcelanato","Porcelanato (m²)","PISOS Y ACABADOS","m2",385.0,"porcelanato|porcelanato piso"),
-("pegapiso","Pegamento p/piso 20 kg (bolsa)","PISOS Y ACABADOS","bolsa",145.0,"pegapiso|pegamento de piso|pegamento ceramico|adhesivo piso|pega piso"),
-("lechada","Lechada / emboquillador (kg)","PISOS Y ACABADOS","kg",28.0,"lechada|emboquillador|grout|junta ceramica"),
-("pint_latex","Pintura látex acrílica (galón)","PINTURA","gal",300.0,"pintura latex|latex|pintura acrilica|pintura de pared|galon pintura"),
-("pint_aceite","Pintura de aceite / esmalte (galón)","PINTURA","gal",380.0,"pintura de aceite|esmalte|pintura aceite|anticorrosivo"),
-("sellador","Sellador de paredes (galón)","PINTURA","gal",195.0,"sellador|primer|imprimante"),
-("thinner","Thinner / disolvente (galón)","PINTURA","gal",130.0,"thinner|disolvente|aguarras"),
-("impermeab","Impermeabilizante acrílico (galón)","PINTURA","gal",320.0,"impermeabilizante|impermeabilizacion|sellador de techo"),
-("pvc_cielo","Cielo raso PVC (m²)","CIELO RASO","m2",165.0,"cielo raso pvc|cieloraso|pvc cielo|laminas pvc"),
-("perfileria_cielo","Perfilería p/cielo raso (m²)","CIELO RASO","m2",55.0,"perfileria|omega|estructura cielo raso"),
-("tubo_pvc_12","Tubo PVC presión 1/2\" × 6 m","ELÉCTRICO","unidad",55.0,"tubo pvc 1/2|pvc media|tubo presion 1/2"),
-("tubo_pvc_34","Tubo PVC presión 3/4\" × 6 m","ELÉCTRICO","unidad",78.0,"tubo pvc 3/4|pvc 3/4"),
-("cable12","Cable THW #12 (m)","ELÉCTRICO","m",9.5,"cable 12|cable #12|thw 12|alambre electrico"),
-("cable10","Cable THW #10 (m)","ELÉCTRICO","m",15.0,"cable 10|cable #10|thw 10"),
-("conduit12","Ducto conduit 1/2\" × 3 m","ELÉCTRICO","unidad",28.0,"conduit|ducto|tubo conduit|poliducto"),
-("caja_rect","Caja rectangular metálica","ELÉCTRICO","unidad",12.0,"caja rectangular|caja electrica|caja de salida"),
-("breaker_1x20","Breaker 1×20 A","ELÉCTRICO","unidad",95.0,"breaker|flipon|interruptor termico|breaker 20"),
-("tablero8","Tablero eléctrico 8 polos","ELÉCTRICO","unidad",480.0,"tablero|centro de carga|tablero electrico|caja de breakers"),
-("tubo_san_2","Tubo sanitario PVC 2\" × 6 m","SANITARIO","unidad",165.0,"tubo sanitario 2|pvc 2|desague 2"),
-("tubo_san_4","Tubo sanitario PVC 4\" × 6 m","SANITARIO","unidad",285.0,"tubo sanitario 4|pvc 4|desague 4"),
-("inodoro","Inodoro c/tanque (juego)","SANITARIO","unidad",1450.0,"inodoro|sanitario|toilet|wc"),
-("lavamanos","Lavamanos c/pedestal","SANITARIO","unidad",950.0,"lavamanos|lavatorio|lavamanos pedestal"),
-("fregadero","Fregadero acero inox 2 pozos","SANITARIO","unidad",1250.0,"fregadero|lavatrastes|lavaplatos|pileta cocina"),
-("ducha_elec","Ducha eléctrica","SANITARIO","unidad",850.0,"ducha electrica|ducha|regadera electrica|lorenzetti"),
-("griferia","Juego de grifería p/lavamanos","SANITARIO","unidad",650.0,"griferia|llave lavamanos|mezcladora|chorro"),
-("puerta_madera","Puerta tambor c/marco (juego)","PUERTAS Y VENTANAS","unidad",1850.0,"puerta de madera|puerta tambor|puerta interior|puerta mdf"),
-("puerta_metal","Puerta metálica exterior","PUERTAS Y VENTANAS","unidad",2450.0,"puerta metalica|puerta de hierro|puerta exterior"),
-("herrajes","Herrajes p/puerta (juego)","PUERTAS Y VENTANAS","unidad",265.0,"herrajes|cerradura|bisagras|chapa"),
-("ventana_alum","Ventana aluminio + vidrio (m²)","PUERTAS Y VENTANAS","m2",1450.0,"ventana aluminio|ventana|aluminio y vidrio|ventanal"),
-("silicon","Silicón sellador (tubo)","PUERTAS Y VENTANAS","unidad",95.0,"silicon|silicón|sellador silicon"),
-("agua","Agua potable (m³)","VARIOS","m3",25.0,"agua|agua sanaa|m3 agua"),
-("flete","Flete de materiales (viaje)","VARIOS","viaje",1200.0,"flete|transporte|acarreo|viaje de materiales"),
-("volquete","Botada de material — volquete 6 m³ (viaje)","VARIOS","viaje",1800.0,"volquete|botada|bote|retiro de material|escombros"),
-("mo_albanil","Albañil (jornal)","MANO DE OBRA","jornal",600.0,"albanil|albañil|oficial"),
-("mo_ayudante","Ayudante (jornal)","MANO DE OBRA","jornal",380.0,"ayudante|peon|peón"),
-("mo_carpintero","Carpintero / encofrador (jornal)","MANO DE OBRA","jornal",650.0,"carpintero|encofrador"),
-("mo_fierrero","Fierrero (jornal)","MANO DE OBRA","jornal",650.0,"fierrero|armador"),
-("mo_electricista","Electricista (jornal)","MANO DE OBRA","jornal",750.0,"electricista"),
-("mo_fontanero","Fontanero (jornal)","MANO DE OBRA","jornal",700.0,"fontanero|plomero"),
-("mo_pintor","Pintor (jornal)","MANO DE OBRA","jornal",550.0,"pintor"),
-("mo_maestro","Maestro de obras (jornal)","MANO DE OBRA","jornal",800.0,"maestro de obras|maestro|supervisor"),
-("mezcladora","Alquiler mezcladora (día)","EQUIPO","dia",450.0,"mezcladora|alquiler mezcladora|trompo"),
-("vibrador","Alquiler vibrador de concreto (día)","EQUIPO","dia",350.0,"vibrador|vibradora"),
-("andamio","Alquiler andamio (cuerpo/día)","EQUIPO","dia",120.0,"andamio|andamios"),
-]
-CATD = {c[0]: {"nombre":c[1],"cat":c[2],"unidad":c[3],"precio":c[4],
-               "alias":c[5],"fecha":FECHA_BASE} for c in CAT}
-
-# Corrección de categoría de tubos de presión (agua potable → SANITARIO)
-CATD["tubo_pvc_12"]["cat"] = "SANITARIO"
-CATD["tubo_pvc_34"]["cat"] = "SANITARIO"
-
-# ---------------------------------------------------------------------------
-#  TABLAS TÉCNICAS (Honduras)
-# ---------------------------------------------------------------------------
-# Dosificaciones por m³ — cemento en bolsas de 42.5 kg
-MIXES = OrderedDict([
- ("1:2:3", {"label":"Concreto 1:2:3 (f'c≈250 kg/cm²)","c":9.0,"a":0.52,"g":0.66,"w":0.19}),
- ("1:2:4", {"label":"Concreto 1:2:4 (f'c≈210 kg/cm²)","c":8.0,"a":0.55,"g":0.68,"w":0.19}),
- ("1:3:5", {"label":"Concreto 1:3:5 (f'c≈150 kg/cm²)","c":6.5,"a":0.60,"g":0.75,"w":0.18}),
- ("1:3:6", {"label":"Concreto pobre 1:3:6 (ciclópeo)","c":5.0,"a":0.65,"g":0.80,"w":0.17}),
-])
-MORT = OrderedDict([
- ("1:4", {"label":"Mortero 1:4 (pega fuerte / repello)","c":8.5,"a":1.10,"w":0.22}),
- ("1:5", {"label":"Mortero 1:5 (repello)","c":7.0,"a":1.15,"w":0.22}),
- ("1:6", {"label":"Mortero 1:6 (pega de bloque)","c":6.0,"a":1.20,"w":0.22}),
-])
-# barra: (kg/m, key catálogo, diámetro mm)
-BARS = OrderedDict([
- ("var38", {"label":"#3 · 3/8\"","kgm":0.560,"mm":9.5}),
- ("var12", {"label":"#4 · 1/2\"","kgm":0.994,"mm":12.7}),
- ("var58", {"label":"#5 · 5/8\"","kgm":1.552,"mm":15.9}),
- ("var34", {"label":"#6 · 3/4\"","kgm":2.235,"mm":19.1}),
- ("var1",  {"label":"#8 · 1\"",  "kgm":3.973,"mm":25.4}),
-])
-KG_QQ = 45.3592          # 1 quintal = 100 lb
-VARA  = 0.8359           # 1 vara hondureña = 0.8359 m
-BOLSA = 42.5             # kg cemento por bolsa
-GAL   = 3.7854           # litros
-PT    = 0.0023597        # m³ por pie tablar (144 in³)
-
-# Rendimientos: jornales por unidad de trabajo (editables en AJUSTES)
-REND = {
- "muro":        {"mo_albanil":1/9.0,  "mo_ayudante":1/12.0},   # por m²
- "repello":     {"mo_albanil":1/12.0, "mo_ayudante":1/18.0},   # por m²
- "concreto":    {"mo_albanil":1/3.0,  "mo_ayudante":2/3.0},    # por m³ (cuadrilla)
- "acero":       {"mo_fierrero":1/90.0,"mo_ayudante":1/180.0},  # por kg
- "formaleta":   {"mo_carpintero":1/8.0,"mo_ayudante":1/16.0},  # por m²
- "excav_suelto":{"mo_ayudante":1/1.6},                          # por m³
- "excav_duro":  {"mo_ayudante":1/1.0},
- "relleno":     {"mo_ayudante":1/2.5},
- "ceramica":    {"mo_albanil":1/10.0, "mo_ayudante":1/20.0},
- "pintura":     {"mo_pintor":1/25.0},                           # m² a 2 manos
- "cubierta":    {"mo_albanil":1/18.0, "mo_ayudante":1/18.0},
- "cielo":       {"mo_carpintero":1/15.0,"mo_ayudante":1/30.0},
- "elec":        {"mo_electricista":1/6.0,"mo_ayudante":1/12.0}, # por punto
- "san":         {"mo_fontanero":1/4.0, "mo_ayudante":1/8.0},
- "artefacto":   {"mo_fontanero":1/3.0},
- "puerta":      {"mo_carpintero":1/2.0},
- "ventana":     {"mo_carpintero":1/4.0, "mo_ayudante":1/8.0},   # por m²
- "malla":       {"mo_ayudante":1/40.0},
- "imperm":      {"mo_pintor":1/20.0},
-}
-
-UNIT_ROUND = {"bolsa":"ceil","unidad":"ceil","gal":"ceil","viaje":"ceil",
- "pt":"ceil","dia":"ceil","kg":"medio","m":"ceil","m2":"none","m3":"cuarto",
- "jornal":"medio","global":"none"}
-
-DEF_SET = {
- "ciudad":"Tegucigalpa","moneda":"HNL","infl":7.0,
- "adm":10.0,"imp":3.0,"uti":10.0,"isv_on":True,"isv":15.0,"fx_manual":0.0,
- "ws":{"bloque":5.0,"mortero":5.0,"acero":3.0,"ceramica":7.0,"pintura":5.0,
-       "lamina":10.0,"concreto":5.0,"malla":10.0,"pvc":5.0},
- "equipo_auto":True,"amarre_auto":True,
- "dominios":"www.larach.com\nlarach.com",
- "keywords":"cemento\nbloque\nvarilla 3/8\nlamina aluzinc\narena\nceramica piso\npegamento piso\npintura latex",
- "rend":{},
-}
-CIUDADES = ["Tegucigalpa","San Pedro Sula","La Ceiba","Comayagua","Choluteca",
-            "El Progreso","Danlí","Siguatepeque","Juticalpa","Santa Rosa de Copán"]
-
-def settings_get():
-    s = json.loads(json.dumps(DEF_SET))
-    try:
-        stored = json.loads(meta_get("settings","{}"))
-        for k,v in stored.items():
-            if k in ("ws","rend") and isinstance(v,dict): s[k].update(v)
-            else: s[k]=v
-    except Exception: pass
-    return s
-
-def settings_set(s): meta_set("settings", json.dumps(s, ensure_ascii=False))
-def ws(k):  return 1.0 + settings_get()["ws"].get(k,0.0)/100.0
-def rend_get(k):
-    r = dict(REND.get(k,{})); r.update(settings_get()["rend"].get(k,{})); return r
-
-# ---------------------------------------------------------------------------
-#  INSUMOS: catálogo base + personalizados + precios vigentes
-# ---------------------------------------------------------------------------
-def items_all():
-    d = {k:dict(v) for k,v in CATD.items()}
-    for r in db_q("SELECT * FROM custom_items"):
-        d[r["key"]] = {"nombre":r["nombre"],"cat":r["cat"],"unidad":r["unidad"],
-                       "precio":r["precio"],"alias":"","fecha":r["ts"][:10],"custom":True}
+        root = os.environ.get("APPDATA") or os.path.expanduser("~")
+        d = os.path.join(root, "QTO_Honduras")
+        os.makedirs(d, exist_ok=True)
+    os.makedirs(os.path.join(d, "projects"), exist_ok=True)
     return d
 
-def item_get(k): return items_all().get(k)
+DATA_DIR = None
+LOG = None
 
-def dias_desde(f):
-    try: return max(0,(date.today()-date.fromisoformat(f[:10])).days)
-    except Exception: return 0
-
-def eff_price(k):
-    """Precio vigente: cotización/override gana; si no, base envejecido por inflación."""
-    it = item_get(k)
-    if not it: return {"precio":0.0,"fuente":"—","fecha":"—","clase":"SIN PRECIO"}
-    ov = db_q("SELECT * FROM override WHERE key=?", (k,))
-    if ov:
-        o = ov[0]
-        return {"precio":o["precio"],"fuente":o["fuente"],"fecha":o["ts"][:10],
-                "clase":"COTIZADO","url":o["url"] or ""}
-    s = settings_get(); d = dias_desde(it["fecha"])
-    factor = (1.0 + s["infl"]/100.0)**(d/365.25)
-    p = it["precio"]*factor
-    clase = "REF" if d < 30 else "REF+INF"
-    return {"precio":round(p,2),"fuente":"REFERENCIA INTERNA","fecha":it["fecha"],
-            "clase":clase,"factor":factor}
-
-def fx_actual():
-    s = settings_get()
-    if s.get("fx_manual",0) > 0:
-        return {"rate":s["fx_manual"],"source":"MANUAL (AJUSTES)","ts":"—"}
-    r = db_q("SELECT * FROM fx ORDER BY id DESC LIMIT 1")
-    if r: return {"rate":r[0]["rate"],"source":r[0]["source"],"ts":r[0]["ts"]}
-    return {"rate":26.30,"source":"REFERENCIA — ACTUALICE","ts":"—"}
-
-def fx_guardar(rate, source):
-    db_exec("INSERT INTO fx(rate,source,ts) VALUES(?,?,?)",(rate,source,now_iso()))
-    log(f"Tipo de cambio actualizado: L {rate:.4f} / USD · {source}")
-
-# ---------------------------------------------------------------------------
-#  FORMATO / PARSEO
-# ---------------------------------------------------------------------------
-def esc(x): return html.escape(str(x), quote=True)
-
-def N(s, d=0.0):
-    if s is None: return d
-    if isinstance(s,(int,float)): return float(s)
-    t = str(s).strip().replace("L","").replace("l","").replace(" ","").replace("$","")
-    if not t: return d
-    if "," in t and "." in t: t = t.replace(",","")
-    elif "," in t and "." not in t:
-        parts = t.split(",")
-        t = t.replace(",",".") if len(parts)==2 and len(parts[1])<=2 else t.replace(",","")
-    try: return float(t)
-    except Exception: return d
-
-def fmtL(x): return f"L {x:,.2f}"
-def fmtU(x, fx): return f"$ {x/fx:,.2f}" if fx>0 else "$ —"
-def fq(x):
-    if abs(x-round(x))<1e-9: return f"{int(round(x)):,}"
-    return f"{x:,.2f}"
-
-def strip_acc(s):
-    return "".join(c for c in unicodedata.normalize("NFKD",s) if not unicodedata.combining(c))
-
-def fuzzy_key(texto):
-    t = strip_acc(str(texto).lower())
-    best, score = None, 0.0
-    for k,it in items_all().items():
-        cand = [strip_acc(it["nombre"].lower()), k] + [strip_acc(a) for a in it["alias"].split("|") if a]
-        for c in cand:
-            r = difflib.SequenceMatcher(None, t, c).ratio()
-            if c and (c in t or t in c): r = max(r, 0.85)
-            if r > score: score, best = r, k
-    return best, score
-
-# ---------------------------------------------------------------------------
-#  RED — HTTPS con fallbacks, timeouts y registro honesto
-# ---------------------------------------------------------------------------
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-HN/3.1"
-
-def net_get(url, timeout=8):
-    req = urllib.request.Request(url, headers={
-        "User-Agent":UA,"Accept":"*/*","Accept-Encoding":"gzip",
-        "Accept-Language":"es-HN,es;q=0.9,en;q=0.5"})
+def cprint(*a):
     try:
-        ctx = ssl.create_default_context()
-        r = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-    except (ssl.SSLError, urllib.error.URLError) as e:
-        if isinstance(e, urllib.error.URLError) and not isinstance(getattr(e,"reason",None), ssl.SSLError):
-            raise
-        log(f"Certificado no verificado en {url} — reintentando", "AVISO")
-        r = urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
-    raw = r.read(2_500_000)
-    if r.headers.get("Content-Encoding")=="gzip":
-        try: raw = gzip.decompress(raw)
-        except Exception: pass
-    ctype = r.headers.get("Content-Type","")
-    return raw.decode("utf-8","replace"), r.geturl(), ctype
-
-def net_probe():
+        if sys.stdout: print(*a)
+    except Exception: pass
     try:
-        s = socket.create_connection(("1.1.1.1",443), timeout=2); s.close()
-        meta_set("net_ok","1"); meta_set("net_ts",now_iso()); return True
-    except Exception:
-        meta_set("net_ok","0"); meta_set("net_ts",now_iso()); return False
+        if LOG: LOG.info(" ".join(str(x) for x in a))
+    except Exception: pass
 
-# --- Trabajos en segundo plano ---------------------------------------------
-def job_new(tipo):
-    with JLOCK:
-        JOB_N[0]+=1; jid=JOB_N[0]
-        JOBS[jid]={"tipo":tipo,"estado":"EN CURSO","prog":"","ini":now_iso(),"res":""}
-        if len(JOBS)>12: JOBS.popitem(last=False)
-    return jid
-
-def job_set(jid,**kw):
-    with JLOCK: JOBS[jid].update(kw)
-
-def jobs_activos():
-    with JLOCK: return any(j["estado"]=="EN CURSO" for j in JOBS.values())
-
-def run_fx(jid):
+def load_json(path, default):
     try:
-        online = net_probe()
-        if not online:
-            job_set(jid,estado="ERROR",res="SIN CONEXIÓN — modo local"); return
-        rate=None; src=None
-        # 1) BCH — mejor esfuerzo sobre portal oficial
-        try:
-            job_set(jid,prog="BCH (oficial)…")
-            txt,_,_ = net_get("https://www.bch.hn/", timeout=7)
-            m = re.search(r'[Vv]enta[^0-9]{0,80}(2[0-9][.,][0-9]{2,4})', txt)
-            if m:
-                r = N(m.group(1))
-                if 15 < r < 60: rate, src = r, "BCH (portal — verificar)"
-        except Exception as e: log(f"BCH no disponible: {e}","AVISO")
-        # 2) open.er-api.com
-        if rate is None:
-            try:
-                job_set(jid,prog="open.er-api.com…")
-                txt,_,_ = net_get("https://open.er-api.com/v6/latest/USD")
-                j = json.loads(txt); r = float(j["rates"]["HNL"])
-                if 15 < r < 60: rate, src = r, "open.er-api.com (mercado)"
-            except Exception as e: log(f"er-api falló: {e}","AVISO")
-        # 3) jsDelivr currency-api
-        if rate is None:
-            try:
-                job_set(jid,prog="currency-api (jsDelivr)…")
-                txt,_,_ = net_get("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json")
-                j = json.loads(txt); r = float(j["usd"]["hnl"])
-                if 15 < r < 60: rate, src = r, "currency-api/jsDelivr"
-            except Exception as e: log(f"jsDelivr falló: {e}","AVISO")
-        # 4) FloatRates
-        if rate is None:
-            try:
-                job_set(jid,prog="FloatRates…")
-                txt,_,_ = net_get("https://www.floatrates.com/daily/usd.json")
-                j = json.loads(txt); r = float(j["hnl"]["rate"])
-                if 15 < r < 60: rate, src = r, "FloatRates"
-            except Exception as e: log(f"FloatRates falló: {e}","AVISO")
-        if rate:
-            fx_guardar(round(rate,4), src)
-            job_set(jid,estado="TERMINADO",res=f"L {rate:.4f} / USD · {src}")
-        else:
-            job_set(jid,estado="ERROR",res="Ninguna fuente respondió — use FX manual en AJUSTES")
-    except Exception as e:
-        log(traceback.format_exc(),"ERROR"); job_set(jid,estado="ERROR",res=str(e))
+        with open(path, "r", encoding="utf-8") as f: return json.load(f)
+    except Exception: return default
 
-# --- Sondeo de tiendas en línea (WooCommerce / JSON-LD / HTML) ----------------
-def _precio_html_num(s):
-    s = re.sub(r"<[^>]+>","",s)
-    m = re.search(r'([0-9][0-9,]*(?:\.[0-9]{1,2})?)', s)
-    return N(m.group(1)) if m else 0.0
+def save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
 
-def parse_store(txt, dominio, url, out):
-    j = json.loads(txt)
-    if not isinstance(j,list): return 0
-    n=0
-    for p in j[:10]:
-        try:
-            nombre = html.unescape(re.sub(r"<[^>]+>","",p.get("name","")))
-            pr = p.get("prices",{})
-            minor = int(pr.get("currency_minor_unit",2))
-            val = int(pr.get("price","0"))/(10**minor)
-            code = pr.get("currency_code","HNL")
-            if code=="USD": val *= fx_actual()["rate"]
-            elif code not in ("HNL",""): continue
-            if val>0 and nombre:
-                out.append({"dominio":dominio,"url":p.get("permalink",url),
-                            "titulo":nombre,"precio":round(val,2),"moneda":"HNL"}); n+=1
-        except Exception: continue
-    return n
+def spawn(fn, *a):
+    """Hilo daemon: nunca bloquea la salida del .exe."""
+    t = threading.Thread(target=fn, args=a, daemon=True)
+    t.start()
+    return t
 
-def parse_html_prices(txt, dominio, url, kw, out):
-    n=0
-    # JSON-LD (schema.org Product/Offer)
-    for bloque in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', txt, re.S|re.I):
-        try:
-            j = json.loads(bloque.strip())
-            objs = j if isinstance(j,list) else j.get("@graph",[j])
-            for o in objs:
-                if not isinstance(o,dict): continue
-                offers = o.get("offers",{})
-                if isinstance(offers,list): offers = offers[0] if offers else {}
-                precio = N(offers.get("price",0))
-                nombre = o.get("name","")
-                if precio>0 and nombre:
-                    out.append({"dominio":dominio,"url":url,"titulo":str(nombre),
-                                "precio":precio,"moneda":offers.get("priceCurrency","HNL")}); n+=1
-        except Exception: continue
-    # WooCommerce clásico
-    nombres = re.findall(r'woocommerce-loop-product__title[^>]*>(.*?)</h2>', txt, re.S)
-    precios = re.findall(r'woocommerce-Price-amount[^>]*>(.*?)</(?:bdi|span)>', txt, re.S)
-    for nom,pre in zip(nombres,precios):
-        v = _precio_html_num(pre)
-        if v>0:
-            out.append({"dominio":dominio,"url":url,
-                        "titulo":html.unescape(re.sub(r"<[^>]+>","",nom)).strip(),
-                        "precio":v,"moneda":"HNL"}); n+=1
-    if n: return n
-    # Genérico: ventana alrededor de la palabra clave
-    t = strip_acc(txt.lower()); k = strip_acc(kw.lower())
-    for m in list(re.finditer(re.escape(k), t))[:6]:
-        seg = txt[max(0,m.start()-350):m.end()+350]
-        pm = re.search(r'(?:L\.?|LPS|HNL)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)', seg, re.I) \
-          or re.search(r'([0-9][0-9,]*\.[0-9]{2})\s*(?:L\b|Lps)', seg, re.I)
-        if pm:
-            v = N(pm.group(1))
-            if 1 < v < 200000:
-                titulo = re.sub(r"<[^>]+>"," ",seg); titulo = re.sub(r"\s+"," ",titulo).strip()[:110]
-                out.append({"dominio":dominio,"url":url,"titulo":f"[{kw}] {titulo}",
-                            "precio":v,"moneda":"HNL"}); n+=1
-    return n
+# ----------------------------------------------------------------------
+# Ajustes por defecto
+# ----------------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "ciudad": "Tegucigalpa",
+    "moneda": "HNL",
+    "fx":   {"valor": 26.30, "fecha": "2026-12-01", "fuente": "Referencial editable"},
+    "infl": {"valor": 4.5, "anio": 2025, "fuente": "Referencial editable"},
+    "ajustar_inflacion": True,
+    "aiu": {"a": 12.0, "i": 3.0, "u": 5.0},
+    "isv_modo": "incluido",          # incluido | agregar | ninguno
+    "isv_tasa": 15.0,
+    "prestaciones": 1.50,            # factor cargas sociales sobre MO
+    "herramientas": 5.0,             # % de MO
+    "desp_default": 5.0,             # desperdicio % por defecto en ítems con APU
+    "auto_aplicar": False,
+    "dominios": ["larach.com", "honduras.argos.co"],
+    "last_project": None,
+}
 
-def probe_dominio(dom, kw, out):
-    dom = dom.strip().rstrip("/")
-    if not dom.startswith("http"): dom = "https://"+dom
-    q = urllib.parse.quote(kw)
-    modo = meta_get(f"modo:{dom}")
-    rutas = [("store1",f"{dom}/wp-json/wc/store/v1/products?search={q}&per_page=8"),
-             ("store0",f"{dom}/wp-json/wc/store/products?search={q}&per_page=8"),
-             ("woo",   f"{dom}/?s={q}&post_type=product"),
-             ("gen",   f"{dom}/?s={q}")]
-    if modo: rutas = [r for r in rutas if r[0]==modo] + [r for r in rutas if r[0]!=modo]
-    for nombre,u in rutas:
-        try:
-            txt,final,ctype = net_get(u, timeout=8)
-            n = parse_store(txt,dom,final,out) if ("json" in ctype or txt.lstrip().startswith("[")) \
-                else parse_html_prices(txt,dom,final,kw,out)
-            if n>0:
-                meta_set(f"modo:{dom}",nombre); return n
-        except Exception as e:
-            log(f"{dom} · {nombre}: {type(e).__name__}","AVISO"); continue
-    return 0
+# ----------------------------------------------------------------------
+# Unidades y conversiones (Honduras)
+# ----------------------------------------------------------------------
+VARA = 0.8359          # 1 vara ≈ 0.8359 m  (1 m ≈ 1.196 varas)
+LB   = 0.45359237
+QQ   = 100 * LB        # quintal = 100 lb = 45.359 kg
+PIE  = 0.3048
+GAL  = 3.785411784
+UNITS = {  # factor a unidad SI de su categoría
+ "m":("long",1.0), "vara":("long",VARA), "pie":("long",PIE), "ft":("long",PIE),
+ "pulg":("long",0.0254), "cm":("long",0.01), "km":("long",1000.0),
+ "m2":("area",1.0), "m²":("area",1.0), "vara2":("area",VARA*VARA), "v²":("area",VARA*VARA),
+ "pie2":("area",PIE*PIE), "ft²":("area",PIE*PIE),
+ "m3":("vol",1.0), "m³":("vol",1.0), "pie3":("vol",PIE**3),
+ "kg":("masa",1.0), "lb":("masa",LB), "qq":("masa",QQ), "ton":("masa",1000.0),
+ "L":("cap",1.0), "gal":("cap",GAL),
+}
+BAR_KG_M = {"3/8":0.560, "1/2":0.994, "5/8":1.552, "3/4":2.235, "1":3.973}
+BAR_ID   = {"3/8":"var38_6m","1/2":"var12_6m","5/8":"var58_6m","3/4":"var34_6m","1":"var1_6m"}
 
-def run_buscar(jid):
-    try:
-        if not net_probe():
-            job_set(jid,estado="ERROR",res="SIN CONEXIÓN — modo local"); return
-        s = settings_get()
-        doms = [d.strip() for d in s["dominios"].splitlines() if d.strip()][:6]
-        kws  = [k.strip() for k in s["keywords"].splitlines() if k.strip()][:10]
-        if not doms or not kws:
-            job_set(jid,estado="ERROR",res="Configure dominios y palabras clave en AJUSTES"); return
-        total=0; pasos=len(doms)*len(kws); paso=0
-        existentes = {(r["dominio"],r["titulo"],r["precio"]) for r in
-                      db_q("SELECT dominio,titulo,precio FROM findings WHERE estado='pendiente'")}
-        for dom in doms:
-            for kw in kws:
-                paso+=1; job_set(jid,prog=f"{paso}/{pasos} · {dom} · «{kw}»")
-                out=[]
-                try: probe_dominio(dom,kw,out)
-                except Exception as e: log(f"Sondeo falló {dom}/{kw}: {e}","AVISO")
-                for h in out:
-                    sig=(h["dominio"],h["titulo"],h["precio"])
-                    if sig in existentes: continue
-                    existentes.add(sig)
-                    k_sug,sc = fuzzy_key(h["titulo"])
-                    db_exec("""INSERT INTO findings(ts,dominio,url,titulo,precio,moneda,key_sug,score)
-                               VALUES(?,?,?,?,?,?,?,?)""",
-                            (now_iso(),h["dominio"],h["url"],h["titulo"][:200],
-                             h["precio"],h["moneda"],k_sug or "",sc))
-                    total+=1
-                time.sleep(0.6)   # cortesía con el servidor remoto
-        job_set(jid,estado="TERMINADO",res=f"{total} hallazgos nuevos — revise y adopte")
-        log(f"Búsqueda finalizada: {total} hallazgos")
-    except Exception as e:
-        log(traceback.format_exc(),"ERROR"); job_set(jid,estado="ERROR",res=str(e))
+# ----------------------------------------------------------------------
+# Catálogo de insumos — precios base HNL (dic-2026, referenciales)
+# ----------------------------------------------------------------------
+def I(id,n,cat,u,p,compra=None,step=1,aliases=""):
+    return {"id":id,"nombre":n,"cat":cat,"unidad":u,"base":float(p),
+            "compra":compra or u,"step":step,"aliases":aliases,"url":""}
 
-# ---------------------------------------------------------------------------
-#  PARSER DE COTIZACIONES PEGADAS (texto libre → precios)
-# ---------------------------------------------------------------------------
-RX_PRECIO = [
- re.compile(r'(?:L\.?|LPS\.?|HNL|Lps\.?)\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)', re.I),
- re.compile(r'([0-9][0-9,]*\.[0-9]{2})\s*(?:L\b|Lps\b|lempiras)', re.I),
- re.compile(r'\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)'),
+CATALOG = [
+ # Cementos, agregados y varios a granel
+ I("cem_gris_425","Cemento gris 42.5 kg","Cementos y agregados","saco",228,"saco 42.5 kg",1,"cemento gris bolsa saco 42.5 argos bijao cenosa"),
+ I("cal","Cal hidratada 25 kg","Cementos y agregados","saco",92,"saco 25 kg",1,"cal hidratada"),
+ I("arena","Arena de río","Cementos y agregados","m³",500,"m³ (cuartos de m³)",0.25,"arena fina arena amarilla arena rio metro cubico"),
+ I("grava_34","Grava 3/4\"","Cementos y agregados","m³",620,"m³ (cuartos de m³)",0.25,"grava tres cuartos piedrin 3/4"),
+ I("piedrin_12","Piedrín 1/2\"","Cementos y agregados","m³",600,"m³ (cuartos de m³)",0.25,"piedrin media pulgada"),
+ I("rafaga","Ráfaga (mezcla arena-grava)","Cementos y agregados","m³",450,"m³",0.25,"rafaga material selecto base"),
+ I("agua","Agua (cisterna)","Cementos y agregados","m³",60,"m³",0.5,"agua cisterna pipa"),
+ I("viaje_acarreo","Acarreo de material (viaje 6 m³)","Equipo y transporte","viaje",1500,"viaje 6 m³",1,"flete acarreo volteo camion"),
+ # Acero y ferretería
+ I("acero_kg","Acero de refuerzo (por kg)","Acero","kg",47.5,"quintal (45.36 kg)",QQ,"hierro acero refuerzo quintal grado 40"),
+ I("var38_6m","Varilla 3/8\" x 6 m (G40)","Acero","pieza",158,"pieza 6 m",1,"varilla tres octavos hierro 3/8"),
+ I("var12_6m","Varilla 1/2\" x 6 m (G40)","Acero","pieza",282,"pieza 6 m",1,"varilla media pulgada hierro 1/2"),
+ I("var58_6m","Varilla 5/8\" x 6 m (G40)","Acero","pieza",438,"pieza 6 m",1,"varilla cinco octavos hierro 5/8"),
+ I("var34_6m","Varilla 3/4\" x 6 m (G40)","Acero","pieza",632,"pieza 6 m",1,"varilla tres cuartos hierro 3/4"),
+ I("var1_6m","Varilla 1\" x 6 m (G40)","Acero","pieza",1120,"pieza 6 m",1,"varilla una pulgada hierro 1"),
+ I("malla_electro","Malla electrosoldada 6x6","Acero","m²",88,"m²",0.5,"malla electrosoldada malla ciclopan"),
+ I("alambre_amarre","Alambre de amarre (recocido)","Acero","lb",38,"lb",1,"alambre recocido amarre"),
+ I("alambre_puas","Alambre de púas","Acero","m",18,"m (rollo 400 m)",1,"alambre puas barbed"),
+ I("malla_ciclon","Malla ciclónica","Acero","m²",175,"m²",0.5,"malla ciclon perimetral"),
+ I("clavos_25","Clavos 2 1/2\"","Ferretería","lb",32,"lb",1,"clavos dos y media"),
+ I("clavos_3","Clavos 3\"","Ferretería","lb",30,"lb",1,"clavos tres pulgadas"),
+ I("tornillo_lamina","Tornillo autoperforante p/ lámina c/ arandela","Ferretería","u",4,"u",1,"tornillo lamina techo arandela"),
+ I("tornillo_dw","Tornillo drywall 1\"","Ferretería","u",1.2,"u (bolsa 100)",1,"tornillo plycem drywall tablaroca"),
+ I("disco_corte","Disco de corte 7\"","Ferretería","u",45,"u",1,"disco corte amoladora"),
+ I("segueta","Hoja de segueta","Ferretería","u",18,"u",1,"segueta sierra manual"),
+ I("cinta_aislar","Cinta aislante","Ferretería","u",28,"u",1,"cinta electrica aislante"),
+ I("sellador","Sellador de silicón (tubo)","Ferretería","u",95,"tubo",1,"silicon sellador"),
+ I("plastico_negro","Polietileno negro (barrera de vapor)","Ferretería","m²",12,"m²",1,"plastico negro polietileno visqueen"),
+ # Madera y tableros
+ I("madera_pino","Madera de pino (pie tablar)","Madera","pt",24,"pie tablar",1,"pino costanera regla tabla madera pie tablar pt"),
+ I("plycem_6mm","Placa fibrocemento Plycem 6 mm (1.22x2.44)","Madera","hoja",560,"hoja 1.22x2.44 m",1,"plycem fibrocemento cielo tabla yeso"),
+ # Bloques y prefabricados
+ I("bloque15","Bloque de concreto 15x20x40 (6\")","Bloques y prefabricados","u",26,"u",1,"bloque seis pulgadas 15 muro"),
+ I("bloque10","Bloque de concreto 10x20x40 (4\")","Bloques y prefabricados","u",21,"u",1,"bloque cuatro pulgadas 10 tabique"),
+ I("vigueta","Vigueta pretensada","Bloques y prefabricados","m",98,"m",0.5,"vigueta losa pretensada"),
+ I("bovedilla","Bovedilla de concreto","Bloques y prefabricados","u",36,"u",1,"bovedilla bloque losa"),
+ I("adoquin","Adoquín de concreto 6 cm","Bloques y prefabricados","m²",285,"m²",0.5,"adoquin empedrado"),
+ I("poste_concreto","Poste de concreto 2.4 m","Bloques y prefabricados","u",285,"u",1,"poste cerca concreto"),
+ # Cubiertas
+ I("lamina_g26_8","Lámina galvanizada cal.26 — 8 pies","Cubiertas","pieza",235,"pieza 0.85x2.44 m",1,"lamina zinc galvanizada calibre 26 ocho pies"),
+ I("lamina_g26_12","Lámina galvanizada cal.26 — 12 pies","Cubiertas","pieza",352,"pieza 0.85x3.66 m",1,"lamina zinc galvanizada calibre 26 doce pies"),
+ I("lamina_az26_12","Lámina aluzinc cal.26 — 12 pies","Cubiertas","pieza",410,"pieza 0.85x3.66 m",1,"aluzinc lamina techo"),
+ I("lamina_pvc","Lámina translúcida PVC — 8 pies","Cubiertas","pieza",320,"pieza",1,"lamina plastica transparente tragaluces"),
+ I("cumalate","Cumalate galvanizado 3 m","Cubiertas","pieza",280,"pieza 3 m",1,"cumalate caballete"),
+ I("impermeab","Impermeabilizante acrílico","Cubiertas","gal",450,"galón",1,"impermeabilizante sellador techo"),
+ # Acabados
+ I("ceramica_piso","Cerámica de piso (caja 1.5 m²)","Acabados","caja",295,"caja 1.5 m²",1,"ceramica piso baldosa"),
+ I("ceramica_pared","Cerámica de pared (caja 1.4 m²)","Acabados","caja",310,"caja 1.4 m²",1,"ceramica pared bano azulejo"),
+ I("porcelanato","Porcelanato (caja 1.44 m²)","Acabados","caja",520,"caja 1.44 m²",1,"porcelanato piso"),
+ I("pega_ceramica","Pegamento p/ cerámica 20 kg","Acabados","saco",150,"saco 20 kg",1,"pega ceramica pegamento piso bond"),
+ I("grout","Boquilla / grout 1 kg","Acabados","kg",45,"bolsa 1 kg",1,"grout boquilla porrillo junta"),
+ I("pintura_latex","Pintura látex interior","Acabados","gal",465,"galón",1,"pintura latex interior galon"),
+ I("pintura_ext","Pintura acrílica exterior","Acabados","gal",560,"galón",1,"pintura exterior acrilica fachada"),
+ I("pintura_aceite","Pintura de aceite (esmalte)","Acabados","gal",520,"galón",1,"esmalte pintura aceite"),
+ I("anticorrosivo","Anticorrosivo","Acabados","gal",430,"galón",1,"anticorrosivo primario metal"),
+ I("thinner","Thinner","Acabados","gal",170,"galón",1,"diluyente thinner"),
+ I("lija","Hoja de lija","Acabados","u",12,"u",1,"lija papel"),
+ I("rodillo","Rodillo 9\"","Acabados","u",85,"u",1,"rodillo pintura"),
+ I("brocha","Brocha 3\"","Acabados","u",65,"u",1,"brocha"),
+ I("puerta_madera","Puerta tambor de madera c/ marco","Acabados","u",2350,"u",1,"puerta madera tambor marco"),
+ I("cerradura","Cerradura de perilla","Acabados","u",385,"u",1,"cerradura chapa perilla"),
+ I("bisagra","Bisagra 3\"","Acabados","u",45,"u",1,"bisagra"),
+ I("ventana_alum","Ventana aluminio c/ vidrio (por m²)","Acabados","m²",1650,"m²",0.1,"ventana aluminio vidrio"),
+ I("vidrio_6mm","Vidrio claro 6 mm","Acabados","m²",520,"m²",0.1,"vidrio"),
+ # Eléctrico
+ I("cable_thw12","Cable THW #12","Eléctrico","m",14,"m (rollo 100 m)",1,"cable 12 thw electrico"),
+ I("cable_thw10","Cable THW #10","Eléctrico","m",22,"m (rollo 100 m)",1,"cable 10 thw"),
+ I("cable_thw8","Cable THW #8","Eléctrico","m",34,"m",1,"cable 8 thw"),
+ I("conduit_pvc12","Conduit PVC 1/2\" (tubo 3 m)","Eléctrico","tubo",28,"tubo 3 m",1,"conduit tubería electrica media"),
+ I("conduit_pvc34","Conduit PVC 3/4\" (tubo 3 m)","Eléctrico","tubo",38,"tubo 3 m",1,"conduit tres cuartos"),
+ I("caja_rect","Caja rectangular PVC","Eléctrico","u",12,"u",1,"caja electrica rectangular"),
+ I("caja_oct","Caja octogonal PVC","Eléctrico","u",15,"u",1,"caja octogonal"),
+ I("tomacorriente","Tomacorriente doble","Eléctrico","u",68,"u",1,"tomacorriente enchufe outlet"),
+ I("interruptor","Interruptor sencillo","Eléctrico","u",55,"u",1,"interruptor switch apagador"),
+ I("breaker_1x20","Breaker 1x20 A","Eléctrico","u",145,"u",1,"breaker flipon unipolar"),
+ I("centro_carga","Centro de carga 4 circuitos","Eléctrico","u",520,"u",1,"centro carga caja breakers"),
+ I("foco_led","Foco LED 9 W","Eléctrico","u",65,"u",1,"foco led bombillo"),
+ I("electrodo","Electrodo de tierra 5/8\" x 1.8 m","Eléctrico","u",240,"u",1,"varilla copperweld tierra"),
+ # Hidrosanitario
+ I("pvc_pres12","Tubo PVC presión 1/2\" x 6 m","Hidrosanitario","tubo",92,"tubo 6 m",1,"tubo presion media pvc agua"),
+ I("pvc_pres34","Tubo PVC presión 3/4\" x 6 m","Hidrosanitario","tubo",135,"tubo 6 m",1,"tubo presion tres cuartos"),
+ I("pvc_san2","Tubo PVC sanitaria 2\" x 6 m","Hidrosanitario","tubo",135,"tubo 6 m",1,"tubo sanitario dos pulgadas desague"),
+ I("pvc_san4","Tubo PVC sanitaria 4\" x 6 m","Hidrosanitario","tubo",295,"tubo 6 m",1,"tubo sanitario cuatro pulgadas"),
+ I("codo_pvc12","Codo PVC 1/2\"","Hidrosanitario","u",8,"u",1,"codo media"),
+ I("codo_pvc2","Codo PVC 2\"","Hidrosanitario","u",18,"u",1,"codo dos pulgadas"),
+ I("tee_pvc12","Tee PVC 1/2\"","Hidrosanitario","u",12,"u",1,"tee media"),
+ I("pega_pvc","Pegamento PVC 1/4 gal","Hidrosanitario","u",185,"bote 1/4 gal",1,"pega pvc cemento solvente"),
+ I("llave_paso","Llave de paso 1/2\"","Hidrosanitario","u",95,"u",1,"llave paso valvula"),
+ I("llave_lav","Llave p/ lavamanos","Hidrosanitario","u",450,"u",1,"grifo lavamanos"),
+ I("mezcl_ducha","Mezcladora de ducha","Hidrosanitario","u",850,"u",1,"mezcladora ducha regadera"),
+ I("inodoro","Inodoro c/ asiento","Hidrosanitario","u",1450,"u",1,"inodoro sanitario taza"),
+ I("lavamanos","Lavamanos c/ pedestal","Hidrosanitario","u",1250,"u",1,"lavamanos"),
+ I("lavatrastos","Lavatrastos de acero","Hidrosanitario","u",1850,"u",1,"fregadero lavatrastos cocina"),
+ I("registro","Caja de registro 30x30","Hidrosanitario","u",185,"u",1,"caja registro"),
+ I("trampa_p","Trampa P","Hidrosanitario","u",85,"u",1,"trampa p sifon"),
+ I("tanque_1100","Tanque de agua 1100 L","Hidrosanitario","u",1650,"u",1,"tinaco tanque plastico"),
+ I("bomba_05","Bomba de agua 1/2 HP","Hidrosanitario","u",2350,"u",1,"bomba periferica"),
+ # Mano de obra (jornal/día) — editable en Ajustes o Precios
+ I("mo_ayudante","Ayudante de construcción","Mano de obra","jornal",330,"jornal",0.5,"peon ayudante"),
+ I("mo_albanil","Albañil","Mano de obra","jornal",460,"jornal",0.5,"albanil oficial"),
+ I("mo_maestro","Maestro de obra","Mano de obra","jornal",620,"jornal",0.5,"maestro jefe cuadrilla"),
+ I("mo_fierrero","Fierrero","Mano de obra","jornal",500,"jornal",0.5,"fierrero armador"),
+ I("mo_carpintero","Carpintero","Mano de obra","jornal",500,"jornal",0.5,"carpintero"),
+ I("mo_electricista","Electricista","Mano de obra","jornal",540,"jornal",0.5,"electricista"),
+ I("mo_plomero","Plomero","Mano de obra","jornal",520,"jornal",0.5,"plomero fontanero"),
+ I("mo_pintor","Pintor","Mano de obra","jornal",430,"jornal",0.5,"pintor"),
+ # Equipo (alquiler)
+ I("eq_mezcladora","Mezcladora de concreto (alquiler)","Equipo y transporte","día",450,"día",0.5,"mezcladora trompo"),
+ I("eq_vibrador","Vibrador de concreto (alquiler)","Equipo y transporte","día",400,"día",0.5,"vibrador"),
+ I("eq_compactadora","Compactadora tipo sapo (alquiler)","Equipo y transporte","día",650,"día",0.5,"compactadora bailarina sapo"),
+ I("eq_andamio","Andamio (cuerpo, alquiler)","Equipo y transporte","día",120,"día",0.5,"andamio"),
+ I("eq_retro","Retroexcavadora","Equipo y transporte","hora",1500,"hora",1,"retroexcavadora maquina"),
 ]
-def parse_cotizacion(texto):
-    sug, no = [], []
-    fx = fx_actual()["rate"]
-    for ln in texto.splitlines():
-        ln = ln.strip()
-        if not ln or len(ln)<4: continue
-        precio=None; moneda="HNL"; span=None
-        for i,rx in enumerate(RX_PRECIO):
-            m = rx.search(ln)
-            if m:
-                precio=N(m.group(1)); span=m.span(); moneda="USD" if i==2 else "HNL"; break
-        if not precio or precio<=0:
-            no.append(ln); continue
-        nombre = (ln[:span[0]]+" "+ln[span[1]:]).strip(" ·:-—\t")
-        nombre = re.sub(r'\b\d+\s*(unid|unidades|u|bolsas|sacos|qq|quintales|m2|m3|ml|gal|galones|lbs?|kg)\b','',nombre,flags=re.I).strip()
-        if moneda=="USD": precio*=fx
-        k,sc = fuzzy_key(nombre or ln)
-        sug.append({"linea":ln[:160],"nombre":nombre or ln[:80],
-                    "precio":round(precio,2),"key":k,"score":sc,"moneda":moneda})
-    return sug, no
+CAT_BY_ID = {c["id"]: c for c in CATALOG}
 
-# ---------------------------------------------------------------------------
-#  MOTOR DE CUANTIFICACIÓN — helpers de filas
-# ---------------------------------------------------------------------------
-def mk(k, q, meta=None):
-    it = item_get(k)
-    return {"k":k,"d":it["nombre"] if it else k,"q":float(q),
-            "u":it["unidad"] if it else "unidad","cat":it["cat"] if it else "VARIOS",
-            "pu":None,"meta":dict(meta or {})}
+# ----------------------------------------------------------------------
+# Recetas APU (cantidades por unidad de ítem; rendimientos por cuadrilla/día)
+# ----------------------------------------------------------------------
+def R(id,desc,u,mats,crew,rend,eq=None):
+    return {"id":id,"desc":desc,"unidad":u,"mats":mats,"crew":crew,"rend":rend,"eq":eq or []}
 
-def man(d, q, u, pu, cat="VARIOS"):
-    return {"k":None,"d":d,"q":float(q),"u":u,"cat":cat,"pu":float(pu),"meta":{}}
+RECIPES = {
+ "limpieza":      R("limpieza","Limpieza y chapeo de terreno","m²",[],[["mo_ayudante",1]],80),
+ "trazo":         R("trazo","Trazo y nivelación","m²",[],[["mo_albanil",1],["mo_ayudante",1]],60),
+ "exc_manual":    R("exc_manual","Excavación manual","m³",[],[["mo_ayudante",1]],3.5),
+ "exc_maquina":   R("exc_maquina","Excavación con retroexcavadora","m³",[],[["mo_ayudante",1]],25,[["eq_retro",0.06]]),
+ "relleno":       R("relleno","Relleno compactado","m³",[["rafaga",1.1]],[["mo_ayudante",1]],6,[["eq_compactadora",0.12]]),
+ "concreto210":   R("concreto210","Concreto f'c=210 kg/cm² (mezclado en obra)","m³",
+                    [["cem_gris_425",8.2],["arena",0.55],["grava_34",0.70],["agua",0.18]],
+                    [["mo_albanil",1],["mo_ayudante",4]],7,[["eq_mezcladora",0.15],["eq_vibrador",0.10]]),
+ "concreto280":   R("concreto280","Concreto f'c=280 kg/cm² (mezclado en obra)","m³",
+                    [["cem_gris_425",9.5],["arena",0.52],["grava_34",0.72],["agua",0.18]],
+                    [["mo_albanil",1],["mo_ayudante",4]],7,[["eq_mezcladora",0.15],["eq_vibrador",0.10]]),
+ "acero_hab":     R("acero_hab","Acero de refuerzo habilitado y colocado","kg",
+                    [["acero_kg",1.03],["alambre_amarre",0.025]],[["mo_fierrero",1],["mo_ayudante",1]],180),
+ "acero_mo":      R("acero_mo","Habilitado y colocación de acero (solo MO)","kg",[],[["mo_fierrero",1],["mo_ayudante",1]],180),
+ "formaleta":     R("formaleta","Formaleta de madera (incl. amortización)","m²",
+                    [["madera_pino",2.2],["clavos_25",0.18]],[["mo_carpintero",1],["mo_ayudante",1]],9),
+ "mamp15":        R("mamp15","Muro de bloque 15 cm (incl. mortero)","m²",
+                    [["bloque15",12.5],["cem_gris_425",0.155],["arena",0.024],["agua",0.008]],
+                    [["mo_albanil",1],["mo_ayudante",1]],11),
+ "mamp10":        R("mamp10","Muro de bloque 10 cm (incl. mortero)","m²",
+                    [["bloque10",12.5],["cem_gris_425",0.14],["arena",0.022],["agua",0.008]],
+                    [["mo_albanil",1],["mo_ayudante",1]],12),
+ "repello":       R("repello","Repello y afinado de mortero (e=1.5 cm)","m²",
+                    [["cem_gris_425",0.11],["arena",0.018],["agua",0.006]],[["mo_albanil",1],["mo_ayudante",1]],12),
+ "pintura_full":  R("pintura_full","Pintura látex (2 manos)","m²",
+                    [["pintura_latex",0.05],["lija",0.08]],[["mo_pintor",1]],30),
+ "pintura_mo":    R("pintura_mo","Aplicación de pintura (solo MO, por mano)","m²",[],[["mo_pintor",1]],30),
+ "ceramica_full": R("ceramica_full","Piso de cerámica (incl. pega y boquilla)","m²",
+                    [["ceramica_piso",0.667],["pega_ceramica",0.25],["grout",0.30]],
+                    [["mo_albanil",1],["mo_ayudante",1]],9),
+ "ceramica_mo":   R("ceramica_mo","Colocación de cerámica (solo MO)","m²",[],[["mo_albanil",1],["mo_ayudante",1]],9),
+ "piso_concreto": R("piso_concreto","Firme de concreto e=10 cm c/ barrera de vapor","m²",
+                    [["cem_gris_425",0.82],["arena",0.055],["grava_34",0.070],["agua",0.018],["plastico_negro",1.05]],
+                    [["mo_albanil",1],["mo_ayudante",3]],25,[["eq_mezcladora",0.04]]),
+ "piso_mo":       R("piso_mo","Fundición de firme de concreto (solo MO)","m²",[],[["mo_albanil",1],["mo_ayudante",3]],25),
+ "losa_vigueta":  R("losa_vigueta","Losa de vigueta y bovedilla (comp. 5 cm + malla)","m²",
+                    [["vigueta",1.5],["bovedilla",9.0],["cem_gris_425",0.42],["arena",0.028],
+                     ["grava_34",0.035],["malla_electro",1.05],["agua",0.01]],
+                    [["mo_albanil",1],["mo_ayudante",2]],12,[["eq_mezcladora",0.08]]),
+ "apuntalam":     R("apuntalam","Apuntalamiento de losa (amortizado)","m²",
+                    [["madera_pino",0.8]],[["mo_carpintero",1],["mo_ayudante",1]],20,[["eq_andamio",0.05]]),
+ "cubierta_mo":   R("cubierta_mo","Instalación de cubierta de lámina (solo MO)","m²",[],[["mo_carpintero",1],["mo_ayudante",1]],18),
+ "estruct_mad":   R("estruct_mad","Estructura de madera para techo (tijerales/costaneras)","m²",
+                    [["madera_pino",3.0],["clavos_3",0.25]],[["mo_carpintero",1],["mo_ayudante",1]],8),
+ "costanera":     R("costanera","Costaneras de pino 2x4 @ 0.60 m","m²",
+                    [["madera_pino",1.6]],[["mo_carpintero",1],["mo_ayudante",1]],22),
+ "cielo_plycem":  R("cielo_plycem","Cielo raso de Plycem 6 mm c/ estructura","m²",
+                    [["plycem_6mm",0.36],["tornillo_dw",12],["madera_pino",1.2]],
+                    [["mo_carpintero",1],["mo_ayudante",1]],10),
+ "elect_sal":     R("elect_sal","Salida eléctrica (tomacorriente) completa","punto",
+                    [["cable_thw12",6],["conduit_pvc12",0.7],["caja_rect",1],["tomacorriente",1],["cinta_aislar",0.05]],
+                    [["mo_electricista",1],["mo_ayudante",1]],12),
+ "sanit_punto":   R("sanit_punto","Punto sanitario (descarga 2\")","punto",
+                    [["pvc_san2",0.5],["codo_pvc2",2],["pega_pvc",0.03]],[["mo_plomero",1],["mo_ayudante",1]],6),
+ "agua_punto":    R("agua_punto","Punto de agua potable 1/2\"","punto",
+                    [["pvc_pres12",0.6],["codo_pvc12",2],["tee_pvc12",1],["pega_pvc",0.02]],
+                    [["mo_plomero",1],["mo_ayudante",1]],8),
+ "puerta_inst":   R("puerta_inst","Puerta instalada (incl. herrajes)","u",
+                    [["puerta_madera",1],["bisagra",3],["cerradura",1],["clavos_25",0.3]],
+                    [["mo_carpintero",1],["mo_ayudante",1]],3),
+ "ventana_inst":  R("ventana_inst","Ventana de aluminio instalada","m²",
+                    [["ventana_alum",1],["sellador",0.25]],[["mo_albanil",1],["mo_ayudante",1]],4),
+ "zanja":         R("zanja","Zanja para tubería (0.4x0.6 m)","m",[],[["mo_ayudante",1]],8),
+ "malla_ciclon":  R("malla_ciclon","Cerca de malla ciclónica instalada","m²",
+                    [["malla_ciclon",1.05]],[["mo_albanil",1],["mo_ayudante",1]],20),
+}
 
-def lab(kind, qty):
-    return [mk(mo, qty*r) for mo,r in rend_get(kind).items() if r>0]
+# ----------------------------------------------------------------------
+# Estado persistente
+# ----------------------------------------------------------------------
+SETTINGS = {}
+OVERRIDES = {}     # id -> {precio, fecha, fuente, url, evidencia}
+HISTORY = []       # [{insumo, precio, fecha, fuente}]
+JOBS = {}
+LAST_BACKUP = None
+NET_LOCK = threading.Lock()
+HOST_LAST = {}
 
-def hormigon(vol, mixkey, con_ws=True):
-    m = MIXES.get(mixkey, MIXES["1:2:4"]); f = ws("concreto") if con_ws else 1.0
-    rows = [mk("cem_gris",vol*m["c"]*f), mk("arena",vol*m["a"]*f),
-            mk("grava",vol*m["g"]*f), mk("agua",vol*m["w"])]
-    rows[0]["meta"]["met"]=[("concreto",vol)]
-    rows += lab("concreto",vol)
-    return rows
+def paths():
+    return {
+     "settings": os.path.join(DATA_DIR,"settings.json"),
+     "overrides": os.path.join(DATA_DIR,"price_overrides.json"),
+     "history": os.path.join(DATA_DIR,"price_history.json"),
+     "projects": os.path.join(DATA_DIR,"projects"),
+    }
 
-def mortero_rows(vol, prop):
-    m = MORT.get(prop, MORT["1:5"]); f = ws("mortero")
-    rows = [mk("cem_gris",vol*m["c"]*f), mk("arena",vol*m["a"]*f), mk("agua",vol*m["w"])]
-    rows[0]["meta"]["met"]=[("mortero",vol)]
-    return rows
+def load_state():
+    global SETTINGS, OVERRIDES, HISTORY
+    p = paths()
+    SETTINGS = dict(DEFAULT_SETTINGS)
+    SETTINGS.update(load_json(p["settings"], {}))
+    OVERRIDES = load_json(p["overrides"], {})
+    HISTORY = load_json(p["history"], [])
 
-def acero_row(metros, barkey):
-    r = mk(barkey, metros, {"bar":True}); r["u"]="m"; return r
+def persist_settings(): save_json(paths()["settings"], SETTINGS)
+def persist_prices():
+    save_json(paths()["overrides"], OVERRIDES)
+    save_json(paths()["history"], HISTORY[-500:])
 
-def estribo_len(b,h): return 2*(b+h)+0.15
+# ----------------------------------------------------------------------
+# Precios efectivos (override > base ajustado por inflación)
+# ----------------------------------------------------------------------
+def infl_factor():
+    if not SETTINGS.get("ajustar_inflacion"): return 1.0
+    try:
+        years = max(0.0,(date.today()-BASE_DATE).days/365.25)
+        return (1.0+float(SETTINGS["infl"]["valor"])/100.0)**years
+    except Exception: return 1.0
 
-def norm_params(tipo, p):
-    out={}
-    for (name,label,kind,default,opts) in TIPOS[tipo]["campos"]:
-        v = p.get(name, default)
-        if kind in ("num","int"): v = N(v, default)
-        elif kind=="bool": v = bool(v) in (True,) or str(v).lower() in ("1","true","on","si","sí")
-        else: v = str(v)
-        out[name]=v
+def effective_prices():
+    f = infl_factor(); out = {}
+    for c in CATALOG:
+        ov = OVERRIDES.get(c["id"])
+        if ov and ov.get("precio") is not None:
+            out[c["id"]] = {"p":float(ov["precio"]),"fuente":ov.get("fuente","Manual"),
+                            "fecha":ov.get("fecha",""),"url":ov.get("url",""),"aj":False}
+        else:
+            out[c["id"]] = {"p":round(c["base"]*f,2),
+                            "fuente":"Base referencial (dic-2026)","fecha":BASE_DATE.isoformat(),
+                            "url":"","aj":abs(f-1)>1e-6}
     return out
 
-# ---------------------------------------------------------------------------
-#  CÁLCULOS POR TIPO DE ELEMENTO  (p = parámetros normalizados)
-# ---------------------------------------------------------------------------
-def calc_muro(p):
-    rows=[]; L=p["largo"]; H=p["alto"]; esp=p["espesor"]/100.0
-    area=max(L*H-p["vanos"],0.0)
-    bkey={10:"bloque10",15:"bloque15",20:"bloque20"}.get(int(p["espesor"]),"bloque15")
-    ub=area*12.5*ws("bloque")
-    r=mk(bkey,ub); r["meta"]["met"]=[("muro",area),("bloque",ub)]; rows.append(r)
-    vpega=area*0.02*(p["espesor"]/15.0)*ws("mortero")
-    rows+=mortero_rows(vpega,p["prop_pega"]); rows+=lab("muro",area)
-    if p["repello_caras"]>0:
-        ar=area*p["repello_caras"]
-        rows+=mortero_rows(ar*(p["repello_esp"]/1000.0)*1.25, p["prop_repello"])
-        rows+=lab("repello",ar)
-        if p["afinado"]: rows.append(mk("cem_gris",ar*2.0/BOLSA))
-    if p["pintura_caras"]>0:
-        ar=area*p["pintura_caras"]; gal=ar*p["manos"]/35.0*ws("pintura")
-        pk="pint_latex" if p["pint_tipo"]=="latex" else "pint_aceite"
-        r=mk(pk,gal); r["meta"]["met"]=[("pintura",ar)]; rows.append(r)
-        rows+=lab("pintura",ar*p["manos"]/2.0)
-    mix=p["mix_conf"]; bc=p["cast_b"]; hc=p["cast_h"]
-    if p["castillos"]:
-        nc=math.ceil(L/p["cast_sep"])+1
-        vol=nc*bc*hc*H
-        rows+=hormigon(vol,mix)
-        m_main=nc*p["cast_nb"]*(H+0.60)
-        rows.append(acero_row(m_main*ws("acero"),p["cast_bar"]))
-        n_est=nc*(math.ceil(H/p["est_sep"])+1)
-        rows.append(mk("alambron",n_est*estribo_len(bc,hc)*0.249,{"wire_m":n_est*estribo_len(bc,hc)}))
-        fm=nc*2*(bc+hc)*H
-        rows.append(mk("madera_pino",fm*4.0)); rows.append(mk("clavos",fm*0.10))
-        rows+=lab("formaleta",fm)
-        rows+=lab("acero",m_main*BARS[p["cast_bar"]]["kgm"])
-    if p["soleras"]:
-        vol=L*esp*0.20
-        rows+=hormigon(vol,mix)
-        m_sol=4*L*1.10
-        rows.append(acero_row(m_sol*ws("acero"),"var38"))
-        n_est=math.ceil(L/0.25)+1
-        rows.append(mk("alambron",n_est*estribo_len(esp,0.20)*0.249,{"wire_m":n_est*estribo_len(esp,0.20)}))
-        fm=L*2*0.20
-        rows.append(mk("madera_pino",fm*4.0)); rows.append(mk("clavos",fm*0.10))
-        rows+=lab("formaleta",fm); rows+=lab("acero",m_sol*BARS["var38"]["kgm"])
+def catalog_view():
+    pr = effective_prices(); rows=[]
+    for c in CATALOG:
+        e = pr[c["id"]]
+        rows.append({**c, "efec":e["p"], "fuente":e["fuente"], "fecha":e["fecha"],
+                     "url":OVERRIDES.get(c["id"],{}).get("url", c["url"]), "aj":e["aj"]})
     return rows
 
-def calc_zapata(p):
-    rows=[]; n=p["n"]; a=p["a"]; b=p["b"]; h=p["h"]
-    exc=n*a*b*(h+0.05)
-    r=lab("excav_suelto",exc); 
-    if r: r[0]["meta"]["met"]=[("excav",exc)]
-    rows+=r
-    rows+=hormigon(n*a*b*h,p["mix"])
-    na=math.ceil(b/p["sep"])+1; nb=math.ceil(a/p["sep"])+1
-    m=n*(na*max(a-0.10,0.1)+nb*max(b-0.10,0.1))*ws("acero")
-    rows.append(acero_row(m,p["bar"]))
-    rows+=lab("acero",m*BARS[p["bar"]]["kgm"])
-    if p["formaleta"]:
-        fm=n*2*(a+b)*h
-        rows.append(mk("madera_pino",fm*4.0)); rows.append(mk("clavos",fm*0.10))
-        rows+=lab("formaleta",fm)
-    return rows
+# ----------------------------------------------------------------------
+# Capa de red
+# ----------------------------------------------------------------------
+def throttle(url):
+    host = urllib.parse.urlparse(url).netloc
+    with NET_LOCK:
+        last = HOST_LAST.get(host,0)
+        wait = 1.2-(time.time()-last)
+        if wait>0: time.sleep(wait)
+        HOST_LAST[host]=time.time()
 
-def _col_viga(p, es_viga):
-    rows=[]; n=p["n"]; b=p["b"]; h=p["h"]; L=p["largo"]
-    vol=n*b*h*L
-    rows+=hormigon(vol,p["mix"])
-    m=n*p["nb"]*(L+0.60)*ws("acero")
-    rows.append(acero_row(m,p["bar"]))
-    n_est=n*(math.ceil(L/p["est_sep"])+1)
-    rows.append(mk("alambron",n_est*estribo_len(b,h)*0.249,{"wire_m":n_est*estribo_len(b,h)}))
-    fm=n*((2*h+b) if es_viga else 2*(b+h))*L
-    rows.append(mk("madera_pino",fm*4.5)); rows.append(mk("clavos",fm*0.12))
-    rows+=lab("formaleta",fm); rows+=lab("acero",m*BARS[p["bar"]]["kgm"])
-    return rows
+def http_get(url, timeout=9, max_bytes=600000):
+    throttle(url)
+    req = urllib.request.Request(url, headers={
+        "User-Agent":UA, "Accept-Language":"es-HN,es;q=0.9,en;q=0.5",
+        "Accept":"text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5",
+        "Accept-Encoding":"gzip"})
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+        raw = r.read(max_bytes)
+        enc_hdr = (r.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc_hdr:
+            try: raw = zlib.decompressobj(16+zlib.MAX_WBITS).decompress(raw)
+            except Exception:
+                try: raw = gzip.decompress(raw)
+                except Exception: pass
+        ctype = r.headers.get("Content-Type","")
+        m = re.search(r"charset=([\w-]+)", ctype)
+        enc = m.group(1) if m else "utf-8"
+        try: text = raw.decode(enc, errors="replace")
+        except Exception: text = raw.decode("utf-8", errors="replace")
+        return text, r.geturl(), ctype
 
-def calc_columna(p): return _col_viga(p,False)
-def calc_viga(p):    return _col_viga(p,True)
+class TextGrab(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.buf=[]; self.skip=0; self.links=[]; self._href=None; self._txt=[]
+    def handle_starttag(self,t,a):
+        if t in ("script","style","noscript"): self.skip+=1
+        if t=="a":
+            d=dict(a); self._href=d.get("href"); self._txt=[]
+        if t in ("br","p","div","tr","li","td"): self.buf.append(" ")
+    def handle_endtag(self,t):
+        if t in ("script","style","noscript") and self.skip>0: self.skip-=1
+        if t=="a" and self._href:
+            self.links.append((self._href," ".join("".join(self._txt).split())))
+            self._href=None
+    def handle_data(self,d):
+        if self.skip==0:
+            self.buf.append(d)
+            if self._href is not None: self._txt.append(d)
+    def text(self): return re.sub(r"\s+"," "," ".join(self.buf))
 
-def calc_losa(p):
-    rows=[]; L=p["largo"]; A=p["ancho"]; area=L*A; e=p["espesor"]/100.0
-    rows+=hormigon(area*e,p["mix"])
-    if p["refuerzo"]=="malla":
-        r=mk("malla",area*ws("malla")); rows.append(r); rows+=lab("malla",area)
-    else:
-        sep=p["sep"]
-        m=((math.ceil(A/sep)+1)*L+(math.ceil(L/sep)+1)*A)*ws("acero")
-        rows.append(acero_row(m,p["bar"])); rows+=lab("acero",m*BARS[p["bar"]]["kgm"])
-    fm=area+2*(L+A)*e
-    rows.append(mk("madera_pino",fm*5.0)); rows.append(mk("clavos",fm*0.12))
-    rows+=lab("formaleta",fm)
-    r=mk("arena",0); rows=[x for x in rows if x["q"]>0]
-    return rows
+def grab(url):
+    html,final,ctype = http_get(url)
+    if "json" in ctype: return html, final, []
+    g=TextGrab()
+    try: g.feed(html)
+    except Exception: pass
+    return g.text(), final, g.links
 
-def calc_piso(p):
-    rows=[]; area=p["area"]
-    if p["contrapiso"]:
-        rows+=hormigon(area*0.05,"1:3:6")
-    key="ceramica" if p["tipo"]=="ceramica" else "porcelanato"
-    q=area*ws("ceramica")
-    meta={"met":[("piso",area)]}
-    if p["m2caja"]>0: meta["caja"]=p["m2caja"]
-    rows.append(mk(key,q,meta))
-    rows.append(mk("pegapiso",area/4.5)); rows.append(mk("lechada",area*0.5))
-    rows+=lab("ceramica",area)
-    return rows
+def norm(s):
+    s=str(s).lower()
+    for a,b in [("á","a"),("é","e"),("í","i"),("ó","o"),("ú","u"),("ñ","n"),("ü","u")]:
+        s=s.replace(a,b)
+    return s
 
-def calc_cubierta(p):
-    rows=[]; f=math.sqrt(1+(p["pendiente"]/100.0)**2)
-    ai=p["area"]*f
-    lam=ai*ws("lamina")/2.55
-    r=mk("lamina",lam); r["meta"]["met"]=[("cubierta",ai)]; rows.append(r)
-    rows.append(mk("tornillo_techo",ai*6))
-    if p["cumbrera_ml"]>0: rows.append(mk("cumbrera",math.ceil(p["cumbrera_ml"]/2.44)))
-    if p["estructura"]=="madera":
-        ml=ai/p["sep_cost"]; pt=ml*1.64
-        rows.append(mk("madera_pino",pt)); rows.append(mk("clavos",pt*0.03))
-    else:
-        rows.append(mk("perfil_metal",ai*8.0))
-        rows.append(mk("pint_aceite",ai*8.0/30.0))   # anticorrosivo
-    rows+=lab("cubierta",ai)
-    return rows
+def parse_num(tok):
+    t=str(tok).strip().rstrip(".").replace(" ","")
+    if not t: return None
+    if "," in t and "." in t:
+        if t.rfind(",")>t.rfind("."): t=t.replace(".","").replace(",",".")
+        else: t=t.replace(",","")
+    elif "," in t:
+        parts=t.split(",")
+        t = t.replace(",",".") if len(parts[-1])==2 and len(parts)==2 else t.replace(",","")
+    elif "." in t:
+        parts=t.split(".")
+        if len(parts)>2 or (len(parts)==2 and len(parts[-1])==3 and len(parts[0])<=3):
+            t=t.replace(".","")
+    try:
+        v=float(t)
+        return v if 0<v<10_000_000 else None
+    except Exception: return None
 
-def calc_repello(p):
-    rows=[]; area=p["area"]
-    rows+=mortero_rows(area*(p["esp"]/1000.0)*1.25,p["prop"])
-    if p["afinado"]: rows.append(mk("cem_gris",area*2.0/BOLSA))
-    rows+=lab("repello",area)
-    return rows
+PRICE_RES = [
+ (r'(?<![A-Za-z])(?:Lps\.?|L\.|HNL|L)\s*([0-9][0-9.,]{0,12})',"HNL"),
+ (r'([0-9][0-9.,]{0,12})\s*(?:lempiras|lps\.?)\b',"HNL"),
+ (r'(?:US\$|\$)\s*([0-9][0-9.,]{0,12})',"USD"),
+ (r'"price"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)"?',"JSON"),
+ (r'property="product:price:amount"\s+content="([0-9.]+)"',"JSON"),
+]
 
-def calc_pintura(p):
-    rows=[]; area=p["area"]; manos=p["manos"]
-    pk={"latex":"pint_latex","aceite":"pint_aceite"}[p["tipo"]]
-    r=mk(pk,area*manos/35.0*ws("pintura")); r["meta"]["met"]=[("pintura",area)]; rows.append(r)
-    if p["sellador"]: rows.append(mk("sellador",area/40.0))
-    if p["tipo"]=="aceite": rows.append(mk("thinner",area*manos/35.0*0.15))
-    rows+=lab("pintura",area*manos/2.0)
-    return rows
+def extract_candidates(text, url, keywords, base):
+    text = text[:250000]
+    fx = float(SETTINGS["fx"]["valor"]) or 26.3
+    kws = [norm(k) for k in keywords if len(k)>2]
+    unit_words = ["saco","bolsa","42.5","quintal","qq","varilla","galon","lamina","bloque",
+                  "metro","m2","m²","pieza","tubo","caja","hoja","jornal"]
+    seen={}; out=[]
+    for pat,cur in PRICE_RES:
+        for m in re.finditer(pat, text, re.I):
+            v = parse_num(m.group(1))
+            if v is None: continue
+            lo=max(0,m.start()-110); hi=min(len(text),m.end()+110)
+            ctx = text[lo:hi].strip()
+            nctx = norm(ctx)
+            moneda = "HNL"
+            if cur=="USD":
+                moneda="USD"; v=round(v*fx,2)
+            elif cur=="JSON":
+                win = text[max(0,m.start()-160):m.end()+160]
+                if re.search(r'"priceCurrency"\s*:\s*"USD"', win) or '"USD"' in win:
+                    moneda="USD"; v=round(v*fx,2)
+            score = sum(2 for k in kws if k in nctx)
+            score += sum(1 for u in unit_words if u in nctx)
+            if cur in ("HNL","JSON"): score+=1
+            rango = (base is None) or (0.2*base <= v <= 5.0*base)
+            if not rango: score-=3
+            key = round(v,2)
+            if key in seen and seen[key]["score"]>=score: continue
+            cand={"precio":round(v,2),"moneda":moneda,"contexto":ctx[:220],
+                  "url":url,"score":score,"rango":rango}
+            seen[key]=cand
+    out=sorted(seen.values(), key=lambda c:-c["score"])
+    return out[:4]
 
-def calc_cielo(p):
-    area=p["area"]
-    return [mk("pvc_cielo",area*1.05), mk("perfileria_cielo",area)] + lab("cielo",area)
+SKIP_HOSTS = ("duckduckgo.","bing.","google.","mojeek.","youtube.","facebook.","instagram.",
+              "tiktok.","twitter.","x.com","pinterest.","wikipedia.","mercadolibre.com.mx",
+              "amazon.","ebay.","aliexpress.","microsoft.","apple.","yahoo.")
 
-def calc_excavacion(p):
-    vol=p["largo"]*p["ancho"]*p["prof"]*p["n"]
-    kind="excav_suelto" if p["suelo"]=="suelto" else "excav_duro"
-    rows=lab(kind,vol)
-    if rows: rows[0]["meta"]["met"]=[("excav",vol)]
-    if p["botada"]: rows.append(mk("volquete",math.ceil(vol*1.25/6.0)))
-    return rows
+def rank_urls(links, kws, priority):
+    scored={}
+    for href,txt in links:
+        if not href: continue
+        if href.startswith("/l/?") or "uddg=" in href:
+            q=urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            if "uddg" in q: href=q["uddg"][0]
+        if not href.startswith("http"): continue
+        host=urllib.parse.urlparse(href).netloc.lower()
+        if any(s in host for s in SKIP_HOSTS): continue
+        if href.lower().endswith(".pdf"): continue
+        s=0
+        if host.endswith(".hn"): s+=3
+        if any(d in host for d in priority): s+=5
+        nt=norm(txt)
+        s+=sum(1 for k in kws if k in nt)
+        if "precio" in nt or "price" in nt: s+=1
+        if href not in scored or scored[href][0]<s: scored[href]=(s,txt)
+    return [h for h,_ in sorted(scored.items(), key=lambda kv:-kv[1][0])][:6]
 
-def calc_relleno(p):
-    key={"selecto":"mat_selecto","arena":"arena","grava":"grava"}[p["material"]]
-    return [mk(key,p["m3"]*1.25)] + lab("relleno",p["m3"])
-
-def calc_concreto(p):
-    rows=hormigon(p["m3"],p["mix"])
-    if p["formaleta"]>0:
-        rows.append(mk("madera_pino",p["formaleta"]*4.5))
-        rows.append(mk("clavos",p["formaleta"]*0.12)); rows+=lab("formaleta",p["formaleta"])
-    if p["acero_kg"]>0:
-        m=p["acero_kg"]/BARS[p["bar"]]["kgm"]
-        rows.append(acero_row(m*ws("acero"),p["bar"]))
-        rows+=lab("acero",p["acero_kg"])
-    return rows
-
-def calc_acero(p):
-    m = p["metros"] if p["metros"]>0 else p["barras"]*6.0
-    rows=[acero_row(m*ws("acero"),p["bar"])]
-    if p["colocado"]: rows+=lab("acero",m*BARS[p["bar"]]["kgm"])
-    return rows
-
-def calc_elec(p):
-    n=p["puntos"]; rows=[]
-    rows.append(mk("cable12",n*8.0*ws("pvc")))
-    rows.append(mk("conduit12",n*0.5*ws("pvc")))
-    rows.append(mk("caja_rect",n))
-    acc=0.15*(n*8.0*eff_price("cable12")["precio"]+n*0.5*eff_price("conduit12")["precio"])
-    rows.append(man("Accesorios eléctricos (cinta, conectores, tornillos)",1,"global",acc,"ELÉCTRICO"))
-    if p["circuitos"]>0:
-        rows.append(mk("breaker_1x20",p["circuitos"]))
-        rows.append(mk("tablero8",math.ceil(p["circuitos"]/8.0)))
-    rows+=lab("elec",n)
-    return rows
-
-def calc_san(p):
-    rows=[]; na=p["agua"]; nd=p["desague"]
-    if na>0:
-        t=na*0.5*ws("pvc"); rows.append(mk("tubo_pvc_12",t))
-        rows.append(man("Accesorios PVC presión (codos, tees, unión)",1,"global",
-                        0.25*t*eff_price("tubo_pvc_12")["precio"],"SANITARIO"))
-    if nd>0:
-        t=nd*(2.0/6.0)*ws("pvc"); rows.append(mk("tubo_san_2",t))
-        rows.append(mk("tubo_san_4",nd*(1.0/6.0)*ws("pvc")))
-        rows.append(man("Accesorios sanitarios (codos, tees, yees, pegamento)",1,"global",
-                        0.30*(t*eff_price("tubo_san_2")["precio"]+nd/6.0*eff_price("tubo_san_4")["precio"]),"SANITARIO"))
-    rows+=lab("san",na+nd)
-    return rows
-
-def calc_artefactos(p):
-    rows=[]; tot=0; costo=0
-    for k in ("inodoro","lavamanos","fregadero","ducha_elec","griferia"):
-        n=p[k]
-        if n>0:
-            rows.append(mk(k,n)); tot+=n; costo+=n*eff_price(k)["precio"]
-    if tot>0:
-        rows.append(man("Accesorios de instalación (anillos, mangueras, teflón)",1,"global",0.10*costo,"SANITARIO"))
-        rows+=lab("artefacto",tot)
-    return rows
-
-def calc_puertas(p):
-    key="puerta_madera" if p["tipo"]=="madera" else "puerta_metal"
-    rows=[mk(key,p["n"])]
-    if p["herrajes"]: rows.append(mk("herrajes",p["n"]))
-    rows+=lab("puerta",p["n"])
-    return rows
-
-def calc_ventanas(p):
-    m2=p["m2"]; rows=[mk("ventana_alum",m2)]
-    if m2>0: rows.append(mk("silicon",max(1,math.ceil(m2/4.0))))
-    rows+=lab("ventana",m2)
-    return rows
-
-def calc_imperm(p):
-    rows=[mk("impermeab",p["area"]/2.5*ws("pintura"))]
-    rows+=lab("imperm",p["area"])
-    return rows
-
-def calc_insumo(p):
-    return [mk(p["key"],p["qty"])]
-
-def calc_libre(p):
-    return [man(p["desc"],p["qty"],p["unidad"],p["precio"],"VARIOS")]
-
-def calc_jornal(p):
-    return [mk(p["oficio"],p["qty"])]
-
-# ---------------------------------------------------------------------------
-#  REGISTRO DE TIPOS DE ELEMENTO (campos y valores por defecto)
-# ---------------------------------------------------------------------------
-def _sel_mix():  return [(k,v["label"]) for k,v in MIXES.items()]
-def _sel_mort(): return [(k,v["label"]) for k,v in MORT.items()]
-def _sel_bar():  return [(k,v["label"]) for k,v in BARS.items()]
-
-TIPOS = OrderedDict()
-def T(key,nombre,campos,calc): TIPOS[key]={"nombre":nombre,"campos":campos,"calc":calc}
-
-T("muro_bloque","Muro de bloque (c/castillos, soleras, repello y pintura)",[
- ("largo","Largo del muro (m)","num",6.0,None),
- ("alto","Alto (m)","num",2.8,None),
- ("espesor","Espesor de bloque (cm)","sel","15",[("10","10 cm"),("15","15 cm"),("20","20 cm")]),
- ("vanos","Vanos a descontar (m²)","num",0.0,None),
- ("prop_pega","Mortero de pega","sel","1:6",_sel_mort()),
- ("castillos","Castillos de confinamiento","bool",True,None),
- ("cast_sep","Separación máx. castillos (m)","num",3.0,None),
- ("cast_b","Castillo — base (m)","num",0.15,None),
- ("cast_h","Castillo — fondo (m)","num",0.20,None),
- ("cast_nb","Barras longitudinales (n)","int",4,None),
- ("cast_bar","Barra longitudinal","sel","var38",_sel_bar()),
- ("est_sep","Separación estribos alambrón (m)","num",0.20,None),
- ("soleras","Solera superior","bool",True,None),
- ("mix_conf","Concreto de confinamiento","sel","1:2:4",_sel_mix()),
- ("repello_caras","Repello (caras)","sel","2",[("0","Sin repello"),("1","1 cara"),("2","2 caras")]),
- ("repello_esp","Espesor repello (mm)","num",15.0,None),
- ("prop_repello","Mortero de repello","sel","1:5",_sel_mort()),
- ("afinado","Afinado de cemento","bool",False,None),
- ("pintura_caras","Pintura (caras)","sel","2",[("0","Sin pintura"),("1","1 cara"),("2","2 caras")]),
- ("pint_tipo","Tipo de pintura","sel","latex",[("latex","Látex"),("aceite","Aceite/esmalte")]),
- ("manos","Manos de pintura","int",2,None),
-],calc_muro)
-
-T("zapata","Zapata aislada (excavación + concreto + parrilla)",[
- ("n","Cantidad","int",1,None),
- ("a","Dimensión A (m)","num",1.0,None),
- ("b","Dimensión B (m)","num",1.0,None),
- ("h","Peralte (m)","num",0.30,None),
- ("mix","Dosificación","sel","1:2:4",_sel_mix()),
- ("bar","Barra de parrilla","sel","var12",_sel_bar()),
- ("sep","Separación parrilla (m)","num",0.15,None),
- ("formaleta","Formaleta perimetral","bool",True,None),
-],calc_zapata)
-
-T("columna","Columna de concreto",[
- ("n","Cantidad","int",1,None),
- ("b","Sección b (m)","num",0.20,None),
- ("h","Sección h (m)","num",0.20,None),
- ("largo","Altura (m)","num",3.0,None),
- ("nb","Barras longitudinales (n)","int",4,None),
- ("bar","Barra longitudinal","sel","var12",_sel_bar()),
- ("est_sep","Separación estribos (m)","num",0.15,None),
- ("mix","Dosificación","sel","1:2:3",_sel_mix()),
-],calc_columna)
-
-T("viga","Viga de concreto",[
- ("n","Cantidad","int",1,None),
- ("b","Ancho (m)","num",0.20,None),
- ("h","Peralte (m)","num",0.30,None),
- ("largo","Longitud (m)","num",4.0,None),
- ("nb","Barras longitudinales (n)","int",4,None),
- ("bar","Barra longitudinal","sel","var12",_sel_bar()),
- ("est_sep","Separación estribos (m)","num",0.15,None),
- ("mix","Dosificación","sel","1:2:3",_sel_mix()),
-],calc_viga)
-
-T("losa","Losa de concreto (malla o varilla)",[
- ("largo","Largo (m)","num",6.0,None),
- ("ancho","Ancho (m)","num",4.0,None),
- ("espesor","Espesor (cm)","num",12.0,None),
- ("mix","Dosificación","sel","1:2:4",_sel_mix()),
- ("refuerzo","Refuerzo","sel","malla",[("malla","Malla electrosoldada"),("varilla","Varilla en dos direcciones")]),
- ("bar","Barra (si varilla)","sel","var38",_sel_bar()),
- ("sep","Separación varilla (m)","num",0.20,None),
-],calc_losa)
-
-T("piso","Piso cerámico / porcelanato (+ contrapiso)",[
- ("area","Área (m²)","num",20.0,None),
- ("tipo","Acabado","sel","ceramica",[("ceramica","Cerámica"),("porcelanato","Porcelanato")]),
- ("m2caja","m² por caja (0 = sin redondeo)","num",1.8,None),
- ("contrapiso","Contrapiso 5 cm (concreto pobre)","bool",True,None),
-],calc_piso)
-
-T("cubierta","Cubierta de lámina aluzinc",[
- ("area","Área en planta (m²)","num",50.0,None),
- ("pendiente","Pendiente (%)","num",15.0,None),
- ("estructura","Estructura","sel","madera",[("madera","Costanera de madera 2×3"),("metal","Perfín metálico")]),
- ("sep_cost","Separación costaneras (m)","num",0.60,None),
- ("cumbrera_ml","Cumbrera (m lineales)","num",6.0,None),
-],calc_cubierta)
-
-T("repello","Repello / afinado (área suelta)",[
- ("area","Área total (m²)","num",30.0,None),
- ("esp","Espesor (mm)","num",15.0,None),
- ("prop","Mortero","sel","1:5",_sel_mort()),
- ("afinado","Afinado de cemento","bool",False,None),
-],calc_repello)
-
-T("pintura","Pintura (área suelta)",[
- ("area","Área (m²)","num",40.0,None),
- ("manos","Manos","int",2,None),
- ("tipo","Tipo","sel","latex",[("latex","Látex"),("aceite","Aceite/esmalte")]),
- ("sellador","Aplicar sellador","bool",True,None),
-],calc_pintura)
-
-T("cielo","Cielo raso PVC",[("area","Área (m²)","num",20.0,None)],calc_cielo)
-
-T("excavacion","Excavación manual",[
- ("largo","Largo (m)","num",5.0,None),
- ("ancho","Ancho (m)","num",0.40,None),
- ("prof","Profundidad (m)","num",0.60,None),
- ("n","Cantidad","int",1,None),
- ("suelo","Suelo","sel","suelto",[("suelto","Suelto / blando"),("duro","Duro / compacto")]),
- ("botada","Botar material sobrante","bool",False,None),
-],calc_excavacion)
-
-T("relleno","Relleno compactado",[
- ("m3","Volumen compacto (m³)","num",5.0,None),
- ("material","Material","sel","selecto",[("selecto","Selecto"),("arena","Arena"),("grava","Grava")]),
-],calc_relleno)
-
-T("concreto","Concreto suelto (por m³)",[
- ("m3","Volumen (m³)","num",1.0,None),
- ("mix","Dosificación","sel","1:2:4",_sel_mix()),
- ("formaleta","Formaleta (m², 0=no)","num",0.0,None),
- ("acero_kg","Acero embebido (kg, 0=no)","num",0.0,None),
- ("bar","Barra del acero","sel","var12",_sel_bar()),
-],calc_concreto)
-
-T("acero","Acero de refuerzo suelto",[
- ("bar","Barra","sel","var38",_sel_bar()),
- ("metros","Metros totales (0 = usar conteo)","num",0.0,None),
- ("barras","Barras de 6 m (conteo)","num",0.0,None),
- ("colocado","Incluir habilitado y colocado","bool",True,None),
-],calc_acero)
-
-T("elec_puntos","Instalación eléctrica (por salidas)",[
- ("puntos","Salidas / puntos (n)","int",10,None),
- ("circuitos","Circuitos en tablero (n)","int",4,None),
-],calc_elec)
-
-T("san_puntos","Instalación sanitaria (puntos agua/desagüe)",[
- ("agua","Puntos de agua (n)","int",4,None),
- ("desague","Puntos de desagüe (n)","int",3,None),
-],calc_san)
-
-T("artefactos","Artefactos sanitarios",[
- ("inodoro","Inodoros (n)","int",1,None),
- ("lavamanos","Lavamanos (n)","int",1,None),
- ("fregadero","Fregaderos (n)","int",1,None),
- ("ducha_elec","Duchas eléctricas (n)","int",0,None),
- ("griferia","Griferías (n)","int",1,None),
-],calc_artefactos)
-
-T("puertas","Puertas",[
- ("n","Cantidad","int",1,None),
- ("tipo","Tipo","sel","madera",[("madera","Madera tambor c/marco"),("metal","Metálica exterior")]),
- ("herrajes","Incluir herrajes","bool",True,None),
-],calc_puertas)
-
-T("ventanas","Ventanas de aluminio",[("m2","Área total (m²)","num",4.0,None)],calc_ventanas)
-
-T("imperm","Impermeabilización acrílica",[("area","Área (m²)","num",20.0,None)],calc_imperm)
-
-T("insumo","Insumo del catálogo (cantidad directa)",[
- ("key","Insumo","sel","cem_g,None",None),   # opciones se generan dinámicamente
- ("qty","Cantidad","num",1.0,None),
-],calc_insumo)
-
-T("libre","Partida libre (descripción y precio manual)",[
- ("desc","Descripción","text","Partida varios",None),
- ("qty","Cantidad","num",1.0,None),
- ("unidad","Unidad","sel","unidad",[(u,u) for u in ["unidad","m","m2","m3","kg","gal","bolsa","viaje","dia","global","jornal"]]),
- ("precio","Precio unitario (L)","num",100.0,None),
-],calc_libre)
-
-T("jornal","Jornales sueltos (mano de obra)",[
- ("oficio","Oficio","sel","mo_albanil",[(k,CATD[k]["nombre"]) for k in CATD if k.startswith("mo_")]),
- ("qty","Jornales","num",1.0,None),
-],calc_jornal)
-
-# ---------------------------------------------------------------------------
-#  PROYECTOS
-# ---------------------------------------------------------------------------
-def proj_get(pid=None):
-    if pid is None: pid = meta_get("activo")
-    if not pid: return None
-    r = db_q("SELECT * FROM projects WHERE id=?", (pid,))
-    if not r: return None
-    p = dict(r[0]); p["elementos"]=json.loads(p["data"] or "[]"); return p
-
-def proj_save(p):
-    db_exec("UPDATE projects SET nombre=?,ciudad=?,area=?,tipo=?,data=?,modif=? WHERE id=?",
-            (p["nombre"],p["ciudad"],p["area"],p["tipo"],
-             json.dumps(p["elementos"],ensure_ascii=False),now_iso(),p["id"]))
-
-def proj_activo():
-    p = proj_get()
-    if p: return p
-    r = db_q("SELECT id FROM projects ORDER BY id LIMIT 1")
-    if r: meta_set("activo",r[0]["id"]); return proj_get(r[0]["id"])
-    return None
-
-def seed_demo():
-    if meta_get("sembrado"): return
-    meta_set("sembrado","1")
-    elems=[
-     {"id":"d1","tipo":"muro_bloque","nombre":"Muros perimetrales e interiores","mult":1,
-      "params":norm_params("muro_bloque",{"largo":28,"alto":2.8,"espesor":"15","vanos":8.4})},
-     {"id":"d2","tipo":"zapata","nombre":"Zapatas Z-1 (1.00×1.00×0.30)","mult":1,
-      "params":norm_params("zapata",{"n":8})},
-     {"id":"d3","tipo":"cubierta","nombre":"Techo a dos aguas","mult":1,
-      "params":norm_params("cubierta",{"area":54,"pendiente":15,"cumbrera_ml":7})},
-     {"id":"d4","tipo":"piso","nombre":"Piso cerámico interior","mult":1,
-      "params":norm_params("piso",{"area":48})},
-     {"id":"d5","tipo":"elec_puntos","nombre":"Salidas eléctricas","mult":1,
-      "params":norm_params("elec_puntos",{"puntos":14,"circuitos":4})},
-     {"id":"d6","tipo":"san_puntos","nombre":"Red agua y desagüe","mult":1,
-      "params":norm_params("san_puntos",{"agua":5,"desague":4})},
-     {"id":"d7","tipo":"artefactos","nombre":"Aparatos sanitarios","mult":1,
-      "params":norm_params("artefactos",{})},
-     {"id":"d8","tipo":"puertas","nombre":"Puertas interiores","mult":1,
-      "params":norm_params("puertas",{"n":4})},
-     {"id":"d9","tipo":"ventanas","nombre":"Ventanería","mult":1,
-      "params":norm_params("ventanas",{"m2":6.0})},
+def search_urls(q, kws):
+    priority=[norm(d) for d in SETTINGS.get("dominios",[])]
+    engines=[
+      "https://lite.duckduckgo.com/lite/?q="+urllib.parse.quote(q),
+      "https://html.duckduckgo.com/html/?q="+urllib.parse.quote(q),
+      "https://www.bing.com/search?q="+urllib.parse.quote(q)+"&setlang=es",
+      "https://www.mojeek.com/search?q="+urllib.parse.quote(q),
     ]
-    db_exec("INSERT INTO projects(nombre,ciudad,area,tipo,data,creado,modif) VALUES(?,?,?,?,?,?,?)",
-            ("VIVIENDA EJEMPLO 48 m² (editable)","Tegucigalpa",48.0,"Vivienda",
-             json.dumps(elems,ensure_ascii=False),now_iso(),now_iso()))
-    r=db_q("SELECT id FROM projects ORDER BY id DESC LIMIT 1")
-    meta_set("activo",r[0]["id"])
-    log("Proyecto de ejemplo creado — puede editarlo o borrarlo")
-
-# ---------------------------------------------------------------------------
-#  AGREGACIÓN · REDONDEO DE COMPRA · COSTOS · MÉTRICAS
-# ---------------------------------------------------------------------------
-def round_qty(q, unidad, meta):
-    if meta.get("caja",0)>0:
-        cajas=math.ceil(q/meta["caja"]); return cajas*meta["caja"], f"{cajas} cajas de {fq(meta['caja'])} m²"
-    r=UNIT_ROUND.get(unidad,"none")
-    if r=="ceil":  return float(math.ceil(q-1e-9)),""
-    if r=="medio": return math.ceil(q*2-1e-9)/2.0,""
-    if r=="cuarto":return math.ceil(q*4-1e-9)/4.0,""
-    return round(q,2),""
-
-def aggregate(p):
-    s=settings_get(); fx=fx_actual()["rate"]
-    mats={}; labs_={}; equ={}; rebar={}; wire_m=0.0; manuals=[]
-    met={"concreto":0.0,"mortero":0.0,"muro":0.0,"bloque":0.0,"piso":0.0,
-         "pintura":0.0,"excav":0.0,"cubierta":0.0}
-    for el in p["elementos"]:
-        t=el["tipo"]
-        if t not in TIPOS: continue
-        prm=norm_params(t,el.get("params",{}))
-        try: rows=TIPOS[t]["calc"](prm)
-        except Exception as e:
-            log(f"Error calculando «{el.get('nombre','?')}»: {e}","ERROR"); continue
-        mult=N(el.get("mult",1),1)
-        for r in rows:
-            r["q"]*=mult
-            for tag,v in r["meta"].get("met",[]): met[tag]=met.get(tag,0)+v*mult
-            if r["q"]<=1e-9: continue
-            if r["meta"].get("bar"):
-                rebar[r["k"]]=rebar.get(r["k"],0)+r["q"]; continue
-            if r["meta"].get("wire_m"):
-                wire_m+=r["meta"]["wire_m"]*mult
-            if r["k"] is None:
-                manuals.append(r); continue
-            cat=r["cat"]
-            bucket = labs_ if cat=="MANO DE OBRA" else (equ if cat=="EQUIPO" else mats)
-            if r["k"] not in bucket: bucket[r["k"]]={"q":0.0,"meta":{}}
-            bucket[r["k"]]["q"]+=r["q"]
-            if r["meta"].get("caja"): bucket[r["k"]]["meta"]["caja"]=r["meta"]["caja"]
-    # acero → barras de 6 m
-    acero_kg=0.0; varillas=0
-    for bk,m in rebar.items():
-        kg=m*BARS[bk]["kgm"]; acero_kg+=kg; bars=math.ceil(m/6.0-1e-9); varillas+=bars
-        mats[bk]={"q":bars,"meta":{"extra":f"{fq(m)} m · {fq(kg)} kg · {kg/KG_QQ:,.2f} qq",
-                                   "forced_unit":"varilla 6 m"}}
-    if wire_m>0:
-        mats["alambron"]={"q":wire_m*0.249,"meta":{}}
-        acero_kg+=wire_m*0.249
-    if s["amarre_auto"] and acero_kg>0:
-        e=mats.setdefault("alambre_amarre",{"q":0,"meta":{}}); e["q"]+=acero_kg*0.025
-    # equipo automático
-    if s["equipo_auto"]:
-        volc=met["concreto"]; volm=met["mortero"]
-        if volc+volm>0:
-            e=equ.setdefault("mezcladora",{"q":0,"meta":{"auto":True}})
-            e["q"]=max(e["q"],math.ceil((volc+volm)/5.0))
-        if volc>3:
-            e=equ.setdefault("vibrador",{"q":0,"meta":{"auto":True}})
-            e["q"]=max(e["q"],math.ceil(volc/8.0))
-        if met["muro"]>15:
-            e=equ.setdefault("andamio",{"q":0,"meta":{"auto":True}})
-            e["q"]=max(e["q"],math.ceil(met["muro"]/40.0))
-    # construir líneas finales
-    def lineas(bucket, es_mo=False):
-        out=[]
-        items=items_all()
-        for k,d in bucket.items():
-            it=items.get(k)
-            if not it: continue
-            u=d["meta"].get("forced_unit",it["unidad"])
-            qc,nota=round_qty(d["q"],it["unidad"],d["meta"])
-            if d["meta"].get("forced_unit"): qc=d["q"]; nota=d["meta"].get("extra","")
-            ep=eff_price(k)
-            out.append({"k":k,"nombre":it["nombre"],"cat":it["cat"],"u":u,
-                        "neto":d["q"],"compra":qc,"pu":ep["precio"],"total":qc*ep["precio"],
-                        "fuente":ep["fuente"],"fecha":ep["fecha"],"clase":ep["clase"],
-                        "nota":nota or d["meta"].get("extra",""),"auto":d["meta"].get("auto",False)})
-        out.sort(key=lambda x:(CATS.index(x["cat"]) if x["cat"] in CATS else 99, x["nombre"]))
-        return out
-    Lmat=lineas(mats); Lmo=lineas(labs_,True); Leq=lineas(equ)
-    for r in manuals:
-        qc,_=round_qty(r["q"],r["u"],{})
-        Lmat.append({"k":None,"nombre":r["d"],"cat":r["cat"],"u":r["u"],"neto":r["q"],
-                     "compra":qc,"pu":r["pu"],"total":qc*r["pu"],"fuente":"PARTIDA LIBRE",
-                     "fecha":hoy(),"clase":"LIBRE","nota":"","auto":False})
-    sub_m=sum(x["total"] for x in Lmat); sub_mo=sum(x["total"] for x in Lmo)
-    sub_eq=sum(x["total"] for x in Leq)
-    directo=sub_m+sub_mo+sub_eq
-    A=directo*s["adm"]/100.0; I=directo*s["imp"]/100.0; U=directo*s["uti"]/100.0
-    subtot=directo+A+I+U
-    isv=subtot*s["isv"]/100.0 if s["isv_on"] else 0.0
-    total=subtot+isv
-    cem=next((x["compra"] for x in Lmat if x["k"]=="cem_gris"),0)
-    met.update({"acero_kg":acero_kg,"acero_qq":acero_kg/KG_QQ,"varillas":varillas,"cemento":cem})
-    area=N(p.get("area",0),0)
-    return {"mat":Lmat,"mo":Lmo,"eq":Leq,"sub_m":sub_m,"sub_mo":sub_mo,"sub_eq":sub_eq,
-            "directo":directo,"A":A,"I":I,"U":U,"isv":isv,"total":total,
-            "m2":total/area if area>0 else 0,"area":area,"met":met,"fx":fx,
-            "fx_src":fx_actual()["source"],"fx_ts":fx_actual()["ts"],"s":s}
-
-def coste_rapido(el):
-    t=el["tipo"]
-    if t not in TIPOS: return 0.0
-    prm=norm_params(t,el.get("params",{})); tot=0.0
-    try: rows=TIPOS[t]["calc"](prm)
-    except Exception: return 0.0
-    mult=N(el.get("mult",1),1)
-    for r in rows:
-        q=r["q"]*mult
-        if r["meta"].get("bar"):
-            tot+=math.ceil(q/6.0)*eff_price(r["k"])["precio"]
-        elif r["k"]: tot+=q*eff_price(r["k"])["precio"]
-        elif r["pu"] is not None: tot+=q*r["pu"]
-    return tot
-
-def advisor(p, ag):
-    W=[]; s=ag["s"]; met=ag["met"]
-    sin=[x["nombre"] for x in ag["mat"]+ag["mo"]+ag["eq"] if x["pu"]<=0]
-    if sin: W.append(("ERROR","SIN PRECIO: "+", ".join(sin[:6])+("…" if len(sin)>6 else "")))
-    if not p["elementos"]: W.append(("INFO","Proyecto vacío — agregue elementos para cuantificar."))
-    if met["concreto"]>0:
-        ratio=met["acero_kg"]/met["concreto"]
-        if ratio>180: W.append(("AVISO",f"Acero/concreto = {ratio:.0f} kg/m³ — inusualmente alto. Verifique secciones y separaciones."))
-        elif ratio<35 and met["acero_kg"]>0: W.append(("INFO",f"Acero/concreto = {ratio:.0f} kg/m³ — estructura poco armada. Verifique diseño estructural."))
-    for el in p["elementos"]:
-        prm=norm_params(el["tipo"],el.get("params",{})) if el["tipo"] in TIPOS else {}
-        if el["tipo"]=="losa" and prm.get("espesor",12)<8:
-            W.append(("AVISO",f"«{el['nombre']}»: espesor de losa < 8 cm — verifique diseño."))
-        if el["tipo"]=="muro_bloque":
-            esp=prm.get("espesor",15)/100.0
-            if esp>0 and prm.get("alto",0)/esp>25:
-                W.append(("AVISO",f"«{el['nombre']}»: esbeltez alto/espesor > 25 — revise confinamiento."))
-            if not prm.get("castillos"):
-                W.append(("INFO",f"«{el['nombre']}»: muro sin castillos de confinamiento."))
-    if s["ws"]["bloque"]<3: W.append(("INFO","Desperdicio de bloque < 3% — lo usual en Honduras es 5%."))
-    fx=fx_actual()
-    if fx["ts"]=="—": W.append(("AVISO","Tipo de cambio sin actualizar — vaya a RED y actualice."))
-    else:
+    for e in engines:
         try:
-            d=(datetime.now()-datetime.fromisoformat(fx["ts"])).days
-            if d>3: W.append(("AVISO",f"Tipo de cambio de hace {d} días — actualice en RED."))
-        except Exception: pass
-    n_ov=db_q("SELECT COUNT(*) c FROM override")[0]["c"]
-    if n_ov==0 and dias_desde(FECHA_BASE)>200:
-        W.append(("INFO","Catálogo operando solo con referencias envejecidas — busque precios en RED o pegue una cotización."))
-    if ag["m2"]>0:
-        if ag["m2"]<6000: W.append(("AVISO",f"Costo/m² = {fmtL(ag['m2'])} — inusualmente bajo para Honduras. Revique partidas faltantes."))
-        elif ag["m2"]>30000: W.append(("INFO",f"Costo/m² = {fmtL(ag['m2'])} — rango alto; corresponde a acabados de lujo o error de cantidades."))
-    if ag["sub_mo"]<=0 and p["elementos"]: W.append(("AVISO","Presupuesto sin mano de obra."))
-    if not s["isv_on"]: W.append(("INFO","ISV (15%) desactivado — el total no incluye impuesto de venta."))
-    if met["excav"]>15: W.append(("INFO",f"Excavación {fq(met['excav'])} m³ — confirme si requiere botada (volquete)."))
-    return W
+            _,_,links = grab(e)
+            urls = rank_urls(links, kws, priority)
+            if len(urls)>=2: return urls, urllib.parse.urlparse(e).netloc
+        except Exception:
+            continue
+    return [], None
 
-# ---------------------------------------------------------------------------
-#  HTML — INTERFAZ
-# ---------------------------------------------------------------------------
-CSS="""
-body{background:#C0C0C0;color:#000;font-family:"Times New Roman",serif;margin:8px;font-size:15px}
-pre{font-family:"Courier New",monospace;font-size:12px;line-height:1.05;margin:4px 0}
-.logo{font-size:11px;color:#000080}
-.sub{font-family:"Courier New",monospace;font-weight:bold;font-size:13px;margin:2px 0 6px}
-table{border-collapse:collapse;background:#FFF;margin:4px 0}
-td,th{border:1px solid #000;padding:3px 6px;font-family:"Courier New",monospace;font-size:13px;vertical-align:top}
-th{background:#000080;color:#FFF;text-align:left;font-size:12px}
-.barra{background:#000080;color:#FFF;font-weight:bold;padding:4px 8px;font-family:"Courier New",monospace;border:2px outset #DFDFDF;margin:16px 0 6px;font-size:14px}
-input,select,textarea{font-family:"Courier New",monospace;font-size:13px;background:#FFF;border:2px inset #DFDFDF;padding:2px}
-input[type=checkbox]{border:none}
-button,.btn{font-family:"Courier New",monospace;font-size:13px;background:#C0C0C0;border:2px outset #DFDFDF;padding:3px 10px;font-weight:bold;cursor:pointer;text-decoration:none;color:#000 !important;display:inline-block}
-button:active,.btn:active{border-style:inset}
-a{color:#0000EE}a:visited{color:#551A8B}
-.alerta{background:#FFFF00;border:2px solid #000;padding:6px;margin:6px 0;font-family:"Courier New",monospace;font-size:13px}
-.err{background:#FF0000;color:#FFF;border:2px solid #000;padding:6px;margin:4px 0;font-family:"Courier New",monospace;font-size:13px;font-weight:bold}
-.ok{color:#008000;font-weight:bold}
-.num{text-align:right}
-.totalrow td{background:#000;color:#00FF00;font-weight:bold;font-size:14px}
-.subrow td{background:#E0E0E0;font-weight:bold}
-.marq{background:#000;color:#00FF00;font-family:"Courier New",monospace;padding:3px;border:2px inset #DFDFDF;font-size:13px}
-.contador{background:#000;color:#00FF00;padding:2px 8px;font-family:"Courier New",monospace;border:2px inset #DFDFDF;letter-spacing:3px}
-.parp{animation:parp 1s steps(2,start) infinite}
-@keyframes parp{to{visibility:hidden}}
-hr{border:0;border-top:3px double #000;margin:12px 0}
-fieldset{border:2px groove #DFDFDF;margin:8px 0;padding:8px}
-legend{font-family:"Courier New",monospace;font-weight:bold;font-size:13px}
-.small{font-size:11px;font-family:"Courier New",monospace}
-.badge{border:2px outset #DFDFDF;background:#E0E0E0;padding:1px 6px;font-family:"Courier New",monospace;font-size:11px;font-weight:bold}
-.nav td{border:none;background:#C0C0C0;padding:2px}
-h1{font-size:22px;margin:6px 0}h2{font-size:18px;margin:6px 0}
-.fnd{background:#FFFFCC}
-@media print{.noprint{display:none !important}body{background:#FFF}}
-"""
-LOGO=r"""
- ██████╗ ████████╗ ██████╗        ██╗  ██╗ ███╗   ██╗
-██╔═══██╗╚══██╔══╝██╔═══██╗       ██║  ██║ ████╗  ██║
-██║   ██║   ██║   ██║   ██║ █████╗███████║ ██╔██╗ ██║
-██║▄▄ ██║   ██║   ██║   ██║ ╚════╝██╔══██║ ██║╚██╗██║
-╚██████╔╝   ██║   ╚██████╔╝       ██║  ██║ ██║ ╚████║
- ╚══▀▀═╝    ╚═╝    ╚═════╝        ╚═╝  ╚═╝ ╚═╝  ╚═══╝"""
+def keywords_for(c):
+    base = norm(c["nombre"]+" "+c["aliases"]).split()
+    stop={"de","la","el","y","c/","x","por","(por","kg)","(incl.","solo"}
+    return [w.strip('()".,') for w in base if w not in stop and len(w)>2][:10]
 
-NAV=[("/","PROYECTO"),("/catalogo","CATÁLOGO"),("/red","RED·PRECIOS"),
-     ("/cotizacion","COTIZACIONES"),("/proyectos","PROYECTOS"),
-     ("/ajustes","AJUSTES"),("/reporte","REPORTE"),("/ayuda","AYUDA")]
+# ---- Trabajos de red -------------------------------------------------
+def new_job(kind, total):
+    j={"id":uid(),"kind":kind,"status":"corriendo","log":[],"results":{},
+       "total":total,"done":0,"cancel":False,"started":NOW_ISO()}
+    JOBS[j["id"]]=j
+    for k in list(JOBS.keys())[:-25]:
+        JOBS.pop(k, None)
+    return j
 
-def ticker():
-    fx=fx_actual(); p=proj_activo()
-    txt=f"★ USD/HNL: L {fx['rate']:.4f} ({esc(fx['source'])} · {esc(fx['ts'])}) "
-    if p:
-        ag=aggregate(p)
-        txt+=f"★ PROYECTO: {esc(p['nombre'])} ★ TOTAL: {fmtL(ag['total'])} ({fmtU(ag['total'],fx['rate'])}) "
-    txt+=f"★ {len(items_all())} INSUMOS EN CATÁLOGO ★ {datetime.now().strftime('%d/%m/%Y %H:%M')} ★ HONDURAS C.A. ★"
-    return f'<div class="marq"><marquee scrollamount="4">{txt}</marquee></div>'
+def jlog(j,msg):
+    j["log"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+    j["log"]=j["log"][-120:]
 
-def page(titulo, cuerpo, refresh=None, activo="/"):
-    mr=f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
-    navcells="".join(
-        f'<td><a class="btn" href="{u}"'+(f' style="text-decoration:underline"' if u==activo else "")+f'>{n}</a></td>'
-        for u,n in NAV)
-    up=int(time.time()-INICIO); uptime=f"{up//3600:02d}:{(up%3600)//60:02d}:{up%60:02d}"
-    visitas=meta_get("visitas","0")
-    return f"""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{APP} — {esc(titulo)}</title>{mr}<style>{CSS}</style></head><body>
-<pre class="logo">{LOGO}</pre>
-<div class="sub">SISTEMA DE CUANTIFICACIÓN Y PRESUPUESTO DE OBRA · REPÚBLICA DE HONDURAS · v{VERSION}</div>
-{ticker()}
-<table class="nav" width="100%"><tr>{navcells}</tr></table>
-<hr>
-{cuerpo}
-<hr>
-<table width="100%"><tr>
-<td style="border:none;background:#C0C0C0" class="small">
-SERVIDOR LOCAL 127.0.0.1:{PUERTO} · ACTIVO {uptime} · DATOS: {esc(DATA_DIR)}<br>
-SESIONES: <span class="contador">{int(visitas):07d}</span>
-<span class="badge">800×600 OK</span> <span class="badge">SIN COOKIES</span>
-<span class="badge">100% LOCAL</span> <span class="badge">HECHO EN HONDURAS</span>
-</td><td style="border:none;background:#C0C0C0;text-align:right">
-<form method="POST" action="/apagar" onsubmit="return confirm('¿Detener el servidor local?')">
-<button>■ APAGAR SERVIDOR</button></form>
-</td></tr></table>
-<div class="small">LOS PRECIOS DE REFERENCIA DEBEN VERIFICARSE CON SU PROVEEDOR. ESTE SISTEMA NO SUSTITUYE EL DISEÑO ESTRUCTURAL PROFESIONAL.</div>
-</body></html>"""
+def job_prices(ids):
+    j=new_job("precios",len(ids)); spawn(_run_prices,j,ids); return j
 
-def barra(t): return f'<div class="barra">▓▒░ {esc(t)} ░▒▓</div>'
+def _run_prices(j,ids):
+    try:
+        pr=effective_prices()
+        for iid in ids:
+            if j["cancel"]: jlog(j,"Cancelado."); break
+            c=CAT_BY_ID.get(iid)
+            if not c: continue
+            jlog(j,f"Buscando: {c['nombre']} …")
+            kws=keywords_for(c); base=pr[iid]["p"]
+            cands=[]
+            ovurl=OVERRIDES.get(iid,{}).get("url") or c.get("url")
+            urls=[]
+            if ovurl: urls.append(ovurl)
+            q=f"{c['nombre']} precio Honduras lempiras {SETTINGS.get('ciudad','')}".strip()
+            found,eng = search_urls(q,kws)
+            if eng: jlog(j,f"  motor: {eng} → {len(found)} páginas")
+            urls += [u for u in found if u not in urls]
+            for u in urls[:6]:
+                if j["cancel"]: break
+                try:
+                    txt,final,_=grab(u)
+                    cc=extract_candidates(txt,final,kws,base)
+                    cands+=cc
+                    if cc: jlog(j,f"  {urllib.parse.urlparse(final).netloc}: {len(cc)} candidatos")
+                except Exception as ex:
+                    jlog(j,f"  fallo {urllib.parse.urlparse(u).netloc}: {type(ex).__name__}")
+            uniq={}
+            for cd in cands:
+                k=(cd["precio"],cd["url"])
+                if k not in uniq: uniq[k]=cd
+            best=sorted(uniq.values(),key=lambda x:-x["score"])[:4]
+            j["results"][iid]=best
+            if SETTINGS.get("auto_aplicar") and best and best[0]["score"]>=6 and best[0]["rango"]:
+                apply_price(iid,best[0]["precio"],"Red: "+urllib.parse.urlparse(best[0]["url"]).netloc,
+                            best[0]["url"],best[0]["contexto"])
+                jlog(j,f"  AUTO aplicado L {best[0]['precio']:,.2f}")
+            j["done"]+=1
+        j["status"]="listo"
+    except Exception as ex:
+        j["status"]="error"; jlog(j,"Error: "+repr(ex))
 
-def campo_html(name,label,kind,val,opts,items=None):
-    if kind=="bool":
-        c="checked" if val else ""
-        return f'<tr><td>{esc(label)}</td><td><input type="checkbox" name="{name}" {c}></td></tr>'
-    if kind=="sel":
-        if name=="key" and items: opts=[(k,it["nombre"]) for k,it in sorted(items.items(),key=lambda x:x[1]["nombre"])]
-        o="".join(f'<option value="{esc(v)}"'+(" selected" if str(v)==str(val) else "")+f'>{esc(l)}</option>' for v,l in (opts or []))
-        return f'<tr><td>{esc(label)}</td><td><select name="{name}">{o}</select></td></tr>'
-    if kind=="text":
-        return f'<tr><td>{esc(label)}</td><td><input type="text" name="{name}" value="{esc(val)}" size="46"></td></tr>'
-    step='step="any"' if kind=="num" else 'step="1"'
-    return f'<tr><td>{esc(label)}</td><td><input type="number" {step} name="{name}" value="{esc(val)}" size="12"></td></tr>'
+def job_fx():
+    j=new_job("fx",1); spawn(_run_fx,j); return j
 
-# ---------------------------------------------------------------------------
-#  PÁGINAS
-# ---------------------------------------------------------------------------
-def pg_inicio(qs):
-    meta_set("visitas", int(meta_get("visitas","0"))+1)
-    p=proj_activo()
-    if not p:
-        return page("PROYECTO", barra("SIN PROYECTO")+
-          '<div class="alerta">No hay proyectos. <a href="/proyectos">CREE UNO NUEVO →</a></div>',activo="/")
-    ag=aggregate(p); s=ag["s"]; fx=ag["fx"]; met=ag["met"]
-    msg=qs.get("msg","")
-    h=[barra(f"PROYECTO ACTIVO ► {p['nombre']}")]
-    if msg: h.append(f'<div class="alerta">{esc(msg)}</div>')
-    h.append(f"""<table><tr><td>CIUDAD: <b>{esc(p['ciudad'])}</b></td>
-<td>TIPO: <b>{esc(p['tipo'])}</b></td><td>ÁREA: <b>{fq(N(p['area']))} m²</b></td>
-<td>MONEDA: <b>{esc(s['moneda'])}</b> · FX L {fx:.4f}</td>
-<td><a class="btn" href="/proyectos">CAMBIAR / EDITAR</a></td></tr></table>""")
-    # resumen de cuantificación
-    h.append(barra("RESUMEN DE CUANTIFICACIÓN"))
-    h.append(f"""<table width="100%"><tr>
-<td>CONCRETO<br><b>{fq(met['concreto'])} m³</b></td>
-<td>MORTERO<br><b>{fq(met['mortero'])} m³</b></td>
-<td>CEMENTO<br><b>{fq(met['cemento'])} bolsas</b></td>
-<td>ACERO<br><b>{fq(met['acero_kg'])} kg · {met['acero_qq']:,.2f} qq</b><br><span class="small">{met['varillas']} varillas 6 m</span></td>
-<td>BLOQUES<br><b>{fq(met['bloque'])} u</b></td>
-<td>MURO<br><b>{fq(met['muro'])} m²</b></td>
-<td>EXCAV.<br><b>{fq(met['excav'])} m³</b></td>
-</tr></table>""")
-    # elementos
-    h.append(barra("ELEMENTOS DE OBRA"))
-    h.append('<table width="100%"><tr><th>#</th><th>TIPO</th><th>DESCRIPCIÓN</th><th>MULT.</th><th>PARÁMETROS</th><th class="num">COSTO APROX.</th><th>ACCIONES</th></tr>')
-    for i,el in enumerate(p["elementos"],1):
-        t=el["tipo"]; tn=TIPOS[t]["nombre"] if t in TIPOS else t
-        prm=norm_params(t,el.get("params",{})) if t in TIPOS else {}
-        spec=TIPOS[t]["campos"] if t in TIPOS else []
-        resumen=" · ".join(f"{c[0]}={fq(prm[c[0]]) if c[2] in('num','int') else ('Sí' if prm[c[0]] else 'No') if c[2]=='bool' else prm[c[0]]}" for c in spec[:4])
-        h.append(f"""<tr><td>{i}</td><td class="small">{esc(tn)}</td><td><b>{esc(el['nombre'])}</b></td>
-<td class="num">{fq(N(el.get('mult',1),1))}</td><td class="small">{esc(resumen)}…</td>
-<td class="num">{fmtL(coste_rapido(el))}</td>
-<td><a class="btn" href="/elemento_form?tipo={t}&eid={el['id']}">EDITAR</a>
-<form style="display:inline" method="POST" action="/elemento_duplicar"><input type="hidden" name="eid" value="{el['id']}"><button>×</button></form>
-<form style="display:inline" method="POST" action="/elemento_borrar" onsubmit="return confirm('¿Eliminar elemento?')"><input type="hidden" name="eid" value="{el['id']}"><button>DEL</button></form></td></tr>""")
-    h.append("</table>")
-    quick=["muro_bloque","zapata","columna","viga","losa","piso","cubierta","excavacion","elec_puntos","san_puntos"]
-    h.append("<p><b>AGREGAR:</b> "+" ".join(f'<a class="btn" href="/elemento_form?tipo={t}">+{t.split("_")[0].upper()}</a>' for t in quick))
-    opts="".join(f'<option value="{k}">{esc(v["nombre"])}</option>' for k,v in TIPOS.items())
-    h.append(f""" <form style="display:inline" method="GET" action="/elemento_form">
-<select name="tipo">{opts}</select><button>+ AGREGAR ELEMENTO</button></form></p>""")
-    # BOM
-    def tabla_lineas(lineas_,titulo,sub):
-        o=[barra(titulo),'<table width="100%"><tr><th>CATEGORÍA</th><th>INSUMO</th><th>UNIDAD</th><th class="num">CANT. NETA</th><th class="num">CANT. COMPRA</th><th class="num">P. UNIT.</th><th class="num">TOTAL L</th><th>FUENTE / FECHA</th></tr>']
-        for x in lineas:
-            sin=' <span class="err parp" style="padding:0 4px">SIN PRECIO</span>' if x["pu"]<=0 else ""
-            nota=f'<br><span class="small">{esc(x["nota"])}</span>' if x["nota"] else ""
-            auto=' <span class="badge">AUTO</span>' if x["auto"] else ""
-            o.append(f"""<tr><td class="small">{esc(x['cat'])}</td><td>{esc(x['nombre'])}{sin}{auto}{nota}</td>
-<td>{esc(x['u'])}</td><td class="num">{fq(x['neto'])}</td><td class="num"><b>{fq(x['compra'])}</b></td>
-<td class="num">{fmtL(x['pu'])}</td><td class="num">{fmtL(x['total'])}</td>
-<td class="small">{esc(x['clase'])} · {esc(x['fuente'])}<br>{esc(x['fecha'])}</td></tr>""")
-        o.append(f'<tr class="subrow"><td colspan="6">SUBTOTAL {esc(titulo)}</td><td class="num">{fmtL(sub)}</td><td>{fmtU(sub,fx)}</td></tr></table>')
-        return "".join(o)
-    h.append(tabla_lineas(ag["mat"],"LISTA DE MATERIALES (BOM)",ag["sub_m"]))
-    h.append(tabla_lineas(ag["mo"],"MANO DE OBRA (JORNALES)",ag["sub_mo"]))
-    h.append(tabla_lineas(ag["eq"],"EQUIPO Y ALQUILERES",ag["sub_eq"]))
-    # totales
-    h.append(barra("PRESUPUESTO — ROLLUP"))
-    h.append(f"""<table width="60%">
-<tr><td>COSTO DIRECTO (Materiales + M.O. + Equipo)</td><td class="num">{fmtL(ag['directo'])}</td><td class="num">{fmtU(ag['directo'],fx)}</td></tr>
-<tr><td>Administración ({s['adm']:g}%)</td><td class="num">{fmtL(ag['A'])}</td><td></td></tr>
-<tr><td>Imprevistos ({s['imp']:g}%)</td><td class="num">{fmtL(ag['I'])}</td><td></td></tr>
-<tr><td>Utilidad ({s['uti']:g}%)</td><td class="num">{fmtL(ag['U'])}</td><td></td></tr>
-<tr><td>ISV ({s['isv']:g}%){'' if s['isv_on'] else ' — DESACTIVADO'}</td><td class="num">{fmtL(ag['isv'])}</td><td></td></tr>
-<tr class="totalrow"><td>TOTAL PRESUPUESTO</td><td class="num">{fmtL(ag['total'])}</td><td class="num">{fmtU(ag['total'],fx)}</td></tr>
-<tr><td>COSTO POR m² ({fq(ag['area'])} m²)</td><td class="num">{fmtL(ag['m2']) if ag['area']>0 else '—'}</td><td class="num">{fmtU(ag['m2'],fx) if ag['area']>0 else '—'}</td></tr>
-</table>""")
-    # asistente
-    W=advisor(p,ag)
-    if W:
-        h.append(barra("ASISTENTE TÉCNICO"))
-        for niv,txt in W:
-            cls="err" if niv=="ERROR" else "alerta"
-            h.append(f'<div class="{cls}">[{niv}] {esc(txt)}</div>')
-    h.append(f"""<p><a class="btn" href="/reporte">▓ REPORTE IMPRIMIBLE</a>
-<a class="btn" href="/export_bom.csv">↓ BOM .CSV</a>
-<a class="btn" href="/export_presupuesto.csv">↓ PRESUPUESTO .CSV</a>
-<a class="btn" href="/export_proyecto.json">↓ PROYECTO .JSON</a>
-<a class="btn" href="/red">↻ ACTUALIZAR PRECIOS EN RED</a>
-<a class="btn" href="/cotizacion">✎ PEGAR COTIZACIÓN</a></p>""")
-    return page("PROYECTO","".join(h),activo="/")
+def _run_fx(j):
+    try:
+        val=None; src=None
+        try:
+            txt,_,_=http_get("https://open.er-api.com/v6/latest/USD",timeout=8)
+            d=json.loads(txt)
+            if d.get("result")=="success": val=float(d["rates"]["HNL"]); src="open.er-api.com"
+        except Exception as ex: jlog(j,"er-api falló: "+type(ex).__name__)
+        if val is None:
+            try:
+                txt,_,_=http_get("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",timeout=8)
+                d=json.loads(txt); val=float(d["usd"]["hnl"]); src="currency-api (jsDelivr)"
+            except Exception as ex: jlog(j,"currency-api falló: "+type(ex).__name__)
+        if val:
+            SETTINGS["fx"]={"valor":round(val,4),"fecha":TODAY(),"fuente":src}
+            persist_settings()
+            j["results"]={"fx":SETTINGS["fx"]}
+            jlog(j,f"USD/HNL = {val:.4f} ({src})")
+            j["status"]="listo"
+        else:
+            j["status"]="error"; jlog(j,"Sin fuente en línea; se mantiene el valor manual.")
+        j["done"]=1
+    except Exception as ex:
+        j["status"]="error"; jlog(j,repr(ex))
 
-def pg_elemento_form(qs):
-    t=qs.get("tipo","muro_bloque")
-    if t not in TIPOS: return page("ERROR",'<div class="err">Tipo desconocido.</div>')
-    eid=qs.get("eid",""); p=proj_activo(); el=None
-    if p and eid:
-        el=next((e for e in p["elementos"] if e["id"]==eid),None)
-    prm=norm_params(t,el["params"]) if el else norm_params(t,{})
-    nombre=el["nombre"] if el else TIPOS[t]["nombre"]
-    mult=N(el.get("mult",1),1) if el else 1
-    h=[barra(("EDITAR" if el else "NUEVO")+" ELEMENTO — "+TIPOS[t]["nombre"])]
-    h.append(f"""<form method="POST" action="/elemento_guardar">
-<input type="hidden" name="tipo" value="{t}"><input type="hidden" name="eid" value="{esc(eid)}">
-<table width="100%">
-<tr><td>Descripción del elemento</td><td><input type="text" name="nombre" value="{esc(nombre)}" size="60"></td></tr>
-<tr><td>Multiplicador (repeticiones del elemento)</td><td><input type="number" step="any" name="mult" value="{mult}"></td></tr>""")
-    for (name,label,kind,default,opts) in TIPOS[t]["campos"]:
-        h.append(campo_html(name,label,kind,prm[name],opts,items_all()))
-    h.append('</table><p><button>▓ GUARDAR ELEMENTO</button> <a class="btn" href="/">CANCELAR</a></p></form>')
-    h.append('<div class="small">Las fórmulas de cada ensamblaje están documentadas en AYUDA. Desperdicios y rendimientos se editan en AJUSTES.</div>')
-    return page("ELEMENTO","".join(h),activo="/")
+def job_infl():
+    j=new_job("infl",1); spawn(_run_infl,j); return j
 
-def guardar_elemento(form):
-    p=proj_activo()
-    if not p: return ("redirect","/proyectos")
-    t=form.get("tipo","")
-    if t not in TIPOS: return ("redirect","/?msg=Tipo+inválido")
-    prm={}
-    for (name,label,kind,default,opts) in TIPOS[t]["campos"]:
-        if kind=="bool": prm[name]= name in form
-        elif kind in ("num","int"): prm[name]=N(form.get(name),default)
-        else: prm[name]=form.get(name,str(default))
-    eid=form.get("eid","") or uuid.uuid4().hex[:8]
-    el={"id":eid,"tipo":t,"nombre":form.get("nombre",TIPOS[t]["nombre"])[:120],
-        "mult":max(N(form.get("mult"),1),0.0),"params":prm}
-    idx=next((i for i,e in enumerate(p["elementos"]) if e["id"]==eid),None)
-    if idx is None: p["elementos"].append(el)
-    else: p["elementos"][idx]=el
-    proj_save(p)
-    return ("redirect","/?msg=Elemento+guardado")
+def _run_infl(j):
+    try:
+        url=("https://api.worldbank.org/v2/country/HN/indicator/FP.CPI.TOTL.ZG"
+             "?format=json&per_page=6")
+        txt,_,_=http_get(url,timeout=10)
+        d=json.loads(txt)
+        rec=None
+        for row in d[1]:
+            if row.get("value") is not None: rec=row; break
+        if rec:
+            SETTINGS["infl"]={"valor":round(float(rec["value"]),2),
+                              "anio":int(rec["date"]),
+                              "fuente":"Banco Mundial (FP.CPI.TOTL.ZG)"}
+            persist_settings()
+            j["results"]={"infl":SETTINGS["infl"]}
+            jlog(j,f"Inflación Honduras {rec['date']}: {rec['value']:.2f}%")
+            j["status"]="listo"
+        else:
+            j["status"]="error"; jlog(j,"Respuesta sin datos.")
+        j["done"]=1
+    except Exception as ex:
+        j["status"]="error"; jlog(j,"Banco Mundial no disponible: "+type(ex).__name__)
 
-def pg_catalogo(qs):
-    items=items_all(); q=qs.get("q","").strip().lower()
-    h=[barra(f"CATÁLOGO MAESTRO — {len(items)} INSUMOS · PRECIOS EN LEMPIRAS")]
-    h.append("""<div class="small">REF = referencia interna · REF+INF = referencia envejecida por inflación configurada · COTIZADO = precio verificado por usted o adoptado de la red. El precio COTIZADO siempre gana.</div>""")
-    h.append(f"""<p><form method="GET" action="/catalogo" style="display:inline">
-BUSCAR: <input type="text" name="q" value="{esc(q)}" size="30"><button>FILTRAR</button></form>
-<form method="POST" action="/snapshot_precios" style="display:inline" onsubmit="return confirm('¿Congelar todos los precios vigentes como cotizados hoy?')">
-<button>▓ FIJAR TODOS LOS VIGENTES COMO COTIZADOS</button></form></p>""")
-    for cat in CATS:
-        rows=[]
-        for k,it in sorted(items.items(),key=lambda x:x[1]["nombre"]):
-            if it["cat"]!=cat: continue
-            if q and q not in strip_acc((it["nombre"]+" "+it["alias"]).lower()): continue
-            ep=eff_price(k); fx=fx_actual()["rate"]
-            ov=db_q("SELECT * FROM override WHERE key=?",(k,))
-            reset=f'<form style="display:inline" method="POST" action="/precio_reset"><input type="hidden" name="key" value="{k}"><button>RESET</button></form>' if ov else ""
-            custom='<span class="badge">PROPIO</span>' if it.get("custom") else ""
-            dele=f'<form style="display:inline" method="POST" action="/catalogo_del" onsubmit="return confirm(\'¿Eliminar insumo propio?\')"><input type="hidden" name="key" value="{k}"><button>DEL</button></form>' if it.get("custom") else ""
-            rows.append(f"""<tr><td>{esc(it['nombre'])} {custom}<br><span class="small">clave: {k}</span></td>
-<td>{esc(it['unidad'])}</td><td class="num">{fmtL(it['precio'])}<br><span class="small">{esc(it['fecha'])}</span></td>
-<td class="num"><b>{fmtL(ep['precio'])}</b><br><span class="small">{fmtU(ep['precio'],fx)}</span></td>
-<td class="small">{esc(ep['clase'])}<br>{esc(ep['fuente'])}<br>{esc(ep['fecha'])}</td>
-<td><form method="POST" action="/precio_override">
-<input type="hidden" name="key" value="{k}">
-<input type="number" step="any" name="precio" value="{ep['precio']:.2f}" size="9">
-<input type="text" name="fuente" placeholder="Ferretería / fuente" size="16" value="{esc(ov[0]['fuente']) if ov else ''}">
-<button>FIJAR</button></form>{reset}{dele}</td></tr>""")
-        if rows:
-            h.append(barra(cat))
-            h.append('<table width="100%"><tr><th>INSUMO</th><th>UNIDAD</th><th class="num">BASE</th><th class="num">VIGENTE</th><th>ESTADO</th><th>COTIZAR / FIJAR PRECIO (L)</th></tr>'+"".join(rows)+"</table>")
-    h.append(barra("AGREGAR INSUMO PROPIO"))
-    cats="".join(f'<option>{c}</option>' for c in CATS)
-    units="".join(f'<option>{u}</option>' for u in UNIT_ROUND)
-    h.append(f"""<form method="POST" action="/catalogo_add"><table>
-<tr><td>Nombre</td><td><input name="nombre" size="40"></td>
-<td>Categoría</td><td><select name="cat">{cats}</select></td>
-<td>Unidad</td><td><select name="unidad">{units}</select></td>
-<td>Precio L</td><td><input name="precio" type="number" step="any" size="10"></td>
-<td><button>+ AGREGAR</button></td></tr></table></form>""")
-    return page("CATÁLOGO","".join(h),activo="/catalogo")
+def apply_price(iid,precio,fuente,url="",evidencia=""):
+    if iid not in CAT_BY_ID: raise ValueError("insumo desconocido")
+    OVERRIDES[iid]={"precio":round(float(precio),2),"fecha":TODAY(),
+                    "fuente":fuente,"url":url,"evidencia":str(evidencia)[:300]}
+    HISTORY.append({"insumo":iid,"precio":round(float(precio),2),
+                    "fecha":NOW_ISO(),"fuente":fuente})
+    HISTORY[:] = HISTORY[-500:]
+    persist_prices()
 
-def pg_red(qs):
-    fx=fx_actual(); s=settings_get()
-    netok=meta_get("net_ok"); netts=meta_get("net_ts","nunca")
-    estado = '<span class="ok">EN LÍNEA</span>' if netok=="1" else ('<span class="err parp" style="padding:0 4px">SIN CONEXIÓN</span>' if netok=="0" else "SIN VERIFICAR")
-    h=[barra("CENTRAL DE RED — PRECIOS Y TIPO DE CAMBIO")]
-    h.append(f"""<table width="100%"><tr>
-<td>CONEXIÓN: {estado}<br><span class="small">última verificación: {esc(netts)}</span></td>
-<td>USD → HNL: <b style="font-size:18px">L {fx['rate']:.4f}</b><br>
-<span class="small">FUENTE: {esc(fx['source'])}<br>FECHA: {esc(fx['ts'])}</span></td>
-<td><form method="POST" action="/red/fx"><button>↻ ACTUALIZAR TIPO DE CAMBIO AHORA</button></form>
-<div class="small">Intenta: BCH (oficial) → open.er-api → currency-api → FloatRates</div></td></tr></table>""")
-    h.append(barra("BÚSQUEDA DE PRECIOS EN FERRETERÍAS EN LÍNEA"))
-    h.append(f"""<div class="small">Sondea tiendas en línea (API pública WooCommerce, datos estructurados JSON-LD y HTML) en los dominios configurados. Los hallazgos NUNCA se aplican solos: usted los revisa y adopta. Dominios actuales: {esc(', '.join(s['dominios'].splitlines()))} — <a href="/ajustes">editar en AJUSTES</a>.</div>
-<form method="POST" action="/red/buscar"><p><button>► INICIAR BÚSQUEDA EN RED</button></p></form>""")
-    if JOBS:
-        h.append('<table width="100%"><tr><th>#</th><th>TRABAJO</th><th>ESTADO</th><th>PROGRESO</th><th>INICIO</th><th>RESULTADO</th></tr>')
-        for jid,j in list(JOBS.items())[::-1]:
-            est=f'<span class="ok">{j["estado"]}</span>' if j["estado"]=="TERMINADO" else (f'<span class="err" style="padding:0 4px">{j["estado"]}</span>' if j["estado"]=="ERROR" else f'<span class="parp">{j["estado"]}</span>')
-            h.append(f'<tr><td>{jid}</td><td>{esc(j["tipo"])}</td><td>{est}</td><td>{esc(j["prog"])}</td><td class="small">{esc(j["ini"])}</td><td>{esc(j["res"])}</td></tr>')
-        h.append("</table>")
-    fnd=db_q("SELECT * FROM findings WHERE estado='pendiente' ORDER BY id DESC LIMIT 120")
-    h.append(barra(f"HALLAZGOS PENDIENTES DE REVISIÓN ({len(fnd)})"))
-    if fnd:
-        items=items_all()
-        opts="".join(f'<option value="{k}">{esc(it["nombre"])}</option>' for k,it in sorted(items.items(),key=lambda x:x[1]["nombre"]))
-        h.append('<table width="100%"><tr><th>FECHA</th><th>FUENTE</th><th>PRODUCTO ENCONTRADO</th><th class="num">PRECIO</th><th>ASIGNAR A INSUMO</th><th>ACCIÓN</th></tr>')
-        for f in fnd:
-            sel=opts.replace(f'value="{f["key_sug"]}"',f'value="{f["key_sug"]}" selected') if f["key_sug"] else opts
-            sc=f'{f["score"]*100:.0f}%' if f["score"] else "—"
-            h.append(f"""<tr class="fnd"><td class="small">{esc(f['ts'][:16])}</td>
-<td class="small"><a href="{esc(f['url'])}" target="_blank">{esc(f['dominio'])}</a></td>
-<td>{esc(f['titulo'])}</td><td class="num"><b>{fmtL(f['precio'])}</b></td>
-<td><form method="POST" action="/red/adoptar"><input type="hidden" name="id" value="{f['id']}">
-<select name="key">{sel}</select><br><span class="small">coincidencia: {sc}</span> · precio:
-<input type="number" step="any" name="precio" value="{f['precio']:.2f}" size="9"></td>
-<td><button>ADOPTAR</button></form>
-<form method="POST" action="/red/descartar"><input type="hidden" name="id" value="{f['id']}"><button>DESCARTAR</button></form></td></tr>""")
-        h.append("</table>")
-        h.append('<form method="POST" action="/red/limpiar" onsubmit="return confirm(\'¿Descartar todos los pendientes?\')"><button>DESCARTAR TODOS</button></form>')
+# ----------------------------------------------------------------------
+# Ítems y cómputo del proyecto
+# ----------------------------------------------------------------------
+def mk_item(kind,key,cantidad,desc=None,desp=None,unidad=None,precio=None):
+    if kind=="recipe":
+        if key not in RECIPES: raise ValueError("receta desconocida: "+str(key))
+        r=RECIPES[key]
+        apu={"mats":[list(x) for x in r["mats"]],
+             "crew":[list(x) for x in r["crew"]],
+             "rend":r["rend"],
+             "eq":[list(x) for x in r["eq"]]}
+        d=desc or r["desc"]; u=unidad or r["unidad"]
+        dd=SETTINGS["desp_default"] if desp is None else desp
+    elif kind=="supply":
+        if key not in CAT_BY_ID: raise ValueError("insumo desconocido: "+str(key))
+        c=CAT_BY_ID[key]
+        apu={"mats":[[key,1.0]],"crew":[],"rend":0,"eq":[]}
+        d=desc or c["nombre"]; u=unidad or c["unidad"]; dd=0 if desp is None else desp
+    else:  # custom
+        apu={"mats":[],"crew":[],"rend":0,"eq":[]}
+        d=desc or "Ítem"; u=unidad or "u"; dd=0 if desp is None else desp
+    it={"id":uid(),"desc":d,"unidad":u,"cantidad":round(float(cantidad),3),
+        "apu":apu,"desp":float(dd),"override":None,"nota":""}
+    if precio is not None: it["override"]=round(float(precio),2)
+    return it
+
+def compute_project(p):
+    pr=effective_prices()
+    prest=float(SETTINGS["prestaciones"]); herp=float(SETTINGS["herramientas"])
+    aiu=p.get("aiu") or SETTINGS["aiu"]
+    aiu_pct=(float(aiu.get("a",0))+float(aiu.get("i",0))+float(aiu.get("u",0)))/100.0
+    items={}; warns=[]; compras={}; chapters=[]
+    agg={"mat":0,"mo":0,"eq":0,"her":0,"cd":0,"aiu":0,"sub":0}
+    for ch in p.get("chapters",[]):
+        ctot=0
+        for it in ch.get("items",[]):
+            apu=it.get("apu") or {"mats":[],"crew":[],"rend":0,"eq":[]}
+            desp=1+float(it.get("desp",0))/100.0
+            mat=0; mdet=[]
+            for mid,c in apu.get("mats",[]):
+                price=pr.get(mid,{}).get("p",0)
+                if mid not in pr: warns.append(f"Insumo desconocido: {mid} en «{it['desc']}»")
+                elif price<=0: warns.append(f"Sin precio: {CAT_BY_ID.get(mid,{}).get('nombre',mid)}")
+                q=c*desp; imp=q*price; mat+=imp
+                mdet.append([mid,c,q,price,imp])
+                cat=CAT_BY_ID.get(mid,{}).get("cat","")
+                if cat not in ("Mano de obra","Equipo y transporte"):
+                    compras[mid]=compras.get(mid,0)+q*float(it.get("cantidad",0))
+            mo=0; ldet=[]
+            rend=float(apu.get("rend",0) or 0)
+            if rend>0:
+                for rid,n in apu.get("crew",[]):
+                    rate=pr.get(rid,{}).get("p",0)
+                    cost=rate*n/rend*prest; mo+=cost
+                    ldet.append([rid,n,rate,cost])
+            eq=0; edet=[]
+            for eid,c in apu.get("eq",[]):
+                price=pr.get(eid,{}).get("p",0); imp=c*price; eq+=imp
+                edet.append([eid,c,price,imp])
+            her=mo*herp/100.0
+            cd=mat+mo+eq+her
+            if it.get("override") is not None:
+                cd=float(it["override"])
+            aiu_v=cd*aiu_pct; pu=cd+aiu_v
+            cant=float(it.get("cantidad",0)); tot=pu*cant
+            if cant<=0: warns.append(f"Cantidad ≤ 0: «{it['desc']}»")
+            items[it["id"]]={"mat":mat,"mo":mo,"eq":eq,"her":her,"cd":cd,
+                             "aiu":aiu_v,"pu":pu,"tot":tot,
+                             "mdet":mdet,"ldet":ldet,"edet":edet}
+            ctot+=tot
+            agg["mat"]+=mat*cant; agg["mo"]+=mo*cant; agg["eq"]+=eq*cant
+            agg["her"]+=her*cant; agg["cd"]+=cd*cant; agg["aiu"]+=aiu_v*cant
+        chapters.append({"id":ch["id"],"nombre":ch["nombre"],"total":ctot})
+        agg["sub"]+=ctot
+    sub=agg["sub"]; isv=0
+    if p.get("isv_modo",SETTINGS["isv_modo"])=="agregar":
+        isv=sub*float(SETTINGS["isv_tasa"])/100.0
+    grand=sub+isv
+    area=float(p.get("area",0) or 0)
+    per_m2=grand/area if area>0 else None
+    if area<=0: warns.append("Defina el área del proyecto (m²) para el indicador de costo/m².")
+    crows=[]
+    for mid,q in compras.items():
+        c=CAT_BY_ID.get(mid)
+        if not c: continue
+        price=pr[mid]["p"]
+        step=float(c.get("step",1) or 0)
+        qc=math.ceil(q/step)*step if step>0 else round(q,2)
+        crows.append({"id":mid,"nombre":c["nombre"],"unidad":c["unidad"],
+                      "cant":round(q,3),"compra":c["compra"],"qc":round(qc,3),
+                      "precio":price,"importe":round(qc*price,2)})
+    crows.sort(key=lambda r:-r["importe"])
+    pareto=[]; acc=0; tot_c=sum(r["importe"] for r in crows) or 1
+    for r in crows:
+        acc+=r["importe"]; pareto.append(r)
+        if acc/tot_c>=0.8: break
+    return {"items":items,"chapters":chapters,"agg":agg,"isv":isv,"grand":grand,
+            "per_m2":per_m2,"compras":crows,"pareto":pareto,"warns":warns[:40],
+            "prices":{k:v["p"] for k,v in pr.items()},
+            "prest":prest,"herp":herp,"aiu_pct":aiu_pct*100,
+            "fx":SETTINGS["fx"],"moneda":SETTINGS["moneda"]}
+
+# ----------------------------------------------------------------------
+# Calculadoras
+# ----------------------------------------------------------------------
+CALC_OPS=[
+ {"op":"hormigon","nombre":"Concreto: volumen y materiales",
+  "params":[{"k":"volumen","l":"Volumen (m³)","t":"num","d":1},
+            {"k":"mezcla","l":"f'c (kg/cm²)","t":"sel","opts":["210","280"],"d":"210"}]},
+ {"op":"muro","nombre":"Muro de bloque (bloques + mortero)",
+  "params":[{"k":"largo","l":"Largo (m)","t":"num","d":6},
+            {"k":"alto","l":"Alto (m)","t":"num","d":2.8},
+            {"k":"esp","l":"Bloque (cm)","t":"sel","opts":["15","10"],"d":"15"},
+            {"k":"repello","l":"Repello (caras)","t":"sel","opts":["0","1","2"],"d":"2"},
+            {"k":"pintura","l":"Pintura (caras)","t":"sel","opts":["0","1","2"],"d":"2"}]},
+ {"op":"acero","nombre":"Acero: varillas → kg / barras 6 m",
+  "params":[{"k":"diam","l":"Diámetro","t":"sel","opts":["3/8","1/2","5/8","3/4","1"],"d":"1/2"},
+            {"k":"n","l":"Cantidad de piezas","t":"num","d":10},
+            {"k":"largo","l":"Largo por pieza (m)","t":"num","d":3}]},
+ {"op":"losa","nombre":"Losa vigueta y bovedilla",
+  "params":[{"k":"area","l":"Área (m²)","t":"num","d":48}]},
+ {"op":"cubierta","nombre":"Cubierta de lámina",
+  "params":[{"k":"area","l":"Área real de techo (m²)","t":"num","d":60},
+            {"k":"pies","l":"Largo de lámina (pies)","t":"sel","opts":["8","12"],"d":"12"},
+            {"k":"cumalate","l":"Cumalate (m, 0=no)","t":"num","d":0}]},
+ {"op":"pintura","nombre":"Pintura: galones",
+  "params":[{"k":"area","l":"Área (m²)","t":"num","d":100},
+            {"k":"manos","l":"Manos","t":"num","d":2},
+            {"k":"tipo","l":"Tipo","t":"sel","opts":["latex","exterior"],"d":"latex"}]},
+ {"op":"ceramica","nombre":"Cerámica: cajas + pega",
+  "params":[{"k":"area","l":"Área (m²)","t":"num","d":40},
+            {"k":"m2caja","l":"m² por caja","t":"num","d":1.5},
+            {"k":"desp","l":"Desperdicio %","t":"num","d":7}]},
+ {"op":"excavacion","nombre":"Excavación y acarreo",
+  "params":[{"k":"largo","l":"Largo (m)","t":"num","d":10},
+            {"k":"ancho","l":"Ancho (m)","t":"num","d":0.8},
+            {"k":"prof","l":"Profundidad (m)","t":"num","d":0.6},
+            {"k":"esponj","l":"Esponjamiento","t":"num","d":1.25},
+            {"k":"maquina","l":"Con máquina","t":"sel","opts":["no","si"],"d":"no"}]},
+ {"op":"zapata","nombre":"Zapatas (concreto+acero+formaleta)",
+  "params":[{"k":"n","l":"Cantidad","t":"num","d":8},
+            {"k":"b","l":"Ancho (m)","t":"num","d":0.8},
+            {"k":"l","l":"Largo (m)","t":"num","d":0.8},
+            {"k":"h","l":"Altura (m)","t":"num","d":0.25}]},
+ {"op":"columna","nombre":"Columnas",
+  "params":[{"k":"n","l":"Cantidad","t":"num","d":8},
+            {"k":"lado","l":"Lado (m)","t":"num","d":0.15},
+            {"k":"alto","l":"Alto (m)","t":"num","d":3}]},
+ {"op":"viga","nombre":"Vigas / soleras",
+  "params":[{"k":"n","l":"Cantidad","t":"num","d":4},
+            {"k":"b","l":"Ancho (m)","t":"num","d":0.15},
+            {"k":"h","l":"Alto (m)","t":"num","d":0.20},
+            {"k":"largo","l":"Largo (m)","t":"num","d":6}]},
+ {"op":"electrico","nombre":"Salidas eléctricas",
+  "params":[{"k":"n","l":"Puntos","t":"num","d":12}]},
+ {"op":"sanitario","nombre":"Puntos hidrosanitarios",
+  "params":[{"k":"desague","l":"Puntos de descarga","t":"num","d":5},
+            {"k":"agua","l":"Puntos de agua","t":"num","d":6}]},
+ {"op":"unidades","nombre":"Conversor de unidades (HN)",
+  "params":[{"k":"valor","l":"Valor","t":"num","d":1},
+            {"k":"de","l":"De","t":"sel","opts":list(UNITS.keys()),"d":"vara"},
+            {"k":"a","l":"A","t":"sel","opts":list(UNITS.keys()),"d":"m"}]},
+]
+
+def _f(v,d=0.0):
+    try: return float(v)
+    except Exception: return d
+
+def run_calc(op,pa):
+    rows=[]; items=[]
+    def row(l,v): rows.append([l,v])
+    if op=="hormigon":
+        v=_f(pa.get("volumen"),1); mix=pa.get("mezcla","210")
+        r=RECIPES["concreto210" if mix=="210" else "concreto280"]
+        row("Volumen",f"{v:.3f} m³")
+        for mid,c in r["mats"]:
+            row(CAT_BY_ID[mid]["nombre"],f"{c*v:.3f} {CAT_BY_ID[mid]['unidad']}")
+        items.append(mk_item("recipe",r["id"],v))
+    elif op=="muro":
+        L=_f(pa.get("largo"),6); H=_f(pa.get("alto"),2.8)
+        area=L*H; esp=pa.get("esp","15")
+        rid="mamp15" if esp=="15" else "mamp10"
+        row("Área de muro",f"{area:.2f} m²")
+        row("Bloques (12.5/m² + desp.)",f"{math.ceil(area*12.5*1.05)} u")
+        row("Mortero aprox.",f"{area*0.022:.3f} m³")
+        items.append(mk_item("recipe",rid,area))
+        k=int(_f(pa.get("repello"),2)); kp=int(_f(pa.get("pintura"),2))
+        if k>0: items.append(mk_item("recipe","repello",area*k,desc=f"Repello de muro ({k} cara/s)"))
+        if kp>0: items.append(mk_item("recipe","pintura_full",area*kp,desc=f"Pintura de muro ({kp} cara/s)"))
+    elif op=="acero":
+        d=pa.get("diam","1/2")
+        if d not in BAR_KG_M: d="1/2"
+        n=_f(pa.get("n"),10); L=_f(pa.get("largo"),3)
+        kgm=BAR_KG_M[d]; kg=n*L*kgm; barras=math.ceil(n*L/6.0)
+        row("Peso total",f"{kg:.1f} kg  ({kg/QQ:.2f} qq)")
+        row("Barras de 6 m a comprar",f"{barras} piezas")
+        row("Alambre de amarre",f"{kg*0.025:.1f} lb")
+        items.append(mk_item("supply",BAR_ID[d],barras))
+        items.append(mk_item("supply","alambre_amarre",math.ceil(kg*0.025)))
+        items.append(mk_item("recipe","acero_mo",kg))
+    elif op=="losa":
+        a=_f(pa.get("area"),48)
+        row("Vigueta",f"{a*1.5:.1f} m"); row("Bovedilla",f"{math.ceil(a*9)} u")
+        row("Concreto de compresión",f"{a*0.05:.2f} m³")
+        items.append(mk_item("recipe","losa_vigueta",a))
+        items.append(mk_item("recipe","apuntalam",a))
+    elif op=="cubierta":
+        a=_f(pa.get("area"),60); pies=_f(pa.get("pies"),12)
+        lid="lamina_g26_8" if pies==8 else "lamina_g26_12"
+        util=0.78*(pies*0.3048-0.15)
+        hojas=math.ceil(a/util*1.03)
+        row("Láminas (solape incl.)",f"{hojas} piezas de {pies:.0f}'")
+        row("Tornillos",f"{math.ceil(a*4)} u")
+        items.append(mk_item("supply",lid,hojas))
+        items.append(mk_item("supply","tornillo_lamina",math.ceil(a*4)))
+        items.append(mk_item("recipe","costanera",a))
+        items.append(mk_item("recipe","cubierta_mo",a))
+        cm=_f(pa.get("cumalate"),0)
+        if cm>0: items.append(mk_item("supply","cumalate",math.ceil(cm/3)))
+    elif op=="pintura":
+        a=_f(pa.get("area"),100); manos=_f(pa.get("manos"),2)
+        gal=math.ceil(a*manos/40.0)
+        pid="pintura_latex" if pa.get("tipo","latex")=="latex" else "pintura_ext"
+        row("Galones (40 m²/gal/mano)",f"{gal} gal")
+        items.append(mk_item("supply",pid,gal))
+        items.append(mk_item("recipe","pintura_mo",a*manos,desc=f"Aplicación de pintura ({manos:.0f} manos)"))
+    elif op=="ceramica":
+        a=_f(pa.get("area"),40); mc=_f(pa.get("m2caja"),1.5); dp=_f(pa.get("desp"),7)/100
+        cajas=math.ceil(a*(1+dp)/mc); sacos=math.ceil(a/4); gr=math.ceil(a*0.3)
+        row("Cajas",f"{cajas}"); row("Pega 20 kg",f"{sacos} sacos"); row("Boquilla",f"{gr} kg")
+        items.append(mk_item("supply","ceramica_piso",cajas))
+        items.append(mk_item("supply","pega_ceramica",sacos))
+        items.append(mk_item("supply","grout",gr))
+        items.append(mk_item("recipe","ceramica_mo",a))
+    elif op=="excavacion":
+        v=_f(pa.get("largo"),10)*_f(pa.get("ancho"),0.8)*_f(pa.get("prof"),0.6)
+        esp=_f(pa.get("esponj"),1.25); viajes=math.ceil(v*esp/6)
+        row("Volumen",f"{v:.2f} m³"); row("Material suelto",f"{v*esp:.2f} m³")
+        row("Viajes de acarreo (6 m³)",f"{viajes}")
+        items.append(mk_item("recipe","exc_maquina" if pa.get("maquina")=="si" else "exc_manual",v))
+        if viajes>0: items.append(mk_item("supply","viaje_acarreo",viajes))
+    elif op=="zapata":
+        n=_f(pa.get("n"),8); b=_f(pa.get("b"),0.8); l=_f(pa.get("l"),0.8); h=_f(pa.get("h"),0.25)
+        v=n*b*l*h; kg=v*60; fm=n*2*(b+l)*h
+        row("Concreto",f"{v:.2f} m³"); row("Acero (60 kg/m³)",f"{kg:.0f} kg"); row("Formaleta",f"{fm:.1f} m²")
+        items+=[mk_item("recipe","concreto210",v,desc="Concreto en zapatas"),
+                mk_item("recipe","acero_hab",kg,desc="Acero en zapatas"),
+                mk_item("recipe","formaleta",fm,desc="Formaleta de zapatas"),
+                mk_item("recipe","exc_manual",v*1.3,desc="Excavación para zapatas")]
+    elif op=="columna":
+        n=_f(pa.get("n"),8); lado=_f(pa.get("lado"),0.15); alto=_f(pa.get("alto"),3)
+        v=n*lado*lado*alto; kg=v*160; fm=n*4*lado*alto
+        row("Concreto",f"{v:.2f} m³"); row("Acero (160 kg/m³)",f"{kg:.0f} kg"); row("Formaleta",f"{fm:.1f} m²")
+        items+=[mk_item("recipe","concreto210",v,desc="Concreto en columnas"),
+                mk_item("recipe","acero_hab",kg,desc="Acero en columnas"),
+                mk_item("recipe","formaleta",fm,desc="Formaleta de columnas")]
+    elif op=="viga":
+        n=_f(pa.get("n"),4); b=_f(pa.get("b"),0.15); h=_f(pa.get("h"),0.2); L=_f(pa.get("largo"),6)
+        v=n*b*h*L; kg=v*140; fm=n*(2*h+b)*L
+        row("Concreto",f"{v:.2f} m³"); row("Acero (140 kg/m³)",f"{kg:.0f} kg"); row("Formaleta",f"{fm:.1f} m²")
+        items+=[mk_item("recipe","concreto210",v,desc="Concreto en vigas/soleras"),
+                mk_item("recipe","acero_hab",kg,desc="Acero en vigas/soleras"),
+                mk_item("recipe","formaleta",fm,desc="Formaleta de vigas/soleras")]
+    elif op=="electrico":
+        n=_f(pa.get("n"),12)
+        row("Salidas completas",f"{n:.0f} puntos")
+        items.append(mk_item("recipe","elect_sal",n))
+    elif op=="sanitario":
+        nd=_f(pa.get("desague"),5); na=_f(pa.get("agua"),6)
+        items.append(mk_item("recipe","sanit_punto",nd))
+        items.append(mk_item("recipe","agua_punto",na))
+        row("Descargas",f"{nd:.0f}"); row("Agua potable",f"{na:.0f}")
+    elif op=="unidades":
+        v=_f(pa.get("valor"),1); de=pa.get("de","vara"); a=pa.get("a","m")
+        if de not in UNITS or a not in UNITS:
+            row("Error","Unidad no reconocida.")
+        else:
+            cd,fd=UNITS[de]; ca,fa=UNITS[a]
+            if cd!=ca: row("Error","Categorías distintas (longitud/área/volumen/masa/capacidad).")
+            else: row("Resultado",f"{v} {de} = {v*fd/fa:.6f} {a}")
+    return {"rows":rows,"items":items}
+
+# ----------------------------------------------------------------------
+# Generadores de proyectos
+# ----------------------------------------------------------------------
+GEN_OPS=[
+ {"op":"vivienda","nombre":"Vivienda completa (estimación paramétrica)",
+  "params":[{"k":"ancho","l":"Ancho (m)","t":"num","d":6},
+            {"k":"largo","l":"Largo (m)","t":"num","d":8},
+            {"k":"alto","l":"Altura de muros (m)","t":"num","d":2.8},
+            {"k":"bloque","l":"Bloque exterior (cm)","t":"sel","opts":["15","10"],"d":"15"},
+            {"k":"techo","l":"Techo","t":"sel","opts":["lamina","vigueta"],"d":"lamina"},
+            {"k":"hab","l":"Habitaciones","t":"num","d":2},
+            {"k":"banos","l":"Baños","t":"num","d":1},
+            {"k":"puertas","l":"Puertas interiores","t":"num","d":3},
+            {"k":"ceramica","l":"Piso cerámico","t":"sel","opts":["si","no"],"d":"si"}]},
+ {"op":"perimetral","nombre":"Muro perimetral de bloque",
+  "params":[{"k":"largo","l":"Longitud (m)","t":"num","d":30},
+            {"k":"alto","l":"Altura (m)","t":"num","d":2.4},
+            {"k":"sep","l":"Columnas cada (m)","t":"num","d":3},
+            {"k":"repello","l":"Repello (caras)","t":"sel","opts":["0","1","2"],"d":"0"},
+            {"k":"puas","l":"3 hilos de alambre de púas","t":"sel","opts":["no","si"],"d":"no"}]},
+ {"op":"losa","nombre":"Losa de vigueta y bovedilla",
+  "params":[{"k":"area","l":"Área (m²)","t":"num","d":50},
+            {"k":"cielo","l":"Cielo raso Plycem","t":"sel","opts":["no","si"],"d":"no"}]},
+ {"op":"piso","nombre":"Piso / firme de concreto",
+  "params":[{"k":"area","l":"Área (m²)","t":"num","d":50},
+            {"k":"esp","l":"Espesor (m)","t":"num","d":0.10},
+            {"k":"malla","l":"Malla electrosoldada","t":"sel","opts":["no","si"],"d":"si"},
+            {"k":"ceramica","l":"Cerámica encima","t":"sel","opts":["no","si"],"d":"no"}]},
+ {"op":"techo","nombre":"Cubierta de lámina c/ estructura de madera",
+  "params":[{"k":"area","l":"Área de techo (m²)","t":"num","d":60},
+            {"k":"pies","l":"Lámina (pies)","t":"sel","opts":["8","12"],"d":"12"},
+            {"k":"cumalate","l":"Cumalate (m)","t":"num","d":8}]},
+ {"op":"bano","nombre":"Remodelación de baño",
+  "params":[{"k":"piso","l":"Área de piso (m²)","t":"num","d":4},
+            {"k":"pared","l":"Área de pared a enchapar (m²)","t":"num","d":12},
+            {"k":"puntos","l":"Puntos hidrosanitarios","t":"num","d":4}]},
+]
+
+def _ch(nombre,items): return {"id":uid(),"nombre":nombre,"items":items}
+
+def run_gen(op,pa):
+    chs=[]
+    if op=="vivienda":
+        A=_f(pa.get("ancho"),6); L=_f(pa.get("largo"),8); H=_f(pa.get("alto"),2.8)
+        area=A*L; per=2*(A+L); hab=_f(pa.get("hab"),2); banos=_f(pa.get("banos"),1)
+        npu=_f(pa.get("puertas"),3); bl=pa.get("bloque","15"); techo=pa.get("techo","lamina")
+        nz=math.ceil(per/3)+2
+        vz=nz*0.8*0.8*0.25
+        vc=per*0.20*0.25
+        ncol=nz; vcol=ncol*0.15*0.15*H
+        vs=per*0.15*0.20
+        vanos=(npu+1)*0.8*2.1 + area*0.12
+        aext=max(0.0,per*H-vanos*0.7)
+        aint=max(0.0,(A+L)*0.9*H-vanos*0.3)
+        amu=aext+aint
+        chs.append(_ch("1. Preliminares",[
+            mk_item("recipe","limpieza",area*1.2),
+            mk_item("recipe","trazo",area)]))
+        exc=vz*1.3+per*0.3*0.4
+        chs.append(_ch("2. Movimiento de tierras",[
+            mk_item("recipe","exc_manual",exc),
+            mk_item("recipe","relleno",area*0.10),
+            mk_item("supply","viaje_acarreo",math.ceil(exc*1.25/6))]))
+        chs.append(_ch("3. Cimentación",[
+            mk_item("recipe","concreto210",vz,desc="Concreto en zapatas"),
+            mk_item("recipe","acero_hab",vz*60,desc="Acero en zapatas"),
+            mk_item("recipe","formaleta",nz*4*0.8*0.25,desc="Formaleta de zapatas"),
+            mk_item("recipe","concreto210",vc,desc="Cimiento corrido"),
+            mk_item("recipe","acero_hab",vc*40,desc="Acero en cimiento corrido")]))
+        chs.append(_ch("4. Estructura",[
+            mk_item("recipe","concreto210",vcol,desc="Columnas de amarre 15x15"),
+            mk_item("recipe","acero_hab",vcol*160,desc="Acero en columnas"),
+            mk_item("recipe","formaleta",ncol*4*0.15*H,desc="Formaleta de columnas"),
+            mk_item("recipe","concreto210",vs,desc="Viga solera 15x20"),
+            mk_item("recipe","acero_hab",vs*140,desc="Acero en solera"),
+            mk_item("recipe","formaleta",per*(2*0.20+0.15),desc="Formaleta de solera")]))
+        chs.append(_ch("5. Mampostería",[
+            mk_item("recipe","mamp15" if bl=="15" else "mamp10",aext,desc="Muros exteriores"),
+            mk_item("recipe","mamp10",aint,desc="Muros interiores (bloque 10)")]))
+        if techo=="vigueta":
+            chs.append(_ch("6. Losa",[
+                mk_item("recipe","losa_vigueta",area*1.05),
+                mk_item("recipe","apuntalam",area*1.05)]))
+        else:
+            at=area*1.25
+            r=run_calc("cubierta",{"area":at,"pies":"12","cumalate":A/3})
+            chs.append(_ch("6. Cubierta",[mk_item("recipe","estruct_mad",at)]+r["items"]))
+        ac=[]
+        ac.append(mk_item("recipe","repello",amu*2,desc="Repello interior y exterior"))
+        ac.append(mk_item("recipe","pintura_full",amu*2))
+        if pa.get("ceramica","si")=="si":
+            ac.append(mk_item("recipe","ceramica_full",area))
+        else:
+            ac.append(mk_item("recipe","piso_concreto",area))
+        ac.append(mk_item("recipe","puerta_inst",npu+1))
+        ac.append(mk_item("recipe","ventana_inst",round(area*0.12,1)))
+        chs.append(_ch("7. Acabados",ac))
+        sal=12+hab*4+banos*3
+        chs.append(_ch("8. Instalaciones eléctricas",[
+            mk_item("recipe","elect_sal",sal),
+            mk_item("supply","interruptor",math.ceil(hab+banos+3)),
+            mk_item("supply","centro_carga",1),
+            mk_item("supply","breaker_1x20",4),
+            mk_item("supply","foco_led",math.ceil(hab+banos+4)),
+            mk_item("supply","electrodo",1)]))
+        hd=[mk_item("recipe","zanja",12),
+            mk_item("recipe","sanit_punto",banos*4+3),
+            mk_item("recipe","agua_punto",banos*3+3),
+            mk_item("supply","pvc_san4",2),
+            mk_item("supply","registro",2),
+            mk_item("supply","inodoro",banos),
+            mk_item("supply","lavamanos",banos),
+            mk_item("supply","llave_lav",banos),
+            mk_item("supply","mezcl_ducha",banos),
+            mk_item("supply","lavatrastos",1),
+            mk_item("supply","tanque_1100",1),
+            mk_item("supply","llave_paso",banos+2)]
+        chs.append(_ch("9. Hidrosanitario",hd))
+        resumen=f"Vivienda {area:.0f} m² — {len(sum([c['items'] for c in chs],[]))} ítems"
+    elif op=="perimetral":
+        Lg=_f(pa.get("largo"),30); H=_f(pa.get("alto"),2.4); sep=max(0.5,_f(pa.get("sep"),3))
+        n=math.ceil(Lg/sep)+1; amu=Lg*H
+        vc=Lg*0.20*0.30; vcol=n*0.15*0.15*H; vs=Lg*0.15*0.15
+        it=[mk_item("recipe","exc_manual",Lg*0.3*0.4,desc="Zanja para cimiento"),
+            mk_item("recipe","concreto210",vc,desc="Cimiento corrido 20x30"),
+            mk_item("recipe","acero_hab",vc*40,desc="Acero en cimiento"),
+            mk_item("recipe","concreto210",vcol,desc=f"Columnas 15x15 ({n:.0f} u)"),
+            mk_item("recipe","acero_hab",vcol*160,desc="Acero en columnas"),
+            mk_item("recipe","formaleta",n*4*0.15*H,desc="Formaleta de columnas"),
+            mk_item("recipe","concreto210",vs,desc="Solera superior"),
+            mk_item("recipe","acero_hab",vs*120,desc="Acero en solera"),
+            mk_item("recipe","mamp15",amu)]
+        k=int(_f(pa.get("repello"),0))
+        if k>0: it.append(mk_item("recipe","repello",amu*k))
+        if pa.get("puas")=="si":
+            it.append(mk_item("supply","alambre_puas",math.ceil(Lg*3)))
+        chs=[_ch("Muro perimetral",it)]
+        resumen=f"Muro {Lg:.0f} m × {H:.1f} m"
+    elif op=="losa":
+        a=_f(pa.get("area"),50)
+        it=[mk_item("recipe","losa_vigueta",a),mk_item("recipe","apuntalam",a)]
+        if pa.get("cielo")=="si": it.append(mk_item("recipe","cielo_plycem",a))
+        chs=[_ch("Losa",it)]; resumen=f"Losa {a:.0f} m²"
+    elif op=="piso":
+        a=_f(pa.get("area"),50); e=_f(pa.get("esp"),0.10); f=e/0.10
+        it=[mk_item("supply","cem_gris_425",math.ceil(a*0.82*f)),
+            mk_item("supply","arena",round(a*0.055*f,2)),
+            mk_item("supply","grava_34",round(a*0.070*f,2)),
+            mk_item("supply","plastico_negro",math.ceil(a*1.05)),
+            mk_item("recipe","piso_mo",a)]
+        if pa.get("malla")=="si": it.append(mk_item("supply","malla_electro",round(a*1.05,1)))
+        if pa.get("ceramica")=="si": it.append(mk_item("recipe","ceramica_full",a))
+        chs=[_ch("Piso",it)]; resumen=f"Piso {a:.0f} m², e={e*100:.0f} cm"
+    elif op=="techo":
+        a=_f(pa.get("area"),60)
+        r=run_calc("cubierta",{"area":a,"pies":pa.get("pies","12"),"cumalate":_f(pa.get("cumalate"),8)})
+        chs=[_ch("Cubierta",[mk_item("recipe","estruct_mad",a)]+r["items"])]
+        resumen=f"Techo {a:.0f} m²"
+    elif op=="bano":
+        ap=_f(pa.get("piso"),4); aw=_f(pa.get("pared"),12); n=_f(pa.get("puntos"),4)
+        chs=[_ch("Baño",[
+            mk_item("recipe","ceramica_full",ap,desc="Cerámica de piso"),
+            mk_item("recipe","ceramica_full",aw,desc="Cerámica de pared"),
+            mk_item("recipe","sanit_punto",math.ceil(n/2)),
+            mk_item("recipe","agua_punto",math.ceil(n/2)),
+            mk_item("supply","inodoro",1),mk_item("supply","lavamanos",1),
+            mk_item("supply","llave_lav",1),mk_item("supply","mezcl_ducha",1),
+            mk_item("recipe","puerta_inst",1)])]
+        resumen=f"Baño {ap:.0f} m²"
     else:
-        h.append('<div class="alerta">Sin hallazgos pendientes. Inicie una búsqueda o pegue una cotización de su ferretería.</div>')
-    h.append(barra("REGISTRO DEL SISTEMA"))
-    h.append('<pre style="background:#000;color:#0F0;padding:8px;border:2px inset">'+esc("\n".join(list(LOGS)[:35]))+"</pre>")
-    return page("RED","".join(h),refresh=4 if jobs_activos() else None,activo="/red")
+        return {"chapters":[],"resumen":"Operación desconocida"}
+    return {"chapters":chs,"resumen":resumen}
 
-def pg_cotizacion(qs, sug=None, no=None):
-    h=[barra("PARSER DE COTIZACIONES — PEGUE TEXTO DE SU PROVEEDOR")]
-    h.append("""<div class="small">Pegue una cotización de WhatsApp, correo o página web. El sistema detecta precios (L, Lps, HNL, $) y sugiere el insumo correspondiente por coincidencia de texto. Usted confirma antes de aplicar. Precios en $ se convierten al FX vigente.</div>""")
-    h.append(f"""<form method="POST" action="/cotizacion"><p>
-<textarea name="texto" rows="9" cols="100" placeholder="Ejemplo:
-Cemento gris 42.5kg bolsa .... L 252.00
-Bloque de 15 unidad L 19.50
-Varilla 3/8 G60 6m  L 138.00
-Lamina aluzinc 12 pies L 428"></textarea></p>
-<p><button>► ANALIZAR COTIZACIÓN</button></p></form>""")
-    if sug is not None:
-        h.append(barra(f"RESULTADO — {len(sug)} PRECIOS DETECTADOS"))
-        if sug:
-            items=items_all()
-            opts="".join(f'<option value="{k}">{esc(it["nombre"])}</option>' for k,it in sorted(items.items(),key=lambda x:x[1]["nombre"]))
-            h.append('<form method="POST" action="/cotizacion_aplicar"><table width="100%"><tr><th>✓</th><th>LÍNEA ORIGINAL</th><th class="num">PRECIO L</th><th>INSUMO SUGERIDO</th><th>CONF.</th></tr>')
-            for i,x in enumerate(sug):
-                sel=opts.replace(f'value="{x["key"]}"',f'value="{x["key"]}" selected') if x["key"] else opts
-                chk="checked" if x["score"]>=0.6 else ""
-                h.append(f"""<tr><td><input type="checkbox" name="usar_{i}" {chk}></td>
-<td class="small">{esc(x['linea'])}{' <span class="badge">USD→HNL</span>' if x['moneda']=='USD' else ''}</td>
-<td class="num"><input type="number" step="any" name="precio_{i}" value="{x['precio']:.2f}" size="9"></td>
-<td><select name="key_{i}">{sel}</select></td><td>{x['score']*100:.0f}%</td></tr>""")
-            h.append(f'</table><input type="hidden" name="n" value="{len(sug)}"><p><button>▓ APLICAR SELECCIONADOS COMO PRECIOS COTIZADOS</button></p></form>')
-        if no:
-            h.append('<div class="small"><b>Líneas sin precio detectado:</b><br>'+esc(" · ".join(no[:15]))+"</div>")
-    return page("COTIZACIONES","".join(h),activo="/cotizacion")
-
-def pg_ajustes(qs):
-    s=settings_get()
-    h=[barra("AJUSTES DEL SISTEMA")]
-    h.append('<form method="POST" action="/ajustes">')
-    h.append(f"""<fieldset><legend>GENERAL</legend><table>
-<tr><td>Ciudad de la obra</td><td><select name="ciudad">{''.join(f'<option'+(' selected' if c==s['ciudad'] else '')+f'>{c}</option>' for c in CIUDADES)}</select></td></tr>
-<tr><td>Moneda principal</td><td><select name="moneda"><option{' selected' if s['moneda']=='HNL' else ''}>HNL</option><option{' selected' if s['moneda']=='USD' else ''}>USD</option></select></td></tr>
-</table></fieldset>""")
-    h.append(f"""<fieldset><legend>ECONOMÍA</legend><table>
-<tr><td>Inflación anual de materiales (%) — envejecimiento de referencias</td><td><input type="number" step="any" name="infl" value="{s['infl']}"></td></tr>
-<tr><td>Administración (%)</td><td><input type="number" step="any" name="adm" value="{s['adm']}"></td></tr>
-<tr><td>Imprevistos (%)</td><td><input type="number" step="any" name="imp" value="{s['imp']}"></td></tr>
-<tr><td>Utilidad (%)</td><td><input type="number" step="any" name="uti" value="{s['uti']}"></td></tr>
-<tr><td>ISV activado</td><td><input type="checkbox" name="isv_on" {'checked' if s['isv_on'] else ''}></td></tr>
-<tr><td>ISV (%)</td><td><input type="number" step="any" name="isv" value="{s['isv']}"></td></tr>
-<tr><td>FX manual L/USD (0 = usar red)</td><td><input type="number" step="any" name="fx_manual" value="{s['fx_manual']}"></td></tr>
-</table></fieldset>""")
-    h.append('<fieldset><legend>DESPERDICIOS (%)</legend><table><tr>')
-    for k,v in s["ws"].items():
-        h.append(f'<td>{k}<br><input type="number" step="any" name="ws_{k}" value="{v}" size="6"></td>')
-    h.append("</tr></table></fieldset>")
-    h.append(f"""<fieldset><legend>AUTOMÁTICOS</legend>
-<input type="checkbox" name="equipo_auto" {'checked' if s['equipo_auto'] else ''}> Alquiler de equipo automático (mezcladora 5 m³/día · vibrador · andamios)<br>
-<input type="checkbox" name="amarre_auto" {'checked' if s['amarre_auto'] else ''}> Alambre de amarre automático (2.5% del peso del acero)
-</fieldset>""")
-    h.append(f"""<fieldset><legend>RED — FUENTES</legend>
-Dominios de ferreterías con tienda en línea (uno por línea):<br>
-<textarea name="dominios" rows="4" cols="60">{esc(s['dominios'])}</textarea><br>
-Palabras clave de búsqueda (una por línea):<br>
-<textarea name="keywords" rows="6" cols="60">{esc(s['keywords'])}</textarea>
-</fieldset>""")
-    h.append('<fieldset><legend>RENDIMIENTOS (JORNALES POR UNIDAD)</legend><table><tr><th>TRABAJO</th><th>UNIDAD</th>')
-    mos=sorted({m for r in REND.values() for m in r})
-    for m in mos: h.append(f"<th>{esc(CATD[m]['nombre'].split(' (')[0])}</th>")
-    h.append("</tr>")
-    unidades={"muro":"m²","repello":"m²","concreto":"m³","acero":"kg","formaleta":"m²",
-      "excav_suelto":"m³","excav_duro":"m³","relleno":"m³","ceramica":"m²","pintura":"m²(2 manos)",
-      "cubierta":"m²","cielo":"m²","elec":"punto","san":"punto","artefacto":"pieza",
-      "puerta":"unidad","ventana":"m²","malla":"m²","imperm":"m²"}
-    for k,r in REND.items():
-        rr=rend_get(k)
-        h.append(f'<tr><td>{k}</td><td>{unidades.get(k,"")}</td>')
-        for m in mos:
-            v=rr.get(m,0.0)
-            h.append(f'<td><input type="number" step="any" name="rend__{k}__{m}" value="{v:.5f}" size="8" style="width:76px"></td>')
-        h.append("</tr>")
-    h.append("</table></fieldset>")
-    h.append('<p><button>▓ GUARDAR AJUSTES</button></form> ')
-    h.append('<form style="display:inline" method="POST" action="/ajustes_reset" onsubmit="return confirm(\'¿Restablecer valores de fábrica?\')"><button>RESTABLECER FÁBRICA</button></form></p>')
-    return page("AJUSTES","".join(h),activo="/ajustes")
-
-def pg_proyectos(qs):
-    h=[barra("PROYECTOS")]
-    rows=db_q("SELECT * FROM projects ORDER BY id DESC")
-    activo=meta_get("activo")
-    h.append('<table width="100%"><tr><th></th><th>ID</th><th>NOMBRE</th><th>CIUDAD</th><th>TIPO</th><th class="num">ÁREA m²</th><th class="num">ELEM.</th><th>MODIFICADO</th><th class="num">TOTAL APROX.</th><th>ACCIONES</th></tr>')
-    for r in rows:
-        p=dict(r); p["elementos"]=json.loads(p["data"] or "[]")
-        ag=aggregate(p)
-        mark="►" if str(r["id"])==str(activo) else ""
-        h.append(f"""<tr><td><b>{mark}</b></td><td>{r['id']}</td><td><b>{esc(r['nombre'])}</b></td>
-<td>{esc(r['ciudad'])}</td><td>{esc(r['tipo'])}</td><td class="num">{fq(N(r['area']))}</td>
-<td class="num">{len(p['elementos'])}</td><td class="small">{esc(r['modif'])}</td>
-<td class="num">{fmtL(ag['total'])}</td>
-<td><form style="display:inline" method="POST" action="/proyecto_abrir"><input type="hidden" name="id" value="{r['id']}"><button>ABRIR</button></form>
-<form style="display:inline" method="POST" action="/proyecto_editar"><input type="hidden" name="id" value="{r['id']}">
-<input name="nombre" value="{esc(r['nombre'])}" size="24">
-<input name="area" value="{r['area']}" size="6" type="number" step="any">
-<select name="ciudad">{''.join(f'<option'+(' selected' if c==r['ciudad'] else '')+f'>{c}</option>' for c in CIUDADES)}</select>
-<button>OK</button></form>
-<form style="display:inline" method="POST" action="/proyecto_duplicar"><input type="hidden" name="id" value="{r['id']}"><button>DUP</button></form>
-<a class="btn" href="/export_proyecto.json?pid={r['id']}">JSON</a>
-<form style="display:inline" method="POST" action="/proyecto_borrar" onsubmit="return confirm('¿Borrar proyecto definitivamente?')"><input type="hidden" name="id" value="{r['id']}"><button>DEL</button></form></td></tr>""")
-    h.append("</table>")
-    h.append(barra("NUEVO PROYECTO"))
-    tipos="".join(f"<option>{t}</option>" for t in ["Vivienda","Comercial","Infraestructura","Remodelación","Muro perimetral","Otro"])
-    h.append(f"""<form method="POST" action="/proyecto_nuevo"><table><tr>
-<td>Nombre</td><td><input name="nombre" size="36" value="OBRA NUEVA"></td>
-<td>Ciudad</td><td><select name="ciudad">{''.join(f'<option>{c}</option>' for c in CIUDADES)}</select></td>
-<td>Tipo</td><td><select name="tipo">{tipos}</select></td>
-<td>Área m²</td><td><input name="area" type="number" step="any" value="0" size="8"></td>
-<td><button>+ CREAR</button></td></tr></table></form>""")
-    h.append(barra("IMPORTAR PROYECTO (JSON)"))
-    h.append("""<form method="POST" action="/proyecto_import"><textarea name="json" rows="6" cols="100" placeholder='Pegue aquí el contenido de un archivo .json exportado'></textarea><p><button>► IMPORTAR</button></p></form>""")
-    return page("PROYECTOS","".join(h),activo="/proyectos")
-
-def pg_reporte(qs):
-    pid=qs.get("pid"); p=proj_get(pid) or proj_activo()
-    if not p: return page("REPORTE",'<div class="err">Sin proyecto.</div>')
-    ag=aggregate(p); s=ag["s"]; fx=ag["fx"]; met=ag["met"]
-    h=[f"""<div class="noprint"><a class="btn" href="/">← VOLVER</a>
-<button onclick="window.print()">▓ IMPRIMIR / GUARDAR PDF</button></div>""")
-    h.append(f"""<h1>PRESUPUESTO DE OBRA — {esc(p['nombre'])}</h1>
-<table width="100%"><tr><td>CIUDAD: {esc(p['ciudad'])}</td><td>TIPO: {esc(p['tipo'])}</td>
-<td>ÁREA: {fq(N(p['area']))} m²</td><td>FECHA: {datetime.now().strftime('%d/%m/%Y')}</td>
-<td>FX: L {fx:.4f}/USD<br><span class="small">{esc(ag['fx_src'])}</span></td></tr></table>""")
-    h.append(barra("I. RESUMEN DE CUANTIFICACIÓN"))
-    h.append(f"""<table width="100%"><tr><th>CONCEPTO</th><th class="num">CANTIDAD</th><th>CONCEPTO</th><th class="num">CANTIDAD</th></tr>
-<tr><td>Concreto</td><td class="num">{fq(met['concreto'])} m³</td><td>Acero de refuerzo</td><td class="num">{fq(met['acero_kg'])} kg ({met['acero_qq']:,.2f} qq)</td></tr>
-<tr><td>Mortero</td><td class="num">{fq(met['mortero'])} m³</td><td>Varillas 6 m</td><td class="num">{met['varillas']} u</td></tr>
-<tr><td>Cemento</td><td class="num">{fq(met['cemento'])} bolsas 42.5 kg</td><td>Mampostería</td><td class="num">{fq(met['muro'])} m² ({fq(met['bloque'])} bloques)</td></tr>
-<tr><td>Excavación</td><td class="num">{fq(met['excav'])} m³</td><td>Piso</td><td class="num">{fq(met['piso'])} m²</td></tr>
-<tr><td>Cubierta</td><td class="num">{fq(met['cubierta'])} m²</td><td>Pintura</td><td class="num">{fq(met['pintura'])} m²</td></tr></table>""")
-    def tabla(lineas_,titulo,sub):
-        o=[barra(titulo),'<table width="100%"><tr><th>#</th><th>INSUMO</th><th>UND</th><th class="num">CANT.</th><th class="num">P.U. (L)</th><th class="num">TOTAL (L)</th><th>FUENTE</th></tr>']
-        for i,x in enumerate(lineas_,1):
-            o.append(f'<tr><td>{i}</td><td>{esc(x["nombre"])}{(" — "+esc(x["nota"])) if x["nota"] else ""}</td><td>{esc(x["u"])}</td><td class="num">{fq(x["compra"])}</td><td class="num">{x["pu"]:,.2f}</td><td class="num">{x["total"]:,.2f}</td><td class="small">{esc(x["clase"])} · {esc(x["fecha"])}</td></tr>')
-        o.append(f'<tr class="subrow"><td colspan="5">SUBTOTAL {titulo}</td><td class="num">{sub:,.2f}</td><td></td></tr></table>')
-        return "".join(o)
-    h.append(tabla(ag["mat"],"II. MATERIALES",ag["sub_m"]))
-    h.append(tabla(ag["mo"],"III. MANO DE OBRA",ag["sub_mo"]))
-    h.append(tabla(ag["eq"],"IV. EQUIPO",ag["sub_eq"]))
-    h.append(barra("V. RESUMEN ECONÓMICO"))
-    h.append(f"""<table width="70%">
-<tr><td>Costo directo</td><td class="num">{fmtL(ag['directo'])}</td></tr>
-<tr><td>Administración {s['adm']:g}%</td><td class="num">{fmtL(ag['A'])}</td></tr>
-<tr><td>Imprevistos {s['imp']:g}%</td><td class="num">{fmtL(ag['I'])}</td></tr>
-<tr><td>Utilidad {s['uti']:g}%</td><td class="num">{fmtL(ag['U'])}</td></tr>
-<tr><td>ISV {s['isv']:g}%{' (no aplicado)' if not s['isv_on'] else ''}</td><td class="num">{fmtL(ag['isv'])}</td></tr>
-<tr class="totalrow"><td>TOTAL L</td><td class="num">{fmtL(ag['total'])}</td></tr>
-<tr class="totalrow"><td>TOTAL USD</td><td class="num">{fmtU(ag['total'],fx)}</td></tr>
-<tr><td>Costo por m²</td><td class="num">{fmtL(ag['m2']) if ag['area']>0 else '—'}</td></tr></table>""")
-    # desglose por categoría
-    por={}
-    for x in ag["mat"]: por[x["cat"]]=por.get(x["cat"],0)+x["total"]
-    h.append(barra("VI. DISTRIBUCIÓN DEL COSTO DE MATERIALES"))
-    h.append('<table width="60%"><tr><th>CATEGORÍA</th><th class="num">MONTO L</th><th class="num">%</th></tr>')
-    for c in CATS:
-        if c in por and ag["sub_m"]>0:
-            h.append(f'<tr><td>{c}</td><td class="num">{fmtL(por[c])}</td><td class="num">{por[c]/ag["sub_m"]*100:.1f}%</td></tr>')
-    h.append("</table>")
-    h.append(barra("CONDICIONES"))
-    h.append("""<div class="small">1) Precios de referencia sujetos a verificación con proveedor; validez sugerida de la oferta: 15 días.
-2) No incluye: permisos municipales, licencias ambientales, diseño, supervisión externa, acometidas, ni imprevistos de subsuelo salvo lo indicado.
-3) Cantidades redondeadas a unidades comerciales de compra en Honduras (bolsa 42.5 kg, varilla 6 m, quintal = 100 lb, lámina, galón).
-4) Mano de obra por jornales con rendimientos típicos de la región; ajuste a su cuadrilla real.
-5) Documento generado localmente; no constituye diseño estructural. Consulte a un profesional colegiado (CICH).</div>""")
-    h.append("""<br><table width="100%"><tr><td style="height:60px">ELABORÓ: ______________________</td>
-<td>REVISÓ: ______________________</td><td>FECHA: ____________</td></tr></table>""")
-    h.append(f'<div class="small">GENERADO POR {APP} v{VERSION} · {now_iso()} · HONDURAS C.A.</div>')
-    return page("REPORTE","".join(h),activo="/reporte")
-
-def pg_ayuda(qs):
-    h=[barra("MANUAL DEL OPERADOR")]
-    h.append(f"""<fieldset><legend>CONVERTIR A EJECUTABLE (.EXE)</legend><pre>
-1. Instale Python 3.9 o superior (marque "Add to PATH").
-2. En la carpeta del script, ejecute:
-
-   python -m pip install pyinstaller
-   pyinstaller --onefile --name QTO_HN qto_hn.py
-
-   Variante sin ventana de consola:
-   pyinstaller --onefile --noconsole --name QTO_HN qto_hn.py
-
-3. El ejecutable queda en: dist\\QTO_HN.exe
-4. Al ejecutarlo se abre su navegador en http://127.0.0.1:{PUERTO}
-5. La base de datos (qto_hn_datos.db) se crea junto al .exe.
-   Respalde su obra copiando ese archivo.
-6. Si el antivirus marca el --onefile (falso positivo común de PyInstaller),
-   use: pyinstaller --onedir --name QTO_HN qto_hn.py
-7. No requiere administrador ni abre puertos hacia Internet:
-   el servidor escucha SOLO en 127.0.0.1.</pre></fieldset>""")
-    h.append("""<fieldset><legend>FLUJO DE TRABAJO</legend><pre>
-PROYECTO → agregue elementos (muros, zapatas, losas...) con sus dimensiones.
-CATÁLOGO → verifique/fije precios reales de su ferretería.
-RED      → actualice USD/HNL y sondee tiendas en línea; adopte hallazgos.
-COTIZACIONES → pegue la cotización de WhatsApp/correo y aplique precios.
-AJUSTES  → desperdicios, rendimientos, AIU, ISV, inflación.
-REPORTE  → imprima o guarde PDF (Ctrl+P). Exporte CSV para Excel.</pre></fieldset>""")
-    h.append(barra("FÓRMULAS DEL MOTOR (TRANSPARENCIA TOTAL)"))
-    h.append("""<table width="100%">
-<tr><th>ENSAMBLAJE</th><th>FÓRMULA</th></tr>
-<tr><td>Bloque 40×20 cm</td><td>12.5 u/m² × (1+desperdicio). Mortero pega ≈ 0.02 m³/m² para espesor 15 cm, proporcional al espesor.</td></tr>
-<tr><td>Castillos</td><td>n = ⌈largo/separación⌉+1 · V = n·b·h·alto · acero = n·barras·(alto+0.60 m de anclaje) · estribos @sep con gancho 0.15 m</td></tr>
-<tr><td>Solera</td><td>V = largo·espesor·0.20 · 4 barras + 10% traslapes · estribos alambrón @0.25 m</td></tr>
-<tr><td>Zapata</td><td>Parrilla: n=⌈lado/sep⌉+1 barras por dirección, longitud = lado−0.10 (recubrimiento). Excavación = A·B·(h+0.05)</td></tr>
-<tr><td>Concreto por m³</td><td>1:2:3→9 bolsas+0.52 arena+0.66 grava · 1:2:4→8+0.55+0.68 · 1:3:5→6.5+0.60+0.75 · 1:3:6→5+0.65+0.80 (bolsa 42.5 kg)</td></tr>
-<tr><td>Mortero por m³</td><td>1:4→8.5 bolsas+1.10 arena · 1:5→7+1.15 · 1:6→6+1.20</td></tr>
-<tr><td>Repello</td><td>V = área·espesor·1.25 (pérdidas) · afinado: 2 kg cemento/m²</td></tr>
-<tr><td>Acero</td><td>kg/m: 3/8"=0.560 · 1/2"=0.994 · 5/8"=1.552 · 3/4"=2.235 · 1"=3.973. Compra = ⌈metros/6⌉ varillas. Amarre = 2.5% del peso.</td></tr>
-<tr><td>Losa</td><td>V = A·e · malla ×1.10 (traslape) o parrilla ⌈L/sep⌉+1 en ambas direcciones · formaleta = A + perímetro·e</td></tr>
-<tr><td>Cubierta</td><td>Área inclinada = planta·√(1+pend²) · lámina útil 2.55 m² (0.80×3.66 menos solapes) · 6 tornillos/m² · costanera 2×3: 1.64 pt/m lineal</td></tr>
-<tr><td>Piso</td><td>Cerámica ×(1+desp.), redondeo a cajas · pega 4.5 m²/bolsa 20 kg · lechada 0.5 kg/m² · contrapiso 5 cm 1:3:6</td></tr>
-<tr><td>Pintura</td><td>gal = área·manos/35 · sellador área/40 · thinner 15% (aceite)</td></tr>
-<tr><td>Excavación</td><td>Suelto 1.6 m³/jornal · duro 1.0 m³/jornal · botada: esponjamiento 1.25, volquete 6 m³</td></tr>
-<tr><td>Formaleta</td><td>Madera 4–5 pt/m² de contacto + clavos 0.10–0.12 kg/m²</td></tr>
-<tr><td>Equipo auto</td><td>Mezcladora ⌈(concreto+mortero)/5⌉ días · vibrador si &gt;3 m³ · andamio ⌈muro/40⌉ cuerpos·día</td></tr>
-</table>""")
-    h.append(barra("UNIDADES HONDUREÑAS"))
-    h.append(f"""<table><tr><th>UNIDAD</th><th>EQUIVALENCIA</th></tr>
-<tr><td>1 vara</td><td>{VARA} m (1 m = {1/VARA:.4f} varas)</td></tr>
-<tr><td>1 quintal (qq)</td><td>100 lb = {KG_QQ} kg — el acero se cotiza por qq</td></tr>
-<tr><td>1 bolsa de cemento</td><td>{BOLSA} kg</td></tr>
-<tr><td>1 galón</td><td>{GAL} L</td></tr>
-<tr><td>1 pie tablar (pt)</td><td>144 in³ = {PT*1000:.3f} L de volumen — madera</td></tr>
-<tr><td>ISV</td><td>Impuesto Sobre Ventas: 15% general</td></tr></table>""")
-    h.append(barra("FUENTES DE RED Y LÍMITES"))
-    h.append("""<div class="small">· Tipo de cambio: portal BCH (mejor esfuerzo) + open.er-api.com + currency-api (jsDelivr) + FloatRates. Si todas fallan, use FX manual.<br>
-· Ferreterías: se prueban API pública de WooCommerce, JSON-LD y HTML en los dominios que usted configure. Muchos comercios hondureños no publican precios en línea: para esos casos use COTIZACIONES (pegar texto) — es la vía más confiable.<br>
-· Los precios de referencia internos se envejecen con la inflación anual configurada hasta que usted los reemplace con precios cotizados. Nada se presenta como precio verificado sin serlo: cada línea muestra su FUENTE y FECHA.<br>
-· Sin telemetría. Sin cuentas. Todo se guarda en su máquina.</div>""")
-    h.append(barra("PROBLEMAS COMUNES"))
-    h.append("""<div class="small">· Puerto ocupado: el sistema prueba 8420–8439 automáticamente; si ya hay una instancia, abre la existente.<br>
-· Firewall de Windows: permita Python/QTO_HN en redes privadas (solo escucha local).<br>
-· Sin Internet: todo el motor funciona offline; la RED muestra SIN CONEXIÓN y usa el último FX conocido.<br>
-· Respaldo/migración: copie qto_hn_datos.db a otra máquina junto al .exe.</div>""")
-    return page("AYUDA","".join(h),activo="/ayuda")
-
-# ---------------------------------------------------------------------------
-#  EXPORTACIONES
-# ---------------------------------------------------------------------------
-def csv_response(nombre, filas):
+# ----------------------------------------------------------------------
+# Exportaciones: CSV, reporte HTML, respaldo
+# ----------------------------------------------------------------------
+def csv_presup(p,res):
     buf=io.StringIO(); w=csv.writer(buf,delimiter=";")
-    for f in filas: w.writerow(f)
-    data=buf.getvalue().encode("utf-8-sig")
-    return ("file","text/csv; charset=utf-8",data,nombre)
+    w.writerow(["Capitulo","Descripcion","Unidad","Cantidad","Desp%","CostoDirecto","AIU","P.Unitario","Total"])
+    for ch in p.get("chapters",[]):
+        for it in ch.get("items",[]):
+            r=res["items"][it["id"]]
+            w.writerow([ch["nombre"],it["desc"],it["unidad"],it["cantidad"],it.get("desp",0),
+                        f"{r['cd']:.2f}",f"{r['aiu']:.2f}",f"{r['pu']:.2f}",f"{r['tot']:.2f}"])
+    w.writerow([]); w.writerow(["","","","","","","","SUBTOTAL",f"{res['agg']['sub']:.2f}"])
+    w.writerow(["","","","","","","","ISV",f"{res['isv']:.2f}"])
+    w.writerow(["","","","","","","","TOTAL",f"{res['grand']:.2f}"])
+    return "\ufeff"+buf.getvalue()
 
-def export_bom():
-    p=proj_activo()
-    if not p: return ("redirect","/")
-    ag=aggregate(p)
-    filas=[["CATEGORIA","INSUMO","UNIDAD","CANT.NETA","CANT.COMPRA","P.UNIT L","TOTAL L","FUENTE","FECHA","NOTA"]]
-    for grupo,tag in ((ag["mat"],"MATERIAL"),(ag["mo"],"MANO DE OBRA"),(ag["eq"],"EQUIPO")):
-        for x in grupo:
-            filas.append([x["cat"],x["nombre"],x["u"],f'{x["neto"]:.3f}',f'{x["compra"]:.3f}',
-                          f'{x["pu"]:.2f}',f'{x["total"]:.2f}',x["fuente"],x["fecha"],x["nota"]])
-    filas.append([]); filas.append(["","TOTAL",f'{ag["total"]:.2f}'])
-    return csv_response(f"QTOHN_BOM_{p['id']}_{hoy()}.csv",filas)
+def csv_compras(res):
+    buf=io.StringIO(); w=csv.writer(buf,delimiter=";")
+    w.writerow(["Insumo","Unidad","Cantidad tecnica","Presentacion","Cantidad a comprar","Precio","Importe"])
+    for r in res["compras"]:
+        w.writerow([r["nombre"],r["unidad"],r["cant"],r["compra"],r["qc"],
+                    f"{r['precio']:.2f}",f"{r['importe']:.2f}"])
+    return "\ufeff"+buf.getvalue()
 
-def export_presupuesto():
-    p=proj_activo()
-    if not p: return ("redirect","/")
-    ag=aggregate(p); s=ag["s"]
-    filas=[["PRESUPUESTO",p["nombre"]],["CIUDAD",p["ciudad"]],["FECHA",hoy()],
-           ["FX L/USD",f'{ag["fx"]:.4f}'],[]]
-    filas.append(["SECCION","DESCRIPCION","UND","CANT","P.U. L","TOTAL L"])
-    for grupo,tag in ((ag["mat"],"MATERIALES"),(ag["mo"],"MANO DE OBRA"),(ag["eq"],"EQUIPO")):
-        filas.append([tag])
-        for x in grupo:
-            filas.append(["",x["nombre"],x["u"],f'{x["compra"]:.2f}',f'{x["pu"]:.2f}',f'{x["total"]:.2f}'])
-        sub=ag["sub_m"] if tag=="MATERIALES" else ag["sub_mo"] if tag=="MANO DE OBRA" else ag["sub_eq"]
-        filas.append(["","SUBTOTAL "+tag,"","","",f"{sub:.2f}"]); filas.append([])
-    filas+= [["","COSTO DIRECTO","","","",f'{ag["directo"]:.2f}'],
-             ["",f'Administración {s["adm"]:g}%',"","","",f'{ag["A"]:.2f}'],
-             ["",f'Imprevistos {s["imp"]:g}%',"","","",f'{ag["I"]:.2f}'],
-             ["",f'Utilidad {s["uti"]:g}%',"","","",f'{ag["U"]:.2f}'],
-             ["",f'ISV {s["isv"]:g}%'+("" if s["isv_on"] else " (off)"),"","","",f'{ag["isv"]:.2f}'],
-             ["","TOTAL L","","","",f'{ag["total"]:.2f}'],
-             ["","TOTAL USD","","","",f'{ag["total"]/ag["fx"]:.2f}'],
-             ["","COSTO/m2 L","","","",f'{ag["m2"]:.2f}' if ag["area"]>0 else "—"]]
-    return csv_response(f"QTOHN_PRESUPUESTO_{p['id']}_{hoy()}.csv",filas)
+def esc(s):
+    return (str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+            .replace('"',"&quot;"))
 
-def export_json(qs):
-    p=proj_get(qs.get("pid")) or proj_activo()
-    if not p: return ("redirect","/proyectos")
-    obj={"app":"QTO_HN","version":VERSION,"exportado":now_iso(),
-         "proyecto":{"nombre":p["nombre"],"ciudad":p["ciudad"],"area":p["area"],"tipo":p["tipo"]},
-         "elementos":p["elementos"]}
-    data=json.dumps(obj,ensure_ascii=False,indent=1).encode("utf-8")
-    return ("file","application/json",data,f"QTOHN_PROYECTO_{p['id']}.json")
+def L(v): return f"L {v:,.2f}"
 
-# ---------------------------------------------------------------------------
-#  SERVIDOR HTTP LOCAL
-# ---------------------------------------------------------------------------
-def F(form,k,d=""): return form.get(k,[d])[0]
+def report_html(p):
+    res=compute_project(p); s=SETTINGS
+    aiu=p.get("aiu") or s["aiu"]
+    h=[]
+    h.append("<!doctype html><html lang=es><head><meta charset=utf-8>")
+    h.append(f"<title>Presupuesto — {esc(p.get('nombre',''))}</title></head><body>")
+    h.append(f"<h1>{esc(p.get('nombre','Proyecto'))}</h1>")
+    h.append(f"<p>Cliente: {esc(p.get('cliente','—'))} · Ubicación: {esc(p.get('ubicacion','—'))} "
+             f"· Fecha: {esc(p.get('fecha',TODAY()))} · Área: {p.get('area',0)} m²</p>")
+    h.append(f"<p>Generado: {NOW_ISO()} · {APP_NAME} v{VERSION} · Moneda: HNL (L) · "
+             f"TC referencia: {s['fx']['valor']:.4f} HNL/USD ({esc(s['fx']['fuente'])})</p><hr>")
+    h.append("<h2>Resumen por capítulo</h2><table border=1 cellpadding=4>")
+    h.append("<tr><th>Capítulo</th><th>Total (L)</th><th>%</th></tr>")
+    g=res["grand"] or 1
+    for c in res["chapters"]:
+        h.append(f"<tr><td>{esc(c['nombre'])}</td><td align=right>{c['total']:,.2f}</td>"
+                 f"<td align=right>{c['total']/g*100:.1f}%</td></tr>")
+    a=res["agg"]
+    h.append(f"<tr><td><b>Subtotal</b></td><td align=right><b>{a['sub']:,.2f}</b></td><td></td></tr>")
+    if res["isv"]>0:
+        h.append(f"<tr><td>ISV ({s['isv_tasa']:.0f}%)</td><td align=right>{res['isv']:,.2f}</td><td></td></tr>")
+    h.append(f"<tr><td><b>TOTAL</b></td><td align=right><b>{res['grand']:,.2f}</b></td><td></td></tr></table>")
+    if res["per_m2"]: h.append(f"<p>Costo por m²: <b>{L(res['per_m2'])}</b></p>")
+    h.append(f"<p>Desglose: Materiales {L(a['mat'])} · Mano de obra {L(a['mo'])} · "
+             f"Equipo {L(a['eq'])} · Herramientas {L(a['her'])} · "
+             f"AIU ({res['aiu_pct']:.1f}%) {L(a['aiu'])}</p>")
+    h.append("<h2>Detalle y APU</h2>")
+    for ch in p.get("chapters",[]):
+        h.append(f"<h3>{esc(ch['nombre'])}</h3><table border=1 cellpadding=4>")
+        h.append("<tr><th>Descripción</th><th>Un</th><th>Cant</th><th>P.U. (L)</th><th>Total (L)</th></tr>")
+        for it in ch.get("items",[]):
+            r=res["items"][it["id"]]
+            h.append(f"<tr><td>{esc(it['desc'])}</td><td>{esc(it['unidad'])}</td>"
+                     f"<td align=right>{it['cantidad']}</td><td align=right>{r['pu']:,.2f}</td>"
+                     f"<td align=right>{r['tot']:,.2f}</td></tr>")
+            det=["<details><summary>APU</summary><table border=1 cellpadding=3>"]
+            det.append("<tr><th>Insumo</th><th>Cant/un</th><th>Cant c/desp</th><th>Precio</th><th>Importe/un</th></tr>")
+            for mid,c,q,price,imp in r["mdet"]:
+                det.append(f"<tr><td>{esc(CAT_BY_ID.get(mid,{}).get('nombre',mid))}</td>"
+                           f"<td>{c}</td><td>{q:.3f}</td><td align=right>{price:,.2f}</td>"
+                           f"<td align=right>{imp:,.2f}</td></tr>")
+            for rid,n,rate,cost in r["ldet"]:
+                det.append(f"<tr><td>MO: {esc(CAT_BY_ID.get(rid,{}).get('nombre',rid))} ×{n} "
+                           f"(rend. {(it.get('apu') or {}).get('rend',0)}/día, factor {s['prestaciones']:.2f})</td>"
+                           f"<td></td><td></td><td align=right>{rate:,.2f}</td>"
+                           f"<td align=right>{cost:,.2f}</td></tr>")
+            for eid,c,price,imp in r["edet"]:
+                det.append(f"<tr><td>EQ: {esc(CAT_BY_ID.get(eid,{}).get('nombre',eid))}</td>"
+                           f"<td>{c}</td><td></td><td align=right>{price:,.2f}</td>"
+                           f"<td align=right>{imp:,.2f}</td></tr>")
+            det.append(f"<tr><td>Herramientas ({s['herramientas']:.0f}% MO)</td><td></td><td></td>"
+                       f"<td></td><td align=right>{r['her']:,.2f}</td></tr>")
+            det.append(f"<tr><td><b>Costo directo</b></td><td></td><td></td><td></td>"
+                       f"<td align=right><b>{r['cd']:,.2f}</b></td></tr>")
+            det.append(f"<tr><td>AIU {res['aiu_pct']:.1f}%</td><td></td><td></td><td></td>"
+                       f"<td align=right>{r['aiu']:,.2f}</td></tr></table></details>")
+            h.append(f"<tr><td colspan=5>{''.join(det)}</td></tr>")
+        h.append("</table>")
+    h.append("<h2>Lista de compras (redondeada a presentación)</h2><table border=1 cellpadding=4>")
+    h.append("<tr><th>Insumo</th><th>Cant. técnica</th><th>Comprar</th><th>Presentación</th><th>Precio</th><th>Importe</th></tr>")
+    for r in res["compras"]:
+        h.append(f"<tr><td>{esc(r['nombre'])}</td><td align=right>{r['cant']} {esc(r['unidad'])}</td>"
+                 f"<td align=right><b>{r['qc']}</b></td><td>{esc(r['compra'])}</td>"
+                 f"<td align=right>{r['precio']:,.2f}</td><td align=right>{r['importe']:,.2f}</td></tr>")
+    h.append("</table>")
+    h.append("<h2>Insumos críticos (80% del costo de materiales)</h2><ol>")
+    for r in res["pareto"]:
+        h.append(f"<li>{esc(r['nombre'])}: {L(r['importe'])}</li>")
+    h.append("</ol>")
+    modo=p.get("isv_modo",s["isv_modo"])
+    nota={"incluido":"Los precios unitarios se consideran con ISV incluido.",
+          "agregar":f"Se agrega ISV del {s['isv_tasa']:.0f}% al subtotal.",
+          "ninguno":"No se aplica ISV en este presupuesto."}.get(modo,"")
+    h.append("<h2>Condiciones</h2><ul>")
+    h.append(f"<li>{nota}</li>")
+    h.append(f"<li>AIU aplicado: A {aiu.get('a',0)}% · I {aiu.get('i',0)}% · U {aiu.get('u',0)}%.</li>")
+    h.append(f"<li>Mano de obra con factor de prestaciones {s['prestaciones']:.2f} y herramientas {s['herramientas']:.0f}% de MO.</li>")
+    h.append("<li>Precios referenciales sujetos a cotización formal del proveedor; verifique antes de contratar.</li>")
+    h.append("</ul><hr><p>_______________________<br>Elaborado por</p>")
+    h.append("<p><button onclick='window.print()'>Imprimir / Guardar PDF</button></p>")
+    h.append("</body></html>")
+    return "".join(h)
+
+def make_backup():
+    global LAST_BACKUP
+    name=f"respaldo_QTO_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    path=os.path.join(DATA_DIR,name)
+    with zipfile.ZipFile(path,"w",zipfile.ZIP_DEFLATED) as z:
+        for fn in ("settings.json","price_overrides.json","price_history.json"):
+            fp=os.path.join(DATA_DIR,fn)
+            if os.path.exists(fp): z.write(fp,fn)
+        pdir=paths()["projects"]
+        for fn in os.listdir(pdir):
+            if fn.endswith(".json"): z.write(os.path.join(pdir,fn),"projects/"+fn)
+    LAST_BACKUP=path
+    return name
+
+def restore_backup(raw):
+    z=zipfile.ZipFile(io.BytesIO(raw))
+    for n in z.namelist():
+        if ".." in n or n.startswith("/") or n.startswith("\\"): continue
+        if n in ("settings.json","price_overrides.json","price_history.json") or \
+           (n.startswith("projects/") and n.endswith(".json")):
+            dest=os.path.join(DATA_DIR,n.replace("/",os.sep))
+            os.makedirs(os.path.dirname(dest),exist_ok=True)
+            with open(dest,"wb") as f: f.write(z.read(n))
+    load_state()
+
+# ----------------------------------------------------------------------
+# Servidor HTTP local
+# ----------------------------------------------------------------------
+SHUTDOWN_EVENT=threading.Event()
 
 class Handler(BaseHTTPRequestHandler):
-    protocol_version="HTTP/1.1"
-    def version_string(self): return f"QTO-HN/{VERSION}"
-    def log_message(self,fmt,*a): pass
+    server_version=f"QTOHN/{VERSION}"
+    def log_message(self,*a): pass
 
-    def _send(self,code,ctype,body,extra=None):
+    def _send(self,code,body,ctype="application/json; charset=utf-8",extra=None):
         if isinstance(body,str): body=body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type",ctype)
         self.send_header("Content-Length",str(len(body)))
         self.send_header("Cache-Control","no-store")
-        self.send_header("X-Content-Type-Options","nosniff")
-        for k,v in (extra or {}).items(): self.send_header(k,v)
+        if extra:
+            for k,v in extra.items(): self.send_header(k,v)
         self.end_headers()
         try: self.wfile.write(body)
         except Exception: pass
 
-    def _ok_host(self):
-        if self.client_address[0] not in ("127.0.0.1","::1"): return False
-        host=self.headers.get("Host","")
-        if not host: return True
-        return host.split(":")[0] in ("127.0.0.1","localhost")
+    def _json(self,obj,code=200):
+        self._send(code,json.dumps(obj,ensure_ascii=False,default=str))
 
-    def _redirect(self,loc):
-        self.send_response(303); self.send_header("Location",loc)
-        self.send_header("Content-Length","0"); self.end_headers()
+    def _body(self):
+        n=int(self.headers.get("Content-Length",0) or 0)
+        if n>8_000_000: raise ValueError("cuerpo demasiado grande")
+        return self.rfile.read(n) if n else b""
+
+    def _ok_host(self):
+        host=(self.headers.get("Host") or "").split(":")[0].lower()
+        return host in ("127.0.0.1","localhost","[::1]","::1")
 
     def do_GET(self):
-        if not self._ok_host(): self._send(403,"text/plain","ACCESO DENEGADO"); return
-        u=urllib.parse.urlparse(self.path); path=u.path
-        qs={k:v[0] for k,v in urllib.parse.parse_qs(u.query).items()}
+        if not self._ok_host(): return self._send(403,"host no permitido","text/plain; charset=utf-8")
+        u=urllib.parse.urlparse(self.path); q=urllib.parse.parse_qs(u.query); path=u.path
         try:
-            if path=="/ping":
-                self._send(200,"application/json",json.dumps({"app":"QTO_HN","v":VERSION})); return
-            if path=="/favicon.ico": self._send(204,"text/plain",b""); return
-            rutas={"/":pg_inicio,"/catalogo":pg_catalogo,"/red":pg_red,
-                    "/cotizacion":pg_cotizacion,"/ajustes":pg_ajustes,
-                    "/proyectos":pg_proyectos,"/reporte":pg_reporte,
-                    "/ayuda":pg_ayuda,"/elemento_form":pg_elemento_form}
-            if path in rutas:
-                self._send(200,"text/html; charset=utf-8",rutas[path](qs)); return
-            if path=="/export_bom.csv": r=export_bom()
-            elif path=="/export_presupuesto.csv": r=export_presupuesto()
-            elif path=="/export_proyecto.json": r=export_json(qs)
-            else:
-                self._send(404,"text/html; charset=utf-8",page("404",'<div class="err">ERROR 404 — RUTA NO EXISTE</div><a href="/">VOLVER</a>')); return
-            if r[0]=="redirect": self._redirect(r[1]); return
-            _,ctype,data,nombre=r
-            self._send(200,ctype,data,{"Content-Disposition":f'attachment; filename="{nombre}"'})
-        except Exception:
-            tb=traceback.format_exc(); log(tb,"ERROR")
-            self._send(500,"text/html; charset=utf-8",
-                page("ERROR",'<div class="err">ERROR INTERNO 500</div><pre>'+esc(tb)+"</pre>"))
+            if path=="/": return self._send(200,PAGE,"text/html; charset=utf-8")
+            if path=="/favicon.ico": return self._send(204,b"","image/x-icon")
+            if path=="/api/ping": return self._json({"app":APP_ID,"version":VERSION})
+            if path=="/api/bootstrap":
+                return self._json({"settings":SETTINGS,"catalog":catalog_view(),
+                    "recipes":[{"id":r["id"],"desc":r["desc"],"unidad":r["unidad"]} for r in RECIPES.values()],
+                    "calc_ops":CALC_OPS,"gen_ops":GEN_OPS,"version":VERSION,
+                    "data_dir":DATA_DIR,"base_date":BASE_DATE.isoformat()})
+            if path=="/api/projects":
+                out=[]
+                for fn in os.listdir(paths()["projects"]):
+                    if fn.endswith(".json"):
+                        fp=os.path.join(paths()["projects"],fn)
+                        d=load_json(fp,{})
+                        out.append({"id":d.get("id",fn[:-5]),"nombre":d.get("nombre",fn),
+                                    "fecha":d.get("fecha",""),"mtime":os.path.getmtime(fp)})
+                out.sort(key=lambda x:-x["mtime"])
+                return self._json(out)
+            if path=="/api/projects/get":
+                pid=re.sub(r"[^\w-]","",q.get("id",[""])[0])
+                d=load_json(os.path.join(paths()["projects"],pid+".json"),None)
+                return self._json(d) if d else self._json({"error":"no existe"},404)
+            if path=="/api/net/job":
+                j=JOBS.get(q.get("id",[""])[0])
+                return self._json(j or {"error":"job no existe"})
+            if path=="/api/net/history":
+                iid=q.get("id",[""])[0]
+                return self._json([h for h in HISTORY if h["insumo"]==iid][-10:])
+            if path=="/api/backup":
+                return self._json({"ok":True,"file":make_backup()})
+            if path=="/report":
+                pid=re.sub(r"[^\w-]","",q.get("id",[""])[0])
+                d=load_json(os.path.join(paths()["projects"],pid+".json"),None)
+                if not d: return self._send(404,"Proyecto no guardado.","text/plain; charset=utf-8")
+                return self._send(200,report_html(d),"text/html; charset=utf-8")
+            if path=="/download":
+                kind=q.get("kind",[""])[0]; pid=re.sub(r"[^\w-]","",q.get("id",[""])[0])
+                if kind=="backup":
+                    if not LAST_BACKUP or not os.path.exists(LAST_BACKUP): make_backup()
+                    with open(LAST_BACKUP,"rb") as f: data=f.read()
+                    return self._send(200,data,"application/zip",
+                        {"Content-Disposition":f'attachment; filename="{os.path.basename(LAST_BACKUP)}"'})
+                d=load_json(os.path.join(paths()["projects"],pid+".json"),None)
+                if not d: return self._send(404,"Primero guarde el proyecto.","text/plain; charset=utf-8")
+                if kind=="json":
+                    return self._send(200,json.dumps(d,ensure_ascii=False,indent=1),
+                        "application/json",{"Content-Disposition":f'attachment; filename="proyecto_{pid}.json"'})
+                res=compute_project(d)
+                if kind=="csv_presup": txt,name=csv_presup(d,res),f"presupuesto_{pid}.csv"
+                elif kind=="csv_compras": txt,name=csv_compras(res),f"compras_{pid}.csv"
+                else: return self._send(400,"tipo inválido","text/plain; charset=utf-8")
+                return self._send(200,txt.encode("utf-8"),"text/csv; charset=utf-8",
+                                  {"Content-Disposition":f'attachment; filename="{name}"'})
+            return self._send(404,"no encontrado","text/plain; charset=utf-8")
+        except Exception as ex:
+            cprint("GET error:",traceback.format_exc())
+            return self._json({"error":str(ex)},500)
 
     def do_POST(self):
-        if not self._ok_host(): self._send(403,"text/plain","ACCESO DENEGADO"); return
+        if not self._ok_host(): return self._send(403,"host no permitido","text/plain; charset=utf-8")
+        origin=self.headers.get("Origin")
+        if origin and "127.0.0.1" not in origin and "localhost" not in origin:
+            return self._send(403,"origen no permitido","text/plain; charset=utf-8")
+        u=urllib.parse.urlparse(self.path); path=u.path
         try:
-            ln=int(self.headers.get("Content-Length","0"))
-            body=self.rfile.read(ln).decode("utf-8","replace") if ln else ""
-            form=urllib.parse.parse_qs(body,keep_blank_values=True)
-            path=urllib.parse.urlparse(self.path).path
-            red="/"
-            if path=="/elemento_guardar":
-                r=guardar_elemento(form); red=r[1]
-            elif path=="/elemento_borrar":
-                p=proj_activo()
-                if p:
-                    p["elementos"]=[e for e in p["elementos"] if e["id"]!=F(form,"eid")]
-                    proj_save(p); red="/?msg=Elemento+eliminado"
-            elif path=="/elemento_duplicar":
-                p=proj_activo()
-                if p:
-                    el=next((e for e in p["elementos"] if e["id"]==F(form,"eid")),None)
-                    if el:
-                        c=json.loads(json.dumps(el)); c["id"]=uuid.uuid4().hex[:8]
-                        c["nombre"]+=" (copia)"; p["elementos"].append(c); proj_save(p)
-                red="/?msg=Elemento+duplicado"
-            elif path=="/precio_override":
-                k=F(form,"key"); pr=N(F(form,"precio"),0)
-                if k and pr>0:
-                    db_exec("""INSERT INTO override(key,precio,fuente,url,nota,ts) VALUES(?,?,?,?,?,?)
-                               ON CONFLICT(key) DO UPDATE SET precio=?,fuente=?,ts=?""",
-                            (k,pr,F(form,"fuente","COTIZACIÓN MANUAL"),"",F(form,"nota",""),now_iso(),
-                             pr,F(form,"fuente","COTIZACIÓN MANUAL"),now_iso()))
-                    log(f"Precio fijado: {k} = L {pr:.2f}")
-                red="/catalogo"
-            elif path=="/precio_reset":
-                db_exec("DELETE FROM override WHERE key=?", (F(form,"key"),)); red="/catalogo"
-            elif path=="/snapshot_precios":
-                for k in items_all():
-                    ep=eff_price(k)
-                    if ep["clase"]!="COTIZADO":
-                        db_exec("""INSERT INTO override(key,precio,fuente,url,nota,ts) VALUES(?,?,?,?,?,?)
-                                   ON CONFLICT(key) DO UPDATE SET precio=?,fuente=?,ts=?""",
-                                (k,ep["precio"],"CONGELADO (REF+INF)","","",now_iso(),
-                                 ep["precio"],"CONGELADO (REF+INF)",now_iso()))
-                log("Todos los precios vigentes congelados como cotizados"); red="/catalogo"
-            elif path=="/catalogo_add":
-                nom=F(form,"nombre").strip()
-                if nom:
-                    key="usr_"+re.sub(r"[^a-z0-9]+","_",strip_acc(nom.lower()))[:24]+"_"+uuid.uuid4().hex[:4]
-                    db_exec("INSERT INTO custom_items(key,nombre,cat,unidad,precio,ts) VALUES(?,?,?,?,?,?)",
-                            (key,nom,F(form,"cat","VARIOS"),F(form,"unidad","unidad"),N(F(form,"precio"),1),now_iso()))
-                red="/catalogo"
-            elif path=="/catalogo_del":
-                k=F(form,"key")
-                db_exec("DELETE FROM custom_items WHERE key=?",(k,))
-                db_exec("DELETE FROM override WHERE key=?",(k,)); red="/catalogo"
-            elif path=="/red/fx":
-                jid=job_new("TIPO DE CAMBIO USD/HNL")
-                threading.Thread(target=run_fx,args=(jid,),daemon=True).start(); red="/red"
-            elif path=="/red/buscar":
-                jid=job_new("BÚSQUEDA DE PRECIOS")
-                threading.Thread(target=run_buscar,args=(jid,),daemon=True).start(); red="/red"
-            elif path=="/red/adoptar":
-                fid=F(form,"id"); k=F(form,"key"); pr=N(F(form,"precio"),0)
-                f=db_q("SELECT * FROM findings WHERE id=?",(fid,))
-                if f and k and pr>0:
-                    db_exec("""INSERT INTO override(key,precio,fuente,url,nota,ts) VALUES(?,?,?,?,?,?)
-                               ON CONFLICT(key) DO UPDATE SET precio=?,fuente=?,url=?,ts=?""",
-                            (k,pr,f[0]["dominio"],f[0]["url"],f[0]["titulo"][:120],now_iso(),
-                             pr,f[0]["dominio"],f[0]["url"],now_iso()))
-                    db_exec("UPDATE findings SET estado='adoptado' WHERE id=?",(fid,))
-                    log(f"Hallazgo adoptado: {k} = L {pr:.2f} ({f[0]['dominio']})")
-                red="/red"
-            elif path=="/red/descartar":
-                db_exec("UPDATE findings SET estado='descartado' WHERE id=?",(F(form,"id"),)); red="/red"
-            elif path=="/red/limpiar":
-                db_exec("UPDATE findings SET estado='descartado' WHERE estado='pendiente'"); red="/red"
-            elif path=="/cotizacion":
-                sug,no=parse_cotizacion(F(form,"texto",""))
-                self._send(200,"text/html; charset=utf-8",pg_cotizacion({},sug,no)); return
-            elif path=="/cotizacion_aplicar":
-                n=int(N(F(form,"n"),0)); aplicados=0
-                for i in range(n):
-                    if F(form,f"usar_{i}","") not in ("on","1"): continue
-                    k=F(form,f"key_{i}"); pr=N(F(form,f"precio_{i}"),0)
-                    if k and pr>0:
-                        db_exec("""INSERT INTO override(key,precio,fuente,url,nota,ts) VALUES(?,?,?,?,?,?)
-                                   ON CONFLICT(key) DO UPDATE SET precio=?,fuente=?,ts=?""",
-                                (k,pr,"COTIZACIÓN PEGADA","","",now_iso(),pr,"COTIZACIÓN PEGADA",now_iso()))
-                        aplicados+=1
-                log(f"Cotización aplicada: {aplicados} precios"); red=f"/catalogo"
-            elif path=="/ajustes":
-                s=settings_get()
-                s["ciudad"]=F(form,"ciudad",s["ciudad"]); s["moneda"]=F(form,"moneda","HNL")
-                for k in ("infl","adm","imp","uti","isv","fx_manual"): s[k]=N(F(form,k),s[k])
-                s["isv_on"]="isv_on" in form; s["equipo_auto"]="equipo_auto" in form
-                s["amarre_auto"]="amarre_auto" in form
-                for k in s["ws"]: s["ws"][k]=N(F(form,"ws_"+k),s["ws"][k])
-                s["dominios"]=F(form,"dominios",s["dominios"]); s["keywords"]=F(form,"keywords",s["keywords"])
-                rend={}
-                for kk in REND:
-                    rend[kk]={}
-                    for m in REND[kk]:
-                        v=N(F(form,f"rend__{kk}__{m}"),REND[kk][m])
-                        rend[kk][m]=max(v,0.0)
-                s["rend"]=rend; settings_set(s); log("Ajustes guardados")
-                red="/ajustes"
-            elif path=="/ajustes_reset":
-                settings_set(json.loads(json.dumps(DEF_SET))); red="/ajustes"
-            elif path=="/proyecto_nuevo":
-                db_exec("INSERT INTO projects(nombre,ciudad,area,tipo,data,creado,modif) VALUES(?,?,?,?,?,?,?)",
-                        (F(form,"nombre","OBRA")[:120],F(form,"ciudad","Tegucigalpa"),
-                         N(F(form,"area"),0),F(form,"tipo","Vivienda"),"[]",now_iso(),now_iso()))
-                r=db_q("SELECT id FROM projects ORDER BY id DESC LIMIT 1")
-                meta_set("activo",r[0]["id"]); red="/"
-            elif path=="/proyecto_abrir":
-                meta_set("activo",F(form,"id")); red="/"
-            elif path=="/proyecto_editar":
-                pid=F(form,"id")
-                db_exec("UPDATE projects SET nombre=?,area=?,ciudad=?,modif=? WHERE id=?",
-                        (F(form,"nombre","OBRA")[:120],N(F(form,"area"),0),
-                         F(form,"ciudad","Tegucigalpa"),now_iso(),pid))
-                red="/proyectos"
-            elif path=="/proyecto_duplicar":
-                r=db_q("SELECT * FROM projects WHERE id=?",(F(form,"id"),))
-                if r:
-                    x=r[0]
-                    db_exec("INSERT INTO projects(nombre,ciudad,area,tipo,data,creado,modif) VALUES(?,?,?,?,?,?,?)",
-                            (x["nombre"]+" (copia)",x["ciudad"],x["area"],x["tipo"],x["data"],now_iso(),now_iso()))
-                red="/proyectos"
-            elif path=="/proyecto_borrar":
-                pid=F(form,"id"); db_exec("DELETE FROM projects WHERE id=?",(pid,))
-                if meta_get("activo")==pid: meta_set("activo","")
-                red="/proyectos"
-            elif path=="/proyecto_import":
-                try:
-                    j=json.loads(F(form,"json","{}"))
-                    elems=j.get("elementos",j if isinstance(j,list) else [])
-                    pr=j.get("proyecto",{})
-                    validos=[]
-                    for e in elems:
-                        if isinstance(e,dict) and e.get("tipo") in TIPOS:
-                            e["id"]=uuid.uuid4().hex[:8]
-                            e["params"]=norm_params(e["tipo"],e.get("params",{}))
-                            e["nombre"]=str(e.get("nombre","Elemento"))[:120]
-                            e["mult"]=max(N(e.get("mult",1),1),0)
-                            validos.append(e)
-                    db_exec("INSERT INTO projects(nombre,ciudad,area,tipo,data,creado,modif) VALUES(?,?,?,?,?,?,?)",
-                            (pr.get("nombre","IMPORTADO")[:120],pr.get("ciudad","Tegucigalpa"),
-                             N(pr.get("area"),0),pr.get("tipo","Vivienda"),
-                             json.dumps(validos,ensure_ascii=False),now_iso(),now_iso()))
-                    r=db_q("SELECT id FROM projects ORDER BY id DESC LIMIT 1")
-                    meta_set("activo",r[0]["id"])
-                    log(f"Proyecto importado: {len(validos)} elementos"); red="/"
-                except Exception as e:
-                    log(f"Importación falló: {e}","ERROR"); red="/proyectos"
-            elif path=="/apagar":
-                self._send(200,"text/html; charset=utf-8",
-                    page("APAGADO","<h1>■ SERVIDOR DETENIDO</h1><div class='alerta'>Sus datos quedaron guardados en disco. Puede cerrar esta ventana y la consola.</div>"))
-                threading.Thread(target=lambda:(time.sleep(0.4),SRV.shutdown()),daemon=True).start()
+            raw=self._body()
+            if path=="/api/restore":
+                restore_backup(raw); return self._json({"ok":True})
+            d=json.loads(raw.decode("utf-8")) if raw else {}
+            if path=="/api/projects/save":
+                p=d.get("project") or d
+                pid=re.sub(r"[^\w-]","",p.get("id") or uid()); p["id"]=pid
+                save_json(os.path.join(paths()["projects"],pid+".json"),p)
+                SETTINGS["last_project"]=pid; persist_settings()
+                return self._json({"ok":True,"id":pid})
+            if path=="/api/projects/delete":
+                pid=re.sub(r"[^\w-]","",d.get("id",""))
+                fp=os.path.join(paths()["projects"],pid+".json")
+                if os.path.exists(fp): os.remove(fp)
+                return self._json({"ok":True})
+            if path=="/api/compute":
+                return self._json(compute_project(d.get("project",d)))
+            if path=="/api/mkitem":
+                return self._json(mk_item(d.get("kind","supply"),d.get("key",""),
+                    d.get("cantidad",1),d.get("desc"),d.get("desp"),d.get("unidad"),d.get("precio")))
+            if path=="/api/calc/run":
+                return self._json(run_calc(d.get("op"),d.get("params",{})))
+            if path=="/api/gen/run":
+                return self._json(run_gen(d.get("op"),d.get("params",{})))
+            if path=="/api/settings":
+                SETTINGS.update(d.get("settings",{})); persist_settings()
+                return self._json({"ok":True,"settings":SETTINGS})
+            if path=="/api/net/prices":
+                ids=[i for i in d.get("ids",[]) if i in CAT_BY_ID]
+                return self._json(job_prices(ids))
+            if path=="/api/net/fx": return self._json(job_fx())
+            if path=="/api/net/infl": return self._json(job_infl())
+            if path=="/api/net/cancel":
+                j=JOBS.get(d.get("id"))
+                if j: j["cancel"]=True
+                return self._json({"ok":True})
+            if path=="/api/net/apply":
+                apply_price(d["insumo"],d["precio"],d.get("fuente","Manual"),
+                            d.get("url",""),d.get("evidencia",""))
+                return self._json({"ok":True,"catalog":catalog_view()})
+            if path=="/api/net/source":
+                iid=d.get("insumo")
+                if iid not in CAT_BY_ID: return self._json({"error":"insumo desconocido"},400)
+                ov=OVERRIDES.setdefault(iid,{})
+                ov["url"]=d.get("url",""); persist_prices()
+                return self._json({"ok":True})
+            if path=="/api/import":
+                items=import_csv_text(d.get("csv",""))
+                return self._json({"items":items,"n":len(items)})
+            if path=="/api/shutdown":
+                self._json({"ok":True}); SHUTDOWN_EVENT.set()
                 return
-            self._redirect(red)
-        except Exception:
-            tb=traceback.format_exc(); log(tb,"ERROR")
-            self._send(500,"text/html; charset=utf-8",
-                page("ERROR",'<div class="err">ERROR INTERNO 500</div><pre>'+esc(tb)+"</pre>"))
+            return self._json({"error":"ruta inválida"},404)
+        except Exception as ex:
+            cprint("POST error:",traceback.format_exc())
+            return self._json({"error":str(ex)},500)
 
-# ---------------------------------------------------------------------------
-#  ARRANQUE
-# ---------------------------------------------------------------------------
-class Server(ThreadingHTTPServer):
-    allow_reuse_address=True
-    daemon_threads=True
+def import_csv_text(txt):
+    txt=str(txt).lstrip("\ufeff")
+    lines=[l for l in txt.splitlines() if l.strip()]
+    if not lines: return []
+    delim=";" if lines[0].count(";")>=lines[0].count(",") else ","
+    rows=list(csv.reader(lines,delimiter=delim))
+    hdr=[norm(x).strip() for x in rows[0]]
+    def col(*names):
+        for n in names:
+            for i,h in enumerate(hdr):
+                if h==n: return i
+        for n in names:
+            for i,h in enumerate(hdr):
+                if n in h: return i
+        return None
+    ci_d=col("descripcion","concepto","detalle","item")
+    ci_u=col("unidad","un")
+    ci_c=col("cantidad","cant","qty")
+    ci_p=col("precio unitario","p.unitario","p.u","precio","pu","unitario","costo")
+    out=[]
+    start=1 if ci_d is not None else 0
+    for r in rows[start:]:
+        if not r: continue
+        desc=r[ci_d] if ci_d is not None and ci_d<len(r) else r[0]
+        u=r[ci_u] if ci_u is not None and ci_u<len(r) else "u"
+        cant=parse_num(r[ci_c]) if ci_c is not None and ci_c<len(r) else None
+        cant=cant if cant is not None else 1.0
+        precio=None
+        if ci_p is not None and ci_p<len(r):
+            precio=parse_num(str(r[ci_p]).replace("L","").replace("l",""))
+        out.append(mk_item("custom","",cant,desc=desc,unidad=u,precio=precio))
+    return out
 
-def instancia_existente():
-    for puerto in range(8420,8440):
+# ----------------------------------------------------------------------
+# Interfaz (HTML + JS, estilos nativos del navegador)
+# ----------------------------------------------------------------------
+PAGE = r'''<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QTO Honduras</title>
+</head>
+<body>
+<h1>QTO Honduras <small>— cuantificación, APU y presupuesto</small></h1>
+<p>
+ Proyecto: <select id="proj_sel" onchange="openProject(this.value)"></select>
+ <button onclick="newProject()">Nuevo</button>
+ <button onclick="saveProject(false)">Guardar</button>
+ <button onclick="dupProject()">Duplicar</button>
+ <button onclick="delProject()">Eliminar</button>
+ <span id="save_lbl"></span>
+ | Moneda: <select id="mon_sel" onchange="setMoneda(this.value)"><option value="HNL">Lempiras (L)</option><option value="USD">Dólares ($)</option></select>
+ <span id="fx_lbl"></span>
+ | <button onclick="undo()">Deshacer (Ctrl+Z)</button>
+</p>
+<p>
+ <button onclick="setTab('presup')" id="tb_presup"><b>Presupuesto</b></button>
+ <button onclick="setTab('precios')" id="tb_precios">Precios y red</button>
+ <button onclick="setTab('calc')" id="tb_calc">Calculadoras</button>
+ <button onclick="setTab('gen')" id="tb_gen">Generadores</button>
+ <button onclick="setTab('compras')" id="tb_compras">Lista de compras</button>
+ <button onclick="setTab('reportes')" id="tb_reportes">Reportes</button>
+ <button onclick="setTab('ajustes')" id="tb_ajustes">Ajustes</button>
+ <button onclick="setTab('ayuda')" id="tb_ayuda">Ayuda</button>
+</p>
+<hr>
+
+<div id="tab_presup">
+ <fieldset><legend>Datos del proyecto</legend>
+  Nombre <input id="m_nombre" size="30" onchange="updMeta('nombre',this.value)">
+  Cliente <input id="m_cliente" size="20" onchange="updMeta('cliente',this.value)">
+  Ubicación <input id="m_ubicacion" size="20" onchange="updMeta('ubicacion',this.value)">
+  Área m² <input id="m_area" type="number" step="0.01" size="6" onchange="updMeta('area',this.value)">
+  Fecha <input id="m_fecha" type="date" onchange="updMeta('fecha',this.value)">
+ </fieldset>
+ <fieldset><legend>Parámetros de costo</legend>
+  A% <input id="a_a" type="number" step="0.1" size="4" onchange="updAiu()">
+  I% <input id="a_i" type="number" step="0.1" size="4" onchange="updAiu()">
+  U% <input id="a_u" type="number" step="0.1" size="4" onchange="updAiu()">
+  ISV <select id="a_isv" onchange="updMeta('isv_modo',this.value)">
+   <option value="incluido">Incluido en precios</option>
+   <option value="agregar">Agregar al subtotal</option>
+   <option value="ninguno">No aplicar</option></select>
+  <span id="param_lbl"></span>
+ </fieldset>
+ <p>
+  Agregar:
+  <select id="add_kind" onchange="fillAddSel()">
+   <option value="recipe">Actividad con APU</option>
+   <option value="supply">Insumo directo</option>
+   <option value="custom">Ítem libre</option>
+  </select>
+  <select id="add_key"></select>
+  <span id="add_custom" hidden>
+   <input id="add_desc" placeholder="Descripción" size="25">
+   <input id="add_unidad" placeholder="Unidad" size="5">
+   <input id="add_precio" type="number" step="0.01" placeholder="P.U. directo" size="8">
+  </span>
+  Cantidad <input id="add_cant" type="number" step="0.01" value="1" size="6">
+  Capítulo <select id="add_ch"></select>
+  <button onclick="addItem()">Agregar ítem</button>
+  | <input id="new_ch_name" placeholder="Nuevo capítulo" size="15">
+  <button onclick="addChapter()">Crear capítulo</button>
+ </p>
+ <table border="1" cellpadding="4" id="items_table" width="100%"></table>
+ <h3>Totales</h3>
+ <div id="totbox"></div>
+ <div id="warns"></div>
+</div>
+
+<div id="tab_precios" hidden>
+ <fieldset><legend>Tipo de cambio e inflación</legend>
+  <span id="fx_info"></span>
+  <button onclick="refreshFx()">Actualizar TC en línea</button>
+  <button onclick="refreshInfl()">Actualizar inflación (Banco Mundial)</button>
+  <p>TC manual: <input id="fx_manual" type="number" step="0.0001" size="8">
+   <button onclick="setFxManual()">Fijar</button>
+   Inflación anual % manual: <input id="infl_manual" type="number" step="0.1" size="5">
+   <button onclick="setInflManual()">Fijar</button>
+   <label><input type="checkbox" id="ajustar_infl" onchange="SET.ajustar_inflacion=this.checked;saveSettings();compute()"> Ajustar precios base por inflación</label></p>
+ </fieldset>
+ <p>
+  Filtro <input id="pfilter" size="25" oninput="renderPrices()" placeholder="nombre, categoría, alias…">
+  <button onclick="startPrices(selectedIds())">Buscar en red (seleccionados)</button>
+  <button onclick="startPrices(CAT.map(c=>c.id))">Buscar TODO (lento)</button>
+  <button onclick="cancelJob()">Cancelar sondeo</button>
+  <span id="job_lbl"></span>
+ </p>
+ <table border="1" cellpadding="3" id="ptable" width="100%"></table>
+ <h3>Candidatos encontrados</h3>
+ <div id="cands"><p>Sin sondeo aún. Seleccione insumos y pulse «Buscar en red». Cada candidato muestra su evidencia y fuente; aplique solo los que considere válidos.</p></div>
+ <h3>Bitácora de red</h3>
+ <pre id="netlog"></pre>
+</div>
+
+<div id="tab_calc" hidden>
+ <p>Operación: <select id="calc_op" onchange="calcForm()"></select>
+  <button onclick="runCalc()">Calcular</button></p>
+ <div id="calc_form"></div>
+ <div id="calc_out"></div>
+</div>
+
+<div id="tab_gen" hidden>
+ <p>Tipo: <select id="gen_op" onchange="genForm()"></select>
+  <button onclick="runGen()">Generar vista previa</button></p>
+ <div id="gen_form"></div>
+ <div id="gen_out"></div>
+</div>
+
+<div id="tab_compras" hidden>
+ <p><button onclick="dl('csv_compras')">Exportar CSV de compras</button>
+ Consolidado de materiales con redondeo a presentación comercial (sacos, piezas, cajas, quintales…).</p>
+ <div id="compras_box"></div>
+</div>
+
+<div id="tab_reportes" hidden>
+ <p>
+  <button onclick="openReport()">Reporte completo (imprimir / PDF)</button>
+  <button onclick="dl('csv_presup')">CSV presupuesto</button>
+  <button onclick="dl('csv_compras')">CSV compras</button>
+  <button onclick="dl('json')">Proyecto JSON</button>
+ </p>
+ <p>Importar CSV (columnas: descripcion; unidad; cantidad; precio):<br>
+  <input type="file" id="imp_file" accept=".csv,.txt">
+  <button onclick="importCsv()">Importar al presupuesto</button></p>
+ <div id="rep_summary"></div>
+</div>
+
+<div id="tab_ajustes" hidden>
+ <fieldset><legend>General</legend>
+  Ciudad <input id="s_ciudad" size="15">
+  Factor prestaciones MO <input id="s_prest" type="number" step="0.01" size="5">
+  Herramientas % MO <input id="s_herr" type="number" step="0.1" size="5">
+  Desperdicio % por defecto <input id="s_desp" type="number" step="0.1" size="5">
+  ISV % <input id="s_isvt" type="number" step="0.1" size="5">
+  <label><input type="checkbox" id="s_auto"> Aplicar automáticamente candidatos de alta confianza</label>
+  <p><button onclick="saveSettingsFromForm()">Guardar ajustes</button></p>
+ </fieldset>
+ <fieldset><legend>Dominios priorizados en búsquedas (uno por línea)</legend>
+  <textarea id="s_doms" rows="4" cols="50"></textarea>
+ </fieldset>
+ <fieldset><legend>Jornales y equipo (L/día o L/hora)</legend>
+  <table border="1" cellpadding="3" id="mo_table"></table>
+ </fieldset>
+ <fieldset><legend>Datos y respaldo</legend>
+  <p>Carpeta de datos: <code id="s_dir"></code></p>
+  <button onclick="backup()">Crear respaldo .zip</button>
+  <span id="bk_lbl"></span>
+  <p>Restaurar respaldo: <input type="file" id="rs_file" accept=".zip">
+   <button onclick="restore()">Restaurar</button></p>
+  <button onclick="shutdownApp()">Cerrar aplicación</button>
+ </fieldset>
+</div>
+
+<div id="tab_ayuda" hidden>
+ <h3>Unidades usadas en Honduras</h3>
+ <table border="1" cellpadding="4">
+  <tr><th>Unidad</th><th>Equivalencia</th></tr>
+  <tr><td>Vara</td><td>0.8359 m (1 m ≈ 1.196 varas)</td></tr>
+  <tr><td>Quintal (qq)</td><td>100 lb = 45.36 kg</td></tr>
+  <tr><td>Saco de cemento</td><td>42.5 kg</td></tr>
+  <tr><td>Pie tablar (pt)</td><td>1" × 12" × 1' de madera</td></tr>
+  <tr><td>Bloque estándar</td><td>15×20×40 cm (6") · 12.5 bloques/m²</td></tr>
+  <tr><td>Galón</td><td>3.785 L</td></tr>
+ </table>
+ <h3>Cómo se calcula cada precio unitario (APU)</h3>
+ <ul>
+  <li><b>Materiales</b>: cantidades por unidad × precio efectivo × (1 + desperdicio%).</li>
+  <li><b>Mano de obra</b>: Σ(jornal × cuadrilla) ÷ rendimiento diario × factor de prestaciones.</li>
+  <li><b>Equipo</b>: alquiler por unidad de ítem.</li>
+  <li><b>Herramientas</b>: % de la mano de obra.</li>
+  <li><b>Costo directo</b> = materiales + MO + equipo + herramientas. Luego se aplica <b>AIU</b> (Administración, Imprevistos, Utilidad).</li>
+  <li><b>ISV</b>: 15% en Honduras; configurable como incluido, agregado o no aplicado.</li>
+ </ul>
+ <h3>Precios y red</h3>
+ <ul>
+  <li>Los precios base son referenciales (dic-2026) y totalmente editables.</li>
+  <li>«Buscar en red» consulta buscadores públicos y páginas de proveedores; extrae montos en L/$ con su contexto y los propone como candidatos. Usted confirma.</li>
+  <li>Puede fijar una URL de proveedor por insumo (botón «Fuente») para sondeos directos.</li>
+  <li>El tipo de cambio se obtiene de dos APIs públicas; la inflación de Honduras del Banco Mundial y se usa para envejecer precios base antiguos.</li>
+  <li>Consultas puntuales con pausa entre peticiones y caché local. Verifique siempre con cotización formal.</li>
+ </ul>
+ <h3>Empaquetado como .exe</h3>
+ <pre>pip install pyinstaller
+pyinstaller --onefile --name QTO-Honduras qto_honduras.py
+(Opcional: --noconsole --icon app.ico)</pre>
+ <p>Los datos quedan en la carpeta QTO_datos junto al ejecutable (portable).</p>
+ <p id="about"></p>
+</div>
+
+<script>
+"use strict";
+let B=null, SET=null, CAT=[], CATID={}, RECIPES=[], P=null, C=null;
+let UNDO=[], LASTCANDS={}, JOBID=null, JOBTIMER=null, GENPRE=null, CALCPRE=null;
+let CALCOPS=[], GENOPS=[], MON="HNL", FXV=26.3, CANDSIG="";
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const nf=new Intl.NumberFormat("es-HN",{minimumFractionDigits:2,maximumFractionDigits:2});
+function money(v){ if(v==null||isNaN(v)) return "—";
+ if(MON==="USD"){ return "$ "+nf.format(v/FXV); } return "L "+nf.format(v); }
+function debounce(fn,ms){ let t; return (...a)=>{clearTimeout(t); t=setTimeout(()=>fn(...a),ms);}; }
+function normJs(s){ return String(s).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,""); }
+function safeUrl(u){ return /^https?:\/\//i.test(String(u))?String(u):"#"; }
+function parseMoneyJs(v){
+ let t=String(v==null?"":v).trim().replace(/[Ll$%\s]/g,"");
+ if(!t) return NaN;
+ if(t.includes(",")&&t.includes(".")){
+  if(t.lastIndexOf(",")>t.lastIndexOf(".")) t=t.replace(/\./g,"").replace(",",".");
+  else t=t.replace(/,/g,"");
+ } else if(t.includes(",")){
+  const p=t.split(","); t=(p.length===2&&p[1].length===2)?t.replace(",","."):t.replace(/,/g,"");
+ } else if(t.includes(".")){
+  const p=t.split("."); if(p.length>2||(p.length===2&&p[1].length===3&&p[0].length<=3)) t=t.replace(/\./g,"");
+ }
+ return parseFloat(t);
+}
+
+async function api(path,method="GET",body=null){
+ const opt={method,headers:{}};
+ if(body!==null){ opt.headers["Content-Type"]="application/json"; opt.body=JSON.stringify(body); }
+ const r=await fetch(path,opt);
+ if(!r.ok){ let m; try{m=(await r.json()).error;}catch(e){m=r.statusText;} throw new Error(m||("HTTP "+r.status)); }
+ return r.json();
+}
+
+async function boot(){
+ B=await api("/api/bootstrap");
+ SET=B.settings; CAT=B.catalog; RECIPES=B.recipes; CALCOPS=B.calc_ops; GENOPS=B.gen_ops;
+ CATID={}; CAT.forEach(c=>CATID[c.id]=c);
+ MON=SET.moneda||"HNL"; FXV=SET.fx.valor;
+ $("mon_sel").value=MON;
+ $("about").textContent="Versión "+B.version+" · datos en "+B.data_dir+" · precios base "+B.base_date;
+ $("s_dir").textContent=B.data_dir;
+ await refreshProjects();
+ const last=SET.last_project;
+ let opened=false;
+ if(last){ try{ const d=await api("/api/projects/get?id="+last); if(d&&d.id){P=d;opened=true;} }catch(e){} }
+ if(!opened) P=blankProject();
+ fillCalcOps(); fillGenOps(); renderAll(); compute();
+}
+function blankProject(){
+ return {id:(crypto.randomUUID?crypto.randomUUID().replace(/-/g,"").slice(0,10):String(Date.now())),
+  nombre:"Proyecto nuevo",cliente:"",ubicacion:SET.ciudad,fecha:new Date().toISOString().slice(0,10),
+  area:0,aiu:{...SET.aiu},isv_modo:SET.isv_modo,
+  chapters:[{id:"c"+Date.now(),nombre:"1. General",items:[]}]};
+}
+async function refreshProjects(){
+ const list=await api("/api/projects");
+ $("proj_sel").innerHTML='<option value="">— abrir —</option>'+
+  list.map(p=>`<option value="${p.id}" ${P&&P.id===p.id?"selected":""}>${esc(p.nombre)}</option>`).join("");
+}
+async function openProject(id){ if(!id) return;
+ try{ const d=await api("/api/projects/get?id="+id); if(d&&d.id){ pushUndo(); P=d; renderAll(); compute(); } }
+ catch(e){ alert("No se pudo abrir: "+e.message); } }
+function newProject(){ pushUndo(); P=blankProject(); renderAll(); compute(); }
+async function saveProject(auto){
+ try{ await api("/api/projects/save","POST",{project:P});
+  $("save_lbl").textContent=" guardado "+new Date().toLocaleTimeString();
+  if(!auto) refreshProjects();
+ }catch(e){ $("save_lbl").textContent=" error al guardar: "+e.message; }
+}
+const autosave=debounce(()=>saveProject(true),1200);
+async function dupProject(){ pushUndo(); P.id=blankProject().id; P.nombre=P.nombre+" (copia)";
+ renderAll(); await saveProject(false); refreshProjects(); }
+async function delProject(){ if(!confirm("¿Eliminar el proyecto actual del disco?")) return;
+ await api("/api/projects/delete","POST",{id:P.id}); P=blankProject(); renderAll(); compute(); refreshProjects(); }
+function pushUndo(){ UNDO.push(JSON.stringify(P)); if(UNDO.length>40)UNDO.shift(); }
+function undo(){ if(!UNDO.length) return; P=JSON.parse(UNDO.pop()); renderAll(); compute(); refreshProjects(); }
+document.addEventListener("keydown",e=>{ if(e.ctrlKey&&e.key.toLowerCase()==="z"){e.preventDefault();undo();} });
+
+function setTab(t){
+ ["presup","precios","calc","gen","compras","reportes","ajustes","ayuda"].forEach(x=>{
+  $("tab_"+x).hidden=(x!==t);
+  const btn=$("tb_"+x); const txt=btn.textContent;
+  btn.innerHTML=(x===t)?"<b>"+esc(txt)+"</b>":esc(txt);
+ });
+ if(t==="precios") renderPrices();
+ if(t==="compras") renderCompras();
+ if(t==="ajustes") renderSettings();
+ if(t==="reportes") renderRepSummary();
+}
+async function setMoneda(m){ MON=m; SET.moneda=m;
+ try{ await api("/api/settings","POST",{settings:{moneda:m}}); }catch(e){}
+ renderComputed(); renderPrices(); }
+function renderAll(){
+ $("m_nombre").value=P.nombre||""; $("m_cliente").value=P.cliente||"";
+ $("m_ubicacion").value=P.ubicacion||""; $("m_area").value=P.area||"";
+ $("m_fecha").value=P.fecha||"";
+ $("a_a").value=P.aiu.a; $("a_i").value=P.aiu.i; $("a_u").value=P.aiu.u;
+ $("a_isv").value=P.isv_modo||"incluido";
+ $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD ("+SET.fx.fuente+")";
+ fillAddSel(); fillChSel(); renderItems();
+}
+function updMeta(k,v){ P[k]=(k==="area")?(parseFloat(v)||0):v; if(k==="nombre")refreshProjects(); markDirty(); }
+function updAiu(){ P.aiu={a:parseFloat($("a_a").value)||0,i:parseFloat($("a_i").value)||0,u:parseFloat($("a_u").value)||0}; markDirty(); }
+function markDirty(){ compute(); autosave(); }
+
+function ensureChapter(){ if(!P.chapters.length) P.chapters.push({id:"c"+Date.now(),nombre:"1. General",items:[]}); }
+function fillChSel(){ $("add_ch").innerHTML=P.chapters.map(c=>`<option value="${c.id}">${esc(c.nombre)}</option>`).join(""); }
+function fillAddSel(){
+ const k=$("add_kind").value;
+ $("add_custom").hidden=(k!=="custom");
+ if(k==="recipe") $("add_key").innerHTML=RECIPES.map(r=>`<option value="${r.id}">${esc(r.desc)} (${esc(r.unidad)})</option>`).join("");
+ else if(k==="supply"){
+  const cats={}; CAT.forEach(c=>{ if(c.cat!=="Mano de obra"){(cats[c.cat]=cats[c.cat]||[]).push(c);} });
+  $("add_key").innerHTML=Object.keys(cats).map(g=>`<optgroup label="${esc(g)}">`+
+   cats[g].map(c=>`<option value="${c.id}">${esc(c.nombre)} — ${money(c.efec)}/${esc(c.unidad)}</option>`).join("")+"</optgroup>").join("");
+ } else $("add_key").innerHTML="";
+}
+async function addItem(){
+ ensureChapter();
+ const kind=$("add_kind").value, cant=parseFloat($("add_cant").value)||1;
+ const chid=$("add_ch").value||P.chapters[0].id;
+ let it;
+ try{
+  if(kind==="custom") it=await api("/api/mkitem","POST",{kind:"custom",cantidad:cant,
+    desc:$("add_desc").value||"Ítem",unidad:$("add_unidad").value||"u",
+    precio:parseFloat($("add_precio").value)||null});
+  else it=await api("/api/mkitem","POST",{kind,key:$("add_key").value,cantidad:cant});
+ }catch(e){ alert("No se pudo crear el ítem: "+e.message); return; }
+ pushUndo();
+ P.chapters.find(c=>c.id===chid).items.push(it);
+ renderItems(); markDirty();
+}
+function addChapter(){ const n=$("new_ch_name").value.trim()||("Capítulo "+(P.chapters.length+1));
+ pushUndo(); P.chapters.push({id:"c"+Date.now()+Math.floor(Math.random()*1000),nombre:n,items:[]}); $("new_ch_name").value="";
+ fillChSel(); renderItems(); markDirty(); }
+function delChapter(id){ if(!confirm("¿Eliminar capítulo y sus ítems?"))return; pushUndo();
+ P.chapters=P.chapters.filter(c=>c.id!==id); fillChSel(); renderItems(); markDirty(); }
+function updChName(id,v){ const c=P.chapters.find(x=>x.id===id); if(c){c.nombre=v; fillChSel(); renderItems(); autosave();} }
+function findItem(id){ for(const c of P.chapters) for(const it of c.items) if(it.id===id) return [c,it]; return [null,null]; }
+function upd(id,field,v){ const [,it]=findItem(id); if(!it)return;
+ if(field==="cantidad"||field==="desp") it[field]=parseFloat(v)||0;
+ else if(field==="override"){ const n=parseFloat(v); it.override=(v===""||v==null||isNaN(n))?null:n; }
+ else it[field]=v;
+ markDirty(); }
+function moveItem(id,chid){ const [c,it]=findItem(id); if(!c||!it||c.id===chid)return; pushUndo();
+ c.items=c.items.filter(x=>x.id!==id); P.chapters.find(x=>x.id===chid).items.push(it);
+ renderItems(); markDirty(); }
+async function dupItem(id){ const [c,it]=findItem(id); if(!it)return; pushUndo();
+ const cp=JSON.parse(JSON.stringify(it)); cp.id=(Math.random().toString(16).slice(2,12));
+ c.items.push(cp); renderItems(); markDirty(); }
+function delItem(id){ const [c]=findItem(id); if(!c)return; pushUndo();
+ c.items=c.items.filter(x=>x.id!==id); renderItems(); markDirty(); }
+
+function renderItems(){
+ let h="";
+ for(const c of P.chapters){
+  h+=`<tr><td colspan="11"><b><input value="${esc(c.nombre)}" size="30" onchange="updChName('${c.id}',this.value)"></b>
+   <button onclick="delChapter('${c.id}')">eliminar capítulo</button>
+   <span id="cht_${c.id}"></span></td></tr>`;
+  h+=`<tr><th>Descripción</th><th>Un</th><th>Cantidad</th><th>Desp%</th><th>P. directo</th><th>P.U.</th><th>Total</th><th>Capítulo</th><th>APU</th><th></th><th></th></tr>`;
+  for(const it of c.items){
+   h+=`<tr>
+    <td><input value="${esc(it.desc)}" size="34" onchange="upd('${it.id}','desc',this.value)"></td>
+    <td><input value="${esc(it.unidad)}" size="4" onchange="upd('${it.id}','unidad',this.value)"></td>
+    <td><input type="number" step="0.01" value="${it.cantidad}" size="6" onchange="upd('${it.id}','cantidad',this.value)"></td>
+    <td><input type="number" step="0.1" value="${it.desp}" size="4" onchange="upd('${it.id}','desp',this.value)"></td>
+    <td><input type="number" step="0.01" value="${it.override==null?"":it.override}" placeholder="auto" size="7" onchange="upd('${it.id}','override',this.value)"></td>
+    <td align="right" id="pu_${it.id}"></td>
+    <td align="right" id="tot_${it.id}"></td>
+    <td><select onchange="moveItem('${it.id}',this.value)">`+
+      P.chapters.map(x=>`<option value="${x.id}" ${x.id===c.id?"selected":""}>${esc(x.nombre)}</option>`).join("")+
+    `</select></td>
+    <td><button onclick="toggleApu('${it.id}')">APU</button></td>
+    <td><button onclick="dupItem('${it.id}')">⧉</button></td>
+    <td><button onclick="delItem('${it.id}')">✕</button></td></tr>
+    <tr id="apu_${it.id}" hidden><td colspan="11"></td></tr>`;
+  }
+ }
+ $("items_table").innerHTML=h;
+ renderComputed();
+}
+function toggleApu(id){
+ const tr=$("apu_"+id);
+ if(!tr.hidden){ tr.hidden=true; return; }
+ const [,it]=findItem(id); if(!it)return;
+ const pr=C?C.prices:{};
+ let h="<table border=1 cellpadding=3><tr><th colspan=5>Materiales (por unidad)</th></tr>";
+ h+="<tr><th>Insumo</th><th>Cant/un</th><th>Precio</th><th>Importe</th><th></th></tr>";
+ it.apu.mats.forEach((m,i)=>{
+  h+=`<tr><td><select onchange="apuUpd('${id}','mats',${i},0,this.value)">`+
+   CAT.map(c=>`<option value="${c.id}" ${c.id===m[0]?"selected":""}>${esc(c.nombre)}</option>`).join("")+
+   `</select></td>
+   <td><input type="number" step="0.001" value="${m[1]}" size="7" onchange="apuUpd('${id}','mats',${i},1,this.value)"></td>
+   <td align=right>${money(pr[m[0]]||0)}</td>
+   <td align=right>${money((pr[m[0]]||0)*m[1]*(1+it.desp/100))}</td>
+   <td><button onclick="apuDel('${id}','mats',${i})">✕</button></td></tr>`;
+ });
+ h+=`<tr><td colspan=5><button onclick="apuAdd('${id}','mats')">+ material</button></td></tr>`;
+ h+=`<tr><th colspan=5>Mano de obra — rendimiento de cuadrilla: <input type="number" step="0.1" value="${it.apu.rend}" size="6" onchange="apuRend('${id}',this.value)"> ${esc(it.unidad)}/día</th></tr>`;
+ it.apu.crew.forEach((m,i)=>{
+  h+=`<tr><td><select onchange="apuUpd('${id}','crew',${i},0,this.value)">`+
+   CAT.filter(c=>c.cat==="Mano de obra").map(c=>`<option value="${c.id}" ${c.id===m[0]?"selected":""}>${esc(c.nombre)}</option>`).join("")+
+   `</select></td><td>× <input type="number" step="1" value="${m[1]}" size="3" onchange="apuUpd('${id}','crew',${i},1,this.value)"></td>
+   <td align=right>${money(pr[m[0]]||0)}/jornal</td><td colspan=2><button onclick="apuDel('${id}','crew',${i})">✕</button></td></tr>`;
+ });
+ h+=`<tr><td colspan=5><button onclick="apuAdd('${id}','crew')">+ mano de obra</button></td></tr>`;
+ h+=`<tr><th colspan=5>Equipo</th></tr>`;
+ it.apu.eq.forEach((m,i)=>{
+  h+=`<tr><td><select onchange="apuUpd('${id}','eq',${i},0,this.value)">`+
+   CAT.filter(c=>c.cat==="Equipo y transporte").map(c=>`<option value="${c.id}" ${c.id===m[0]?"selected":""}>${esc(c.nombre)}</option>`).join("")+
+   `</select></td><td><input type="number" step="0.01" value="${m[1]}" size="6" onchange="apuUpd('${id}','eq',${i},1,this.value)"></td>
+   <td align=right>${money(pr[m[0]]||0)}</td><td align=right>${money((pr[m[0]]||0)*m[1])}</td>
+   <td><button onclick="apuDel('${id}','eq',${i})">✕</button></td></tr>`;
+ });
+ h+=`<tr><td colspan=5><button onclick="apuAdd('${id}','eq')">+ equipo</button></td></tr></table>`;
+ tr.firstElementChild.innerHTML=h; tr.hidden=false;
+}
+function apuUpd(id,sec,i,f,v){ const [,it]=findItem(id);
+ it.apu[sec][i][f]=(f===1)?(parseFloat(v)||0):v; toggleApuRefresh(id); markDirty(); }
+function apuRend(id,v){ const [,it]=findItem(id); it.apu.rend=parseFloat(v)||0; markDirty(); }
+function apuDel(id,sec,i){ const [,it]=findItem(id); it.apu[sec].splice(i,1); toggleApuRefresh(id); markDirty(); }
+function apuAdd(id,sec){ const [,it]=findItem(id);
+ const def=sec==="mats"?["cem_gris_425",1]:sec==="crew"?["mo_ayudante",1]:["eq_mezcladora",0.1];
+ it.apu[sec].push(def); toggleApuRefresh(id); markDirty(); }
+function toggleApuRefresh(id){ $("apu_"+id).hidden=true; toggleApu(id); }
+
+const compute=debounce(async function(){
+ try{ C=await api("/api/compute","POST",{project:P}); renderComputed(); }
+ catch(e){ $("warns").innerHTML="<p><b>Error de cómputo:</b> "+esc(e.message)+"</p>"; }
+},150);
+
+function renderComputed(){
+ if(!C) return;
+ $("param_lbl").textContent=" · Prestaciones ×"+C.prest.toFixed(2)+" · Herramientas "+C.herp+"% MO";
+ for(const c of P.chapters){
+  const ct=C.chapters.find(x=>x.id===c.id);
+  const el=$("cht_"+c.id); if(el&&ct) el.textContent=" — "+money(ct.total);
+  for(const it of c.items){
+   const r=C.items[it.id]; if(!r)continue;
+   const pu=$("pu_"+it.id), tt=$("tot_"+it.id);
+   if(pu) pu.textContent=money(r.pu);
+   if(tt) tt.innerHTML="<b>"+money(r.tot)+"</b>";
+  }
+ }
+ const a=C.agg;
+ let h='<table border="1" cellpadding="4">';
+ h+=`<tr><td>Materiales</td><td align=right>${money(a.mat)}</td></tr>`;
+ h+=`<tr><td>Mano de obra (c/ prestaciones)</td><td align=right>${money(a.mo)}</td></tr>`;
+ h+=`<tr><td>Equipo</td><td align=right>${money(a.eq)}</td></tr>`;
+ h+=`<tr><td>Herramientas</td><td align=right>${money(a.her)}</td></tr>`;
+ h+=`<tr><td><b>Costo directo</b></td><td align=right><b>${money(a.cd)}</b></td></tr>`;
+ h+=`<tr><td>AIU (${C.aiu_pct.toFixed(1)}%)</td><td align=right>${money(a.aiu)}</td></tr>`;
+ h+=`<tr><td><b>Subtotal</b></td><td align=right><b>${money(a.sub)}</b></td></tr>`;
+ if(C.isv>0) h+=`<tr><td>ISV (${SET.isv_tasa}%)</td><td align=right>${money(C.isv)}</td></tr>`;
+ h+=`<tr><td><b>TOTAL</b></td><td align=right><b>${money(C.grand)}</b></td></tr>`;
+ if(C.per_m2) h+=`<tr><td>Costo por m²</td><td align=right>${money(C.per_m2)}</td></tr>`;
+ h+="</table>";
+ $("totbox").innerHTML=h;
+ $("warns").innerHTML=C.warns.length?("<p><b>Avisos:</b></p><ul>"+C.warns.map(w=>"<li>"+esc(w)+"</li>").join("")+"</ul>"):"";
+ if(!$("tab_compras").hidden) renderCompras();
+}
+
+/* ---------- Precios y red ---------- */
+function renderPrices(){
+ $("fx_info").innerHTML="USD/HNL: <b>"+SET.fx.valor+"</b> ("+esc(SET.fx.fuente)+", "+esc(SET.fx.fecha)+") · "+
+  "Inflación HN: <b>"+SET.infl.valor+"%</b> ("+esc(SET.infl.fuente)+(SET.infl.anio?", "+SET.infl.anio:"")+")";
+ $("fx_manual").value=SET.fx.valor; $("infl_manual").value=SET.infl.valor;
+ $("ajustar_infl").checked=!!SET.ajustar_inflacion;
+ const f=normJs($("pfilter").value||"");
+ let h="<tr><th></th><th>Insumo</th><th>Categoría</th><th>Un</th><th>Base</th><th>Efectivo</th><th>Fuente</th><th>Fecha</th><th>Acciones</th></tr>";
+ for(const c of CAT){
+  if(f && !normJs(c.nombre+" "+c.cat+" "+c.aliases).includes(f)) continue;
+  h+=`<tr><td><input type="checkbox" class="psel" value="${c.id}"></td>
+   <td>${esc(c.nombre)}</td><td>${esc(c.cat)}</td><td>${esc(c.unidad)}</td>
+   <td align=right>${money(c.base)}</td>
+   <td align=right><b>${money(c.efec)}</b>${c.aj?" <small>(ajustado IPC)</small>":""}</td>
+   <td><small>${esc(c.fuente)}${c.url?' · <a href="'+esc(safeUrl(c.url))+'" target="_blank" rel="noopener">enlace</a>':""}</small></td>
+   <td><small>${esc(c.fecha)}</small></td>
+   <td><button onclick="startPrices(['${c.id}'])">Red</button>
+    <button onclick="editPrice('${c.id}')">Editar</button>
+    <button onclick="setSource('${c.id}')">Fuente</button>
+    <button onclick="showHist('${c.id}')">Historial</button></td></tr>`;
+ }
+ $("ptable").innerHTML=h;
+}
+function selectedIds(){ return Array.from(document.querySelectorAll(".psel:checked")).map(x=>x.value); }
+function busy(){ return !!JOBTIMER; }
+async function startPrices(ids){
+ if(busy()){ alert("Hay un sondeo en curso. Espere a que termine o cancélelo."); return; }
+ if(!ids.length){ alert("Seleccione al menos un insumo (casillas) o use «Buscar TODO»."); return; }
+ CANDSIG=""; LASTCANDS={};
+ $("cands").innerHTML="<p>Sondeando… los candidatos aparecerán aquí con su evidencia.</p>";
+ const j=await api("/api/net/prices","POST",{ids});
+ JOBID=j.id; pollJob();
+}
+async function refreshFx(){ if(busy()){alert("Hay un sondeo en curso.");return;} const j=await api("/api/net/fx","POST",{}); JOBID=j.id; pollJob(); }
+async function refreshInfl(){ if(busy()){alert("Hay un sondeo en curso.");return;} const j=await api("/api/net/infl","POST",{}); JOBID=j.id; pollJob(); }
+async function cancelJob(){ if(JOBID) await api("/api/net/cancel","POST",{id:JOBID}); }
+function pollJob(){
+ if(JOBTIMER) clearInterval(JOBTIMER);
+ JOBTIMER=setInterval(async ()=>{
+  if(!JOBID) return;
+  let j; try{ j=await api("/api/net/job?id="+JOBID); }catch(e){ return; }
+  $("job_lbl").textContent=" "+j.kind+": "+j.done+"/"+j.total+" ("+j.status+")";
+  $("netlog").textContent=(j.log||[]).join("\n");
+  $("netlog").scrollTop=$("netlog").scrollHeight;
+  if(j.kind==="precios" && j.results){
+   const sig=j.done+"|"+Object.values(j.results).reduce((a,v)=>a+v.length,0);
+   if(sig!==CANDSIG){ CANDSIG=sig; renderCands(j.results); }
+  }
+  if(j.status!=="corriendo"){
+   clearInterval(JOBTIMER); JOBTIMER=null;
+   if(j.kind==="fx"&&j.results&&j.results.fx){ SET.fx=j.results.fx; FXV=SET.fx.valor;
+    $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD ("+SET.fx.fuente+")"; renderPrices(); renderComputed(); }
+   if(j.kind==="infl"&&j.results&&j.results.infl){ SET.infl=j.results.infl; await reloadCatalog(); renderPrices(); compute(); }
+   if(j.kind==="precios"){ await reloadCatalog(); renderPrices(); compute(); }
+  }
+ },1000);
+}
+async function reloadCatalog(){
+ const d=await (await fetch("/api/bootstrap")).json();
+ SET=d.settings; CAT=d.catalog; CATID={}; CAT.forEach(c=>CATID[c.id]=c);
+ FXV=SET.fx.valor; MON=SET.moneda||MON; $("mon_sel").value=MON;
+ $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD ("+SET.fx.fuente+")";
+ fillAddSel();
+}
+function renderCands(results){
+ LASTCANDS=results;
+ let h="";
+ for(const iid of Object.keys(results)){
+  const c=CATID[iid]; const cs=results[iid];
+  h+="<h4>"+esc(c?c.nombre:iid)+" <small>(efectivo actual: "+money(c?c.efec:0)+")</small></h4>";
+  if(!cs.length){ h+="<p>Sin candidatos. Fije una URL de proveedor con «Fuente» o edite manualmente.</p>"; continue; }
+  h+='<table border="1" cellpadding="3"><tr><th>Precio</th><th>Moneda orig.</th><th>Confianza</th><th>Rango</th><th>Evidencia</th><th>Fuente</th><th></th></tr>';
+  cs.forEach((cd,i)=>{
+   h+=`<tr><td align=right><b>${money(cd.precio)}</b></td><td>${esc(cd.moneda)}</td>
+    <td>${cd.score}</td><td>${cd.rango?"ok":"⚠ fuera de rango"}</td>
+    <td><small>${esc(cd.contexto)}</small></td>
+    <td><a href="${esc(safeUrl(cd.url))}" target="_blank" rel="noopener">${esc(hostOf(cd.url))}</a></td>
+    <td><button onclick="applyCand('${iid}',${i})">Aplicar</button></td></tr>`;
+  });
+  h+="</table>";
+ }
+ $("cands").innerHTML=h||"<p>Sin resultados.</p>";
+}
+function hostOf(u){ try{return new URL(u).hostname;}catch(e){return u;} }
+async function applyCand(iid,i){
+ const cd=(LASTCANDS[iid]||[])[i]; if(!cd) return;
+ await api("/api/net/apply","POST",{insumo:iid,precio:cd.precio,
+  fuente:"Red: "+hostOf(cd.url),url:cd.url,evidencia:cd.contexto});
+ await reloadCatalog(); renderPrices(); compute();
+ alert("Precio aplicado a "+(CATID[iid]?CATID[iid].nombre:iid));
+}
+async function editPrice(id){
+ const c=CATID[id]; if(!c) return;
+ const v=prompt("Nuevo precio en Lempiras para:\n"+c.nombre+" ("+c.unidad+")",c.efec);
+ if(v===null) return;
+ const n=parseMoneyJs(v);
+ if(!(n>0)){ alert("Valor inválido"); return; }
+ await api("/api/net/apply","POST",{insumo:id,precio:n,fuente:"Manual"});
+ await reloadCatalog(); renderPrices(); renderSettings(); compute();
+}
+async function applyMo(id){
+ const el=$("mo_"+id); if(!el) return;
+ const n=parseMoneyJs(el.value);
+ if(!(n>0)){ alert("Valor inválido"); return; }
+ await api("/api/net/apply","POST",{insumo:id,precio:n,fuente:"Manual (Ajustes)"});
+ await reloadCatalog(); renderPrices(); renderSettings(); compute();
+}
+async function setSource(id){
+ const c=CATID[id]; if(!c) return;
+ const u=prompt("URL de página del proveedor para sondeo directo de:\n"+c.nombre,c.url||"https://");
+ if(u===null) return;
+ await api("/api/net/source","POST",{insumo:id,url:u.trim()});
+ await reloadCatalog(); renderPrices();
+}
+async function showHist(id){
+ const hs=await api("/api/net/history?id="+id);
+ $("cands").innerHTML="<h4>Historial — "+esc(CATID[id]?CATID[id].nombre:id)+"</h4>"+
+  (hs.length?("<table border=1 cellpadding=3><tr><th>Fecha</th><th>Precio</th><th>Fuente</th></tr>"+
+   hs.map(x=>`<tr><td>${esc(x.fecha)}</td><td align=right>${money(x.precio)}</td><td>${esc(x.fuente)}</td></tr>`).join("")+"</table>")
+   :"<p>Sin registros.</p>");
+}
+async function setFxManual(){
+ const v=parseFloat($("fx_manual").value); if(!(v>0))return;
+ SET.fx={valor:v,fecha:new Date().toISOString().slice(0,10),fuente:"Manual"};
+ FXV=v; await api("/api/settings","POST",{settings:{fx:SET.fx}});
+ $("fx_lbl").textContent=" TC: "+FXV.toFixed(4)+" L/USD (Manual)"; renderPrices(); renderComputed();
+}
+async function setInflManual(){
+ const v=parseFloat($("infl_manual").value); if(isNaN(v))return;
+ SET.infl={valor:v,anio:SET.infl.anio||new Date().getFullYear(),fuente:"Manual"};
+ await api("/api/settings","POST",{settings:{infl:SET.infl}});
+ await reloadCatalog(); renderPrices(); compute();
+}
+async function saveSettings(){ try{ await api("/api/settings","POST",{settings:SET}); }catch(e){} }
+
+/* ---------- Calculadoras ---------- */
+function fillCalcOps(){ $("calc_op").innerHTML=CALCOPS.map(o=>`<option value="${o.op}">${esc(o.nombre)}</option>`).join(""); calcForm(); }
+function paramForm(ops,op,prefix){
+ const o=ops.find(x=>x.op===op); if(!o) return "";
+ return o.params.map(p=>{
+  if(p.t==="sel") return esc(p.l)+' <select id="'+prefix+p.k+'">'+p.opts.map(x=>`<option ${x===p.d?"selected":""}>${esc(x)}</option>`).join("")+"</select> ";
+  return esc(p.l)+' <input id="'+prefix+p.k+'" type="number" step="0.01" value="'+p.d+'" size="7"> ';
+ }).join(" · ");
+}
+function readParams(ops,op,prefix){
+ const o=ops.find(x=>x.op===op); const out={};
+ if(o) o.params.forEach(p=>{ const el=$(prefix+p.k); if(el) out[p.k]=el.value; });
+ return out;
+}
+function calcForm(){ $("calc_form").innerHTML=paramForm(CALCOPS,$("calc_op").value,"cp_"); $("calc_out").innerHTML=""; }
+async function runCalc(){
+ const op=$("calc_op").value;
+ try{ CALCPRE=await api("/api/calc/run","POST",{op,params:readParams(CALCOPS,op,"cp_")}); }
+ catch(e){ alert("Error de cálculo: "+e.message); return; }
+ let h="<table border=1 cellpadding=4><tr><th>Concepto</th><th>Resultado</th></tr>";
+ CALCPRE.rows.forEach(r=>h+=`<tr><td>${esc(r[0])}</td><td><b>${esc(r[1])}</b></td></tr>`);
+ h+="</table>";
+ if(CALCPRE.items.length){
+  h+="<p>Ítems listos para el presupuesto:</p><ul>"+
+   CALCPRE.items.map(i=>`<li>${esc(i.desc)} — ${i.cantidad} ${esc(i.unidad)}</li>`).join("")+"</ul>";
+  h+='<p>Capítulo destino: <select id="calc_ch">'+P.chapters.map(c=>`<option value="${c.id}">${esc(c.nombre)}</option>`).join("")+
+   '</select> <button onclick="addCalcItems()">Agregar al presupuesto</button></p>';
+ }
+ $("calc_out").innerHTML=h;
+}
+function addCalcItems(){
+ if(!CALCPRE||!CALCPRE.items.length) return;
+ ensureChapter();
+ const sel=$("calc_ch"); const chid=(sel&&sel.value)||P.chapters[0].id;
+ pushUndo();
+ P.chapters.find(c=>c.id===chid).items.push(...CALCPRE.items);
+ renderItems(); markDirty(); setTab("presup");
+}
+
+/* ---------- Generadores ---------- */
+function fillGenOps(){ $("gen_op").innerHTML=GENOPS.map(o=>`<option value="${o.op}">${esc(o.nombre)}</option>`).join(""); genForm(); }
+function genForm(){ $("gen_form").innerHTML=paramForm(GENOPS,$("gen_op").value,"gp_"); $("gen_out").innerHTML=""; }
+async function runGen(){
+ const op=$("gen_op").value;
+ try{ GENPRE=await api("/api/gen/run","POST",{op,params:readParams(GENOPS,op,"gp_")}); }
+ catch(e){ alert("Error al generar: "+e.message); return; }
+ let n=0; GENPRE.chapters.forEach(c=>n+=c.items.length);
+ let h="<p><b>"+esc(GENPRE.resumen)+"</b> — "+GENPRE.chapters.length+" capítulos, "+n+" ítems.</p><ul>";
+ GENPRE.chapters.forEach(c=>{ h+="<li>"+esc(c.nombre)+" ("+c.items.length+" ítems)</li>"; });
+ h+="</ul><p><button onclick=\"applyGen('add')\">Añadir al proyecto actual</button> "+
+    "<button onclick=\"applyGen('replace')\">Reemplazar todo el proyecto</button></p>";
+ $("gen_out").innerHTML=h;
+}
+function applyGen(mode){
+ if(!GENPRE) return;
+ pushUndo();
+ if(mode==="replace"){ P.chapters=GENPRE.chapters;
+  const gp=readParams(GENOPS,$("gen_op").value,"gp_");
+  if(gp.ancho&&gp.largo) P.area=parseFloat(gp.ancho)*parseFloat(gp.largo);
+  else if(gp.area) P.area=parseFloat(gp.area);
+ } else P.chapters.push(...GENPRE.chapters);
+ ensureChapter(); fillChSel(); renderItems(); markDirty(); setTab("presup");
+}
+
+/* ---------- Compras / reportes ---------- */
+function renderCompras(){
+ if(!C){ $("compras_box").innerHTML="<p>Calcule primero el presupuesto.</p>"; return; }
+ let h='<table border="1" cellpadding="4"><tr><th>Insumo</th><th>Cant. técnica</th><th>Comprar</th><th>Presentación</th><th>P. unit</th><th>Importe</th></tr>';
+ let tot=0;
+ C.compras.forEach(r=>{ tot+=r.importe;
+  h+=`<tr><td>${esc(r.nombre)}</td><td align=right>${r.cant} ${esc(r.unidad)}</td>
+   <td align=right><b>${r.qc}</b></td><td>${esc(r.compra)}</td>
+   <td align=right>${money(r.precio)}</td><td align=right>${money(r.importe)}</td></tr>`; });
+ h+=`<tr><td colspan=5><b>Total materiales (compra redondeada)</b></td><td align=right><b>${money(tot)}</b></td></tr></table>`;
+ $("compras_box").innerHTML=h;
+}
+function renderRepSummary(){
+ if(!C) return;
+ let h="<h3>Capítulos</h3><table border=1 cellpadding=4><tr><th>Capítulo</th><th>Total</th><th>%</th></tr>";
+ C.chapters.forEach(c=>{ h+=`<tr><td>${esc(c.nombre)}</td><td align=right>${money(c.total)}</td><td align=right>${(c.total/(C.grand||1)*100).toFixed(1)}%</td></tr>`; });
+ h+="</table><h3>Insumos críticos (80% del costo)</h3><ol>"+
+  C.pareto.map(r=>`<li>${esc(r.nombre)} — ${money(r.importe)}</li>`).join("")+"</ol>";
+ $("rep_summary").innerHTML=h;
+}
+async function dl(kind){ await saveProject(true); window.location="/download?kind="+kind+"&id="+P.id; }
+async function openReport(){
+ const w=window.open("","_blank");
+ await saveProject(true);
+ const u="/report?id="+P.id;
+ if(w){ try{w.opener=null;}catch(e){} w.location=u; } else window.location=u;
+}
+async function importCsv(){
+ const f=$("imp_file").files[0]; if(!f){alert("Seleccione un archivo CSV.");return;}
+ const txt=await f.text();
+ let r; try{ r=await api("/api/import","POST",{csv:txt}); }catch(e){ alert("Error al importar: "+e.message); return; }
+ if(!r.n){alert("No se reconocieron filas.");return;}
+ pushUndo();
+ P.chapters.push({id:"c"+Date.now(),nombre:"Importado CSV",items:r.items});
+ fillChSel(); renderItems(); markDirty(); alert(r.n+" ítems importados.");
+}
+
+/* ---------- Ajustes ---------- */
+function renderSettings(){
+ $("s_ciudad").value=SET.ciudad; $("s_prest").value=SET.prestaciones;
+ $("s_herr").value=SET.herramientas; $("s_desp").value=SET.desp_default;
+ $("s_isvt").value=SET.isv_tasa; $("s_auto").checked=!!SET.auto_aplicar;
+ $("s_doms").value=(SET.dominios||[]).join("\n");
+ let h="<tr><th>Recurso</th><th>Precio (L)</th><th></th></tr>";
+ CAT.filter(c=>c.cat==="Mano de obra"||c.cat==="Equipo y transporte").forEach(c=>{
+  h+=`<tr><td>${esc(c.nombre)} (${esc(c.unidad)})</td>
+   <td><input type="number" step="1" id="mo_${c.id}" value="${c.efec}" size="8"></td>
+   <td><button onclick="applyMo('${c.id}')">Aplicar</button></td></tr>`;
+ });
+ $("mo_table").innerHTML=h;
+}
+async function saveSettingsFromForm(){
+ const s={ciudad:$("s_ciudad").value,
+  prestaciones:parseFloat($("s_prest").value)||1.5,
+  herramientas:parseFloat($("s_herr").value)||0,
+  desp_default:parseFloat($("s_desp").value)||0,
+  isv_tasa:parseFloat($("s_isvt").value)||15,
+  auto_aplicar:$("s_auto").checked,
+  dominios:$("s_doms").value.split("\n").map(x=>x.trim()).filter(Boolean)};
+ const r=await api("/api/settings","POST",{settings:s});
+ SET=r.settings; alert("Ajustes guardados."); compute(); renderPrices();
+}
+async function backup(){
+ const r=await api("/api/backup");
+ $("bk_lbl").innerHTML=' <a href="/download?kind=backup">'+esc(r.file)+"</a> (descargar)";
+}
+async function restore(){
+ const f=$("rs_file").files[0]; if(!f){alert("Seleccione el .zip de respaldo.");return;}
+ if(!confirm("Esto reemplaza ajustes, precios y proyectos. ¿Continuar?"))return;
+ const buf=await f.arrayBuffer();
+ const r=await fetch("/api/restore",{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:buf});
+ if(r.ok){ alert("Restaurado. La página se recargará."); location.reload(); }
+ else alert("Error al restaurar.");
+}
+async function shutdownApp(){
+ if(!confirm("¿Cerrar el servidor y salir? Guarde antes."))return;
+ await saveProject(false);
+ try{ await api("/api/shutdown","POST",{}); }catch(e){}
+ document.body.innerHTML="<h1>Aplicación cerrada.</h1><p>Puede cerrar esta pestaña.</p>";
+}
+
+boot().catch(e=>{ document.body.insertAdjacentHTML("afterbegin","<p><b>Error de inicio:</b> "+esc(e.message)+"</p>"); });
+</script>
+</body>
+</html>
+'''
+
+# ----------------------------------------------------------------------
+# Arranque
+# ----------------------------------------------------------------------
+def find_port(preferred):
+    for p in range(preferred, preferred+25):
         try:
-            txt,_,_=net_get(f"http://127.0.0.1:{puerto}/ping",timeout=1)
-            if json.loads(txt).get("app")=="QTO_HN":
-                return puerto
-        except Exception: continue
-    return None
+            s=socket.socket(); s.bind(("127.0.0.1",p)); s.close(); return p
+        except OSError: continue
+    return preferred
+
+def existing_instance(port):
+    try:
+        req=urllib.request.Request(f"http://127.0.0.1:{port}/api/ping")
+        with urllib.request.urlopen(req,timeout=1.2) as r:
+            d=json.loads(r.read().decode())
+            return d.get("app")==APP_ID
+    except Exception:
+        return False
 
 def main():
-    global PUERTO, SRV
-    cprint("="*66)
-    cprint(f"  {APP} v{VERSION} — CUANTIFICACIÓN DE OBRA · HONDURAS")
-    cprint("="*66)
-    init_db(); seed_demo()
-    ex=instancia_existente()
-    if ex:
-        url=f"http://127.0.0.1:{ex}/"
-        cprint(f"Instancia existente detectada en {url} — abriendo navegador.")
-        webbrowser.open(url); return
-    for puerto in range(8420,8440):
-        try:
-            SRV=Server(("127.0.0.1",puerto),Handler); PUERTO=puerto; break
-        except OSError: continue
-    if SRV is None:
-        cprint("ERROR: ningún puerto libre en 8420–8439."); time.sleep(6); return
-    url=f"http://127.0.0.1:{PUERTO}/"
-    log(f"Servidor iniciado en {url}")
-    log(f"Datos: {DB_PATH}")
-    cprint(f"\n  ► ABRA: {url}")
-    cprint("  ► Cierre con Ctrl+C o el botón APAGAR en la interfaz.\n")
-    threading.Timer(0.6,lambda:webbrowser.open(url)).start()
+    global DATA_DIR, LOG
+    ap=argparse.ArgumentParser(description=f"{APP_NAME} v{VERSION}")
+    ap.add_argument("--port",type=int,default=8765)
+    ap.add_argument("--no-browser",action="store_true")
+    ap.add_argument("--data-dir",default=None)
+    ap.add_argument("--version",action="store_true")
+    args=ap.parse_args()
+    if args.version:
+        cprint(f"{APP_NAME} {VERSION}"); return
+
+    DATA_DIR=resolve_data_dir(args.data_dir)
     try:
-        SRV.serve_forever()
+        LOG=logging.getLogger("qto")
+        LOG.setLevel(logging.INFO)
+        fh=logging.FileHandler(os.path.join(DATA_DIR,"qto.log"),encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        LOG.addHandler(fh)
+    except Exception: LOG=None
+
+    load_state()
+
+    if existing_instance(args.port):
+        url=f"http://127.0.0.1:{args.port}/"
+        cprint("Ya hay una instancia abierta:",url)
+        if not args.no_browser: webbrowser.open(url)
+        return
+
+    port=find_port(args.port)
+    url=f"http://127.0.0.1:{port}/"
+    httpd=ThreadingHTTPServer(("127.0.0.1",port),Handler)
+    httpd.daemon_threads=True
+
+    cprint("="*56)
+    cprint(f"  {APP_NAME} v{VERSION}")
+    cprint(f"  Interfaz: {url}")
+    cprint(f"  Datos:    {DATA_DIR}")
+    cprint("  Cierre con Ctrl+C o el botón «Cerrar aplicación».")
+    cprint("="*56)
+
+    if not args.no_browser:
+        t=threading.Timer(0.6,lambda: webbrowser.open(url)); t.daemon=True; t.start()
+
+    threading.Thread(target=lambda:(SHUTDOWN_EVENT.wait(),httpd.shutdown()),daemon=True).start()
+    try:
+        httpd.serve_forever(poll_interval=0.3)
     except KeyboardInterrupt:
-        cprint("\nInterrumpido por el operador.")
+        pass
     finally:
-        try: SRV.server_close()
+        try: httpd.server_close()
         except Exception: pass
-        with DBLOCK: DB.commit(); DB.close()
-        cprint("Datos guardados. Adiós.")
+        persist_settings(); persist_prices()
+        cprint("Sesión finalizada.")
 
 if __name__=="__main__":
     main()
