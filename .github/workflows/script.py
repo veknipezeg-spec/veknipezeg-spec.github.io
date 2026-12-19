@@ -3,18 +3,27 @@
 QTO HONDURAS — Cuantificación de obra, APU y presupuesto (HNL/USD)
 ==================================================================
 Aplicación local de un solo archivo. Sin dependencias externas.
-Sirve una interfaz web local (estilos nativos del navegador) y se
-abre en el navegador predeterminado. Pensada para empaquetar como
-.EXE con PyInstaller.
+Se abre en SU PROPIA VENTANA (sin pestañas ni barra de direcciones)
+usando Edge/Chrome en modo aplicación, presente en Windows 10/11.
+Opcional: ventana nativa real si instala pywebview (ver abajo).
+Pensada para empaquetar como .EXE con PyInstaller.
 
 COMPILAR A .EXE (Windows):
     pip install pyinstaller
     pyinstaller --onefile --name QTO-Honduras qto_honduras.py
     (opcional sin consola:  --noconsole   |  icono: --icon app.ico)
 
+VENTANA:
+    Por defecto abre una ventana propia e independiente (modo app).
+    --tab        fuerza abrir en una pestaña del navegador.
+    --native     prefiere ventana nativa (requiere: pip install pywebview).
+                 Al empaquetar con pywebview añada:
+                 --hidden-import webview.platforms.edgechromium
+    --no-window  solo servidor (sin abrir ventana ni navegador).
+
 EJECUTAR:
     python qto_honduras.py            (o doble clic al .exe)
-    Flags: --port 8765  --no-browser  --data-dir RUTA
+    Flags: --port 8765  --data-dir RUTA  --tab  --native  --no-window
 
 DATOS (portable): carpeta "QTO_datos" junto al .exe / script.
 Si no es escribible, usa %APPDATA%\\QTO_Honduras.
@@ -31,21 +40,27 @@ Verifique siempre con cotización formal del proveedor.
 """
 
 import os, sys, io, re, csv, json, math, time, uuid, gzip, zlib, ssl, socket
-import logging, argparse, threading, webbrowser, traceback
+import logging, argparse, threading, webbrowser, traceback, subprocess, shutil
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime, date
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    import winreg
+except Exception:
+    winreg = None
+
 APP_ID      = "QTO-HN"
 APP_NAME    = "QTO Honduras"
-VERSION     = "1.0.1"
+VERSION     = "1.1.0"
 BASE_DATE   = date(2026, 12, 1)          # fecha de referencia del catálogo base
 UA          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QTO-Honduras/1.0"
 SSL_CTX     = ssl.create_default_context()
 NOW_ISO     = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
 TODAY       = lambda: date.today().isoformat()
 uid         = lambda: uuid.uuid4().hex[:10]
+NATIVE_WIN  = []
 
 # ----------------------------------------------------------------------
 # Rutas de datos (compatible .exe / portable)
@@ -1668,10 +1683,12 @@ PAGE = r'''<!doctype html>
   <li>El tipo de cambio se obtiene de dos APIs públicas; la inflación de Honduras del Banco Mundial y se usa para envejecer precios base antiguos.</li>
   <li>Consultas puntuales con pausa entre peticiones y caché local. Verifique siempre con cotización formal.</li>
  </ul>
- <h3>Empaquetado como .exe</h3>
+ <h3>Ventana y empaquetado .exe</h3>
+ <p>La aplicación abre en ventana propia e independiente (sin pestañas). Si prefiere una pestaña del navegador, ejecútela con <code>--tab</code>. Para ventana nativa real instale <code>pywebview</code> y use <code>--native</code>.</p>
  <pre>pip install pyinstaller
 pyinstaller --onefile --name QTO-Honduras qto_honduras.py
-(Opcional: --noconsole --icon app.ico)</pre>
+(Opcional: --noconsole --icon app.ico)
+Con pywebview: --hidden-import webview.platforms.edgechromium</pre>
  <p>Los datos quedan en la carpeta QTO_datos junto al ejecutable (portable).</p>
  <p id="about"></p>
 </div>
@@ -2227,6 +2244,88 @@ boot().catch(e=>{ document.body.insertAdjacentHTML("afterbegin","<p><b>Error de 
 '''
 
 # ----------------------------------------------------------------------
+# Ventana propia (modo aplicación Edge/Chrome) / nativa opcional
+# ----------------------------------------------------------------------
+def find_app_browser():
+    """Localiza Edge/Chrome/Brave/Vivaldi/Chromium para abrir ventana propia."""
+    if os.name != "nt":
+        for name in ("microsoft-edge","msedge","google-chrome","google-chrome-stable",
+                     "chrome","chromium","chromium-browser","brave-browser","vivaldi"):
+            p = shutil.which(name)
+            if p: return p
+        return None
+    pf   = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    la   = os.environ.get("LOCALAPPDATA", "")
+    paths = [
+      os.path.join(pf86,"Microsoft","Edge","Application","msedge.exe"),
+      os.path.join(pf,  "Microsoft","Edge","Application","msedge.exe"),
+      os.path.join(pf,  "Google","Chrome","Application","chrome.exe"),
+      os.path.join(pf86,"Google","Chrome","Application","chrome.exe"),
+      os.path.join(la,  "Google","Chrome","Application","chrome.exe"),
+      os.path.join(la,  "BraveSoftware","Brave-Browser","Application","brave.exe"),
+      os.path.join(pf,  "BraveSoftware","Brave-Browser","Application","brave.exe"),
+      os.path.join(la,  "Vivaldi","Application","vivaldi.exe"),
+      os.path.join(pf,  "Chromium","Application","chrome.exe"),
+    ]
+    for p in paths:
+        if p and os.path.isfile(p): return p
+    if winreg:
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for exe in ("msedge.exe","chrome.exe"):
+                try:
+                    k = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\"+exe)
+                    v,_ = winreg.QueryValueEx(k,""); winreg.CloseKey(k)
+                    if v and os.path.isfile(v): return v
+                except Exception:
+                    pass
+    for name in ("msedge","chrome"):
+        p = shutil.which(name)
+        if p: return p
+    return None
+
+def launch_app_window(url):
+    """Ventana independiente sin pestañas ni barra de direcciones (modo app)."""
+    exe = find_app_browser()
+    if not exe: return None
+    profile = os.path.join(DATA_DIR, "ventana_perfil")
+    try: os.makedirs(profile, exist_ok=True)
+    except Exception: pass
+    args = [exe,
+            "--app="+url,
+            "--user-data-dir="+profile,
+            "--window-size=1480,940",
+            "--no-first-run","--no-default-browser-check",
+            "--disable-session-crashed-bubble","--disable-infobars",
+            "--noerrdialogs","--disable-features=Translate"]
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        cprint("Ventana propia:", os.path.basename(exe), "(modo aplicación)")
+        return proc
+    except Exception as ex:
+        cprint("No se pudo abrir ventana propia:", ex)
+        return None
+
+def run_native_window(url):
+    """Ventana nativa real si pywebview está instalado. Bloquea hasta cerrarla."""
+    try:
+        import webview
+    except Exception:
+        return False
+    try:
+        win = webview.create_window(APP_NAME, url, width=1480, height=940, min_size=(980,640))
+        NATIVE_WIN.append(win)
+        try: win.events.closed += lambda: SHUTDOWN_EVENT.set()
+        except Exception: pass
+        cprint("Ventana nativa (pywebview).")
+        webview.start()
+        return True
+    except Exception as ex:
+        cprint("Ventana nativa no disponible:", ex)
+        return False
+
+# ----------------------------------------------------------------------
 # Arranque
 # ----------------------------------------------------------------------
 def find_port(preferred):
@@ -2249,7 +2348,10 @@ def main():
     global DATA_DIR, LOG
     ap=argparse.ArgumentParser(description=f"{APP_NAME} v{VERSION}")
     ap.add_argument("--port",type=int,default=8765)
-    ap.add_argument("--no-browser",action="store_true")
+    ap.add_argument("--tab",action="store_true",help="Abrir en pestaña del navegador en vez de ventana propia")
+    ap.add_argument("--native",action="store_true",help="Preferir ventana nativa (requiere pywebview)")
+    ap.add_argument("--no-window","--no-browser",dest="no_window",action="store_true",
+                    help="Solo servidor, sin abrir ventana ni navegador")
     ap.add_argument("--data-dir",default=None)
     ap.add_argument("--version",action="store_true")
     args=ap.parse_args()
@@ -2270,32 +2372,69 @@ def main():
     if existing_instance(args.port):
         url=f"http://127.0.0.1:{args.port}/"
         cprint("Ya hay una instancia abierta:",url)
-        if not args.no_browser: webbrowser.open(url)
+        if not args.no_window:
+            if args.tab:
+                webbrowser.open(url)
+            else:
+                if not launch_app_window(url): webbrowser.open(url)
         return
 
     port=find_port(args.port)
     url=f"http://127.0.0.1:{port}/"
     httpd=ThreadingHTTPServer(("127.0.0.1",port),Handler)
     httpd.daemon_threads=True
+    threading.Thread(target=httpd.serve_forever,kwargs={"poll_interval":0.3},daemon=True).start()
 
     cprint("="*56)
     cprint(f"  {APP_NAME} v{VERSION}")
     cprint(f"  Interfaz: {url}")
     cprint(f"  Datos:    {DATA_DIR}")
-    cprint("  Cierre con Ctrl+C o el botón «Cerrar aplicación».")
+    cprint("  Cierre con la X de la ventana, Ctrl+C o «Cerrar aplicación».")
     cprint("="*56)
 
-    if not args.no_browser:
-        t=threading.Timer(0.6,lambda: webbrowser.open(url)); t.daemon=True; t.start()
+    def watch():
+        SHUTDOWN_EVENT.wait()
+        try: httpd.shutdown()
+        except Exception: pass
+        for w in NATIVE_WIN:
+            try: w.destroy()
+            except Exception: pass
+    threading.Thread(target=watch,daemon=True).start()
 
-    threading.Thread(target=lambda:(SHUTDOWN_EVENT.wait(),httpd.shutdown()),daemon=True).start()
+    proc=None
     try:
-        httpd.serve_forever(poll_interval=0.3)
+        if args.no_window:
+            SHUTDOWN_EVENT.wait()
+        elif args.tab:
+            webbrowser.open(url)
+            SHUTDOWN_EVENT.wait()
+        else:
+            opened=False
+            if args.native:
+                opened=run_native_window(url)      # bloquea hasta cerrar la ventana
+                if opened: SHUTDOWN_EVENT.set()
+            if not opened:
+                proc=launch_app_window(url)
+                if proc:
+                    threading.Thread(target=lambda:(proc.wait(),SHUTDOWN_EVENT.set()),daemon=True).start()
+                    SHUTDOWN_EVENT.wait()
+                else:
+                    if run_native_window(url):
+                        SHUTDOWN_EVENT.set()
+                    else:
+                        cprint("Sin navegador de aplicación disponible; abriendo pestaña.")
+                        webbrowser.open(url)
+                        SHUTDOWN_EVENT.wait()
     except KeyboardInterrupt:
-        pass
+        SHUTDOWN_EVENT.set()
     finally:
+        try: httpd.shutdown()
+        except Exception: pass
         try: httpd.server_close()
         except Exception: pass
+        if proc and proc.poll() is None:
+            try: proc.terminate()
+            except Exception: pass
         persist_settings(); persist_prices()
         cprint("Sesión finalizada.")
 
