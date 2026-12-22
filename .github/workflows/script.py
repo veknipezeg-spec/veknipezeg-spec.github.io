@@ -1,37 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 '''
-Cadastral Converter / Conversor Catastral  v2.0.1
-Smart survey-text understanding engine + municipal cadastral document generator.
-Native tkinter window, default styles, instant startup. PDF engine: fpdf2.
+Cadastral Converter / Conversor Catastral  v2.1.1
+Smart survey-text understanding + municipal cadastral document generator.
+Native tkinter window, default styles, instant startup.
+
+PDF: fpdf2 (auto-installed on first use, incl. inside a frozen .exe).
+     If fpdf2 cannot be obtained, a built-in zero-dependency PDF writer is used,
+     so plan + narrative export always works, even fully offline.
+PDF text import: built-in stdlib extractor (zlib); PyMuPDF used only as backup.
 
 Understands (auto-detected, Spanish & English):
-  - traverse tables in any column order, OCR-garbled plans, station/target pairs
-  - metes-and-bounds narrative, "thence" courses, curves (radius/arc/delta/chord)
-  - quadrant bearings in ~15 notations, compact DDMMSS, trailing NE, gons/grads
-  - bearings & distances written as words ("Norte cuarenta y cinco grados Este")
-  - azimuths, vertex coordinates N/E or E/N, UTM, lat/lon (auto-projected)
-  - flexible JSON / GeoJSON projects
-  - feet / varas / chains / links / yards, area in m2/v2/ha/manzanas/acres/tareas
-  - fuzzy Honduras municipality + department gazetteer (OCR repair)
-  - smart closure repair (quadrant flips, OCR digit fixes, decimal shifts)
-  - multi-lot documents (block splitter + lot selector)
-
-Optional importers (graceful if absent): PyMuPDF (PDF text), pytesseract+PIL (OCR),
-DOCX via stdlib zipfile, DXF R12 read-back.
-Network: connection check, OSM Nominatim geocode/reverse, network date, elevation,
-PyPI version check, webhook test/upload. Fully offline otherwise.
+  garbled/OCR traverse tables in any column order, station/target pairs,
+  metes-and-bounds narrative, curves (radius/arc/delta/chord), 15+ bearing
+  notations, compact DDMMSS, trailing NE, gons, spelled-out numbers,
+  azimuths, coordinates N/E, E/N, UTM, lat/lon, JSON/GeoJSON,
+  feet/varas/chains/links/yards, m2/v2/ha/manzanas/acres/tareas,
+  Honduras municipality gazetteer repair, vara inferred from m2/v2 pair,
+  closure-driven OCR repair, multi-lot block splitting + batch export.
 
 Build .exe:
-  pip install fpdf2 pyinstaller
+  pip install pyinstaller
   pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py
-Optional:  pip install pymupdf pillow pytesseract
 '''
 from __future__ import annotations
-import math, re, json, os, sys, unicodedata, datetime, difflib
+import math, re, json, os, sys, io, zlib, unicodedata, datetime, difflib
 
 APP_NAME = "CadastralConverter"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.1"
 VARA_DEFAULT = 0.835
 
 # ============================ TEXT NORMALIZATION ============================
@@ -47,8 +43,6 @@ _FULLWIDTH = str.maketrans({
     "“": '"', "”": '"', "„": '"', "‘": "'", "’": "'", "´": "'", "′": "'",
     "″": '"', "–": "-", "—": "-", "‑": "-", "−": "-", "…": "...",
     "\u00a0": " ", "\t": " ", "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": ""})
-
-# NFKC maps U+00BA (º) -> "o" and U+00AA (ª) -> "a"; protect degree marks first.
 _DEGREE_CHARS = "ºª˚∘⁰"
 
 def normalize_text(t):
@@ -60,8 +54,7 @@ def normalize_text(t):
     t = t.translate(_FULLWIDTH)
     for ch in _DEGREE_CHARS:
         t = t.replace(ch, "°")
-    t = t.replace("\r\n", "\n").replace("\r", "\n")
-    return t
+    return t.replace("\r\n", "\n").replace("\r", "\n")
 
 # ============================ NUMBER PARSING ================================
 def parse_num(tok):
@@ -136,13 +129,11 @@ def _w2i(tokens, lang):
     return acc + cur if got else None
 
 def words_to_number(s, lang=None):
-    txt = fold(str(s)).replace("-", " ").replace(",", " ")
-    toks = re.findall(r"[a-z]+|\d+", txt)
+    toks = re.findall(r"[a-z]+|\d+", fold(str(s)).replace("-", " ").replace(",", " "))
     if not toks:
         return None
     dec_kw = {"punto", "coma", "point", "dot"}
-    langs = [lang] if lang in ("es", "en") else ["es", "en"]
-    for lg in langs:
+    for lg in ([lang] if lang in ("es", "en") else ["es", "en"]):
         ip = []; dp = []; in_dec = False
         for t in toks:
             if t in dec_kw:
@@ -206,7 +197,6 @@ HONDURAS_DEPTS = ["Atlántida", "Choluteca", "Colón", "Comayagua", "Copán", "C
     "El Paraíso", "Francisco Morazán", "Gracias a Dios", "Intibucá", "Islas de la Bahía",
     "La Paz", "Lempira", "Ocotepeque", "Olancho", "Santa Bárbara", "Valle", "Yoro"]
 DEPT_FIX = {fold(d): d for d in HONDURAS_DEPTS}
-
 _MUNI_RAW = {
  "Atlántida": "La Ceiba|Arizona|El Porvenir|Esparta|Jutiapa|La Masica|San Francisco|Tela",
  "Colón": "Trujillo|Balfate|Iriona|Limón|Sabá|Santa Fe|Santa Rosa de Aguán|Sonaguera|Tocoa|Bonito Oriental",
@@ -231,10 +221,10 @@ for _d, _s in _MUNI_RAW.items():
     for _n in _s.split("|"):
         MUNI_DEPT[fold(_n)] = (_n, _d)
 _MUNI_KEYS = list(MUNI_DEPT.keys())
-
 WORD_FIX = {"alcaldia": "Alcaldía", "paraiso": "Paraíso", "cortes": "Cortés",
     "colon": "Colón", "copan": "Copán", "atlantida": "Atlántida", "intibuca": "Intibucá",
-    "yauyupe": "Yauyupe", "municipal": "Municipal", "gormin": "Garmin", "olanchо": "Olancho"}
+    "yauyupe": "Yauyupe", "municipal": "Municipal", "gormin": "Garmin", "danli": "Danlí",
+    "estacion": "Estación", "cartografico": "Cartográfico", "cartografica": "Cartográfica"}
 
 def _lev(a, b):
     if a == b:
@@ -258,9 +248,7 @@ def fuzzy_place(name, kind="muni"):
         if f in DEPT_FIX:
             return DEPT_FIX[f], DEPT_FIX[f] != name, None
         m = difflib.get_close_matches(f, list(DEPT_FIX.keys()), n=1, cutoff=0.84)
-        if m:
-            return DEPT_FIX[m[0]], True, None
-        return name, False, None
+        return (DEPT_FIX[m[0]], True, None) if m else (name, False, None)
     if f in MUNI_DEPT:
         canon, dept = MUNI_DEPT[f]
         return canon, canon != name, dept
@@ -313,12 +301,7 @@ def parse_date_any(t):
         a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if y < 100:
             y += 2000
-        if a > 12 and b <= 12:
-            d, mo = a, b
-        elif b > 12 and a <= 12:
-            d, mo = b, a
-        else:
-            d, mo = a, b
+        d, mo = (a, b) if not (b > 12 and a <= 12) else (b, a)
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return "%04d-%02d-%02d" % (y, mo, d)
     return None
@@ -339,7 +322,6 @@ _MIN = r"(?:['´′*:]|min(?:utos?|utes?)?\.?|m(?=\s*\d)|-)"
 _SEC = r"(?:[\"″]|''|seg(?:undos?)?\.?|seconds?\.?|s(?=\s*[EOWeow])|-)"
 _NS = r"(?P<ns>N(?:orte|orth)?|S(?:ur|outh)?)"
 _EW = r"(?P<ew>E(?:ste|ast)?|O(?:este)?|W(?:est)?)"
-
 QUAD_RE = re.compile(
     r"(?<![A-Za-z0-9])" + _NS + r"\s*"
     r"(?P<d>\d{1,3}(?:[.,]\d+)?)\s*(?:" + _DEG + r"\s*)?"
@@ -356,7 +338,6 @@ WORD_BEAR_RE = re.compile(
 AZ_RE = re.compile(
     r"(?<![A-Za-z])az(?:imut|imuth)?\.?\s*[:=]?\s*(?P<d>\d{1,3}(?:[.,]\d+)?)"
     r"(?:\s*(?:°|grados?|deg)\s*(?P<m>\d{1,2})\s*(?:'|min)\s*(?P<s>\d{1,2}(?:[.,]\d+)?)\s*(?:\"|seg)?)?", re.I)
-# Gons only: never match the Spanish word "grados" (degrees).
 GON_TOKEN = r"(?:gon(?:es)?|grad(?:ianes|s)?|grades?)"
 GON_RE = re.compile(r"(?<![A-Za-z0-9])(?P<v>\d{1,3}(?:[.,]\d+)?)\s*" + GON_TOKEN + r"\b", re.I)
 GON_WORD_RE = re.compile(r"\b" + GON_TOKEN + r"\b", re.I)
@@ -372,18 +353,16 @@ def _mk_quad(m, style, conf):
         return None
     if ("," in m.group("d") or "." in m.group("d")) and (mm or ss):
         return None
-    az = _quad_azimuth(m.group("ns"), d + mm / 60.0 + ss / 3600.0, m.group("ew"))
-    return {"start": m.start(), "end": m.end(), "az": az, "raw": m.group(0),
-            "conf": conf, "style": style}
+    return {"start": m.start(), "end": m.end(), "conf": conf, "style": style,
+            "raw": m.group(0),
+            "az": _quad_azimuth(m.group("ns"), d + mm / 60.0 + ss / 3600.0, m.group("ew"))}
 
 def _word_body_dms(body):
     if re.search(r"colinda|punto|distancia|adjoin|point|distance|\bcon\b", body, re.I):
         return None
     unit_re = r"(grados?|degrees?|deg|°|minutos?|minutes?|min|'|segundos?|seconds?|sec|\")"
-    parts = re.split(unit_re, body, flags=re.I)
-    vals = {"d": None, "m": None, "s": None}
-    cur = ""
-    for tok in parts:
+    vals = {"d": None, "m": None, "s": None}; cur = ""
+    for tok in re.split(unit_re, body, flags=re.I):
         if not tok:
             continue
         if re.fullmatch(unit_re, tok, re.I):
@@ -396,12 +375,13 @@ def _word_body_dms(body):
         else:
             cur += tok
     if cur.strip():
-        if vals["d"] is None:
-            vals["d"] = words_to_number(cur)
-        elif vals["m"] is None:
-            vals["m"] = words_to_number(cur)
-        elif vals["s"] is None:
-            vals["s"] = words_to_number(cur)
+        for k in ("d", "m", "s"):
+            if vals[k] is None:
+                v = words_to_number(cur)
+                if v is None:
+                    return None
+                vals[k] = v
+                break
         else:
             return None
     if vals["d"] is None:
@@ -428,9 +408,8 @@ def find_bearings(t):
     for m in WORD_BEAR_RE.finditer(t):
         deg = _word_body_dms(m.group("body"))
         if deg is not None:
-            az = _quad_azimuth(m.group("ns"), deg, m.group("ew"))
-            out.append({"start": m.start(), "end": m.end(), "az": az,
-                        "raw": m.group(0), "conf": 0.85, "style": "words"})
+            out.append({"start": m.start(), "end": m.end(), "conf": 0.85, "style": "words",
+                        "raw": m.group(0), "az": _quad_azimuth(m.group("ns"), deg, m.group("ew"))})
     for m in AZ_RE.finditer(t):
         try:
             d = parse_num(m.group("d"))
@@ -438,16 +417,15 @@ def find_bearings(t):
             ss = parse_num(m.group("s")) if m.groupdict().get("s") else 0.0
         except Exception:
             continue
-        az = (d + mm / 60.0 + ss / 3600.0) % 360
-        out.append({"start": m.start(), "end": m.end(), "az": az,
-                    "raw": m.group(0), "conf": 0.9, "style": "azimuth"})
+        out.append({"start": m.start(), "end": m.end(), "conf": 0.9, "style": "azimuth",
+                    "raw": m.group(0), "az": (d + mm / 60.0 + ss / 3600.0) % 360})
     for m in GON_RE.finditer(t):
         try:
             v = parse_num(m.group("v"))
         except Exception:
             continue
-        out.append({"start": m.start(), "end": m.end(), "az": (v * 0.9) % 360,
-                    "raw": m.group(0), "conf": 0.8, "style": "gons"})
+        out.append({"start": m.start(), "end": m.end(), "conf": 0.8, "style": "gons",
+                    "raw": m.group(0), "az": (v * 0.9) % 360})
     out.sort(key=lambda b: (b["start"], -b["conf"], -(b["end"] - b["start"])))
     merged = []
     for b in out:
@@ -467,8 +445,8 @@ def fmt_bearing(az):
     else:
         ns, ew, q = "N", "W", 360.0 - az
     h = int(round(q * 360000)); deg, h = divmod(h, 360000)
-    minute, h = divmod(h, 6000); sec = h / 100.0
-    return "%s%d°%02d'%05.2f\"%s" % (ns, deg, minute, sec, ew)
+    minute, h = divmod(h, 6000)
+    return "%s%d°%02d'%05.2f\"%s" % (ns, deg, minute, h / 100.0, ew)
 
 def fmt_dist(d, dec=2):
     return ("%." + str(dec) + "f") % d
@@ -520,9 +498,8 @@ def repair_chain(sides):
     n = len(sides)
     if n == 0:
         return sides, False
-    ok = (sides[0]["a"] == 1 and all(sides[i]["b"] == sides[i + 1]["a"] for i in range(n - 1))
-          and sides[-1]["b"] == sides[0]["a"])
-    if ok:
+    if (sides[0]["a"] == 1 and all(sides[i]["b"] == sides[i + 1]["a"] for i in range(n - 1))
+            and sides[-1]["b"] == sides[0]["a"]):
         return sides, False
     return [dict(s, a=i + 1, b=(i + 2) if i < n - 1 else 1) for i, s in enumerate(sides)], True
 
@@ -531,6 +508,7 @@ STOP_RE = re.compile(r"\d|Área|Area|Propietario|Owner|Escala|Scale|Total|Fecha|
 HEADER_WORDS = {"lado", "distancia", "rumbo", "poligonal", "datos", "bearing", "distance",
     "side", "area", "área", "propietario", "escala", "total", "fecha", "hoja", "hojo",
     "ubicacion", "ubicación", "equipo", "plano", "trabajo", "mts", "m2", "v2", "q"}
+_OWNER_PREFIX = re.compile(r"^(?:(?:the|la|el|los|las)\s+)?(?:property|propiedad)\s+(?:of|de)\s+", re.I)
 
 def clean_name(s):
     s = re.sub(r"\s+", " ", str(s)).strip(" .,:;-()")
@@ -543,8 +521,10 @@ def clean_name(s):
     toks = [t for t in toks if not t.isdigit() and fold(t.strip(":.,()")) not in ("mts", "m", "m2", "v2", "ft", "varas")]
     if any(fold(t.strip(":.,()")) in HEADER_WORDS for t in toks):
         return ""
-    toks = [fix_word(t) for t in toks]
-    return " ".join(toks)[:80].strip(" .,:;-")
+    return " ".join(fix_word(t) for t in toks)[:80].strip(" .,:;-")
+
+def nb_clean(s):
+    return clean_name(_OWNER_PREFIX.sub("", str(s).strip()))
 
 _AREA_RX = re.compile(r"([\d.,]+)\s*(m2|mt2|mts2|m²|metros\s+cuadrados|square\s+meters|v2|v²|varas\s+cuadradas|square\s+varas|ha|hect[aá]reas?|hectares?|mz|manzanas?|acres?|ac|ft2|pies\s+cuadrados|square\s+feet|km2|tareas?|caballer[ií]as?)\b", re.I)
 
@@ -557,28 +537,32 @@ def extract_meta(text):
         name = (m.group(2) or "").strip()
         if name and not fold(name).startswith("de "):
             meta["lot_name"] = name
-    m2 = v2 = None
+    m2 = v2 = None; got_m2 = got_v2 = False
     for am in _AREA_RX.finditer(t):
         try:
             val = parse_num(am.group(1))
         except Exception:
             continue
         u = fold(am.group(2))
-        conv = area_to_m2(val, u)
         if u in ("v2", "v²", "varascuadradas", "squarevaras"):
             if v2 is None:
-                v2 = val
-        else:
-            if m2 is None:
-                m2 = conv
-                if u not in ("m2", "mt2", "mts2", "m²", "metroscuadrados", "squaremeters"):
-                    notes.append({"code": "area_conv", "unit": am.group(2)})
+                v2 = val; got_v2 = True
+        elif m2 is None:
+            m2 = area_to_m2(val, u); got_m2 = True
+            if u not in ("m2", "mt2", "mts2", "m²", "metroscuadrados", "squaremeters"):
+                notes.append({"code": "area_conv", "unit": am.group(2)})
     am = re.search(r"[AÁ]rea\s*:\s*([\d.,]+)", t, re.I)
     if am and m2 is None:
         try:
-            m2 = parse_num(am.group(1))
+            m2 = parse_num(am.group(1)); got_m2 = True
         except Exception:
             pass
+    if got_m2 and got_v2 and v2 > 0 and m2 > 0:
+        vv = math.sqrt(m2 / v2)
+        if 0.70 < vv < 0.95:
+            meta["_vara"] = "%.5f" % vv
+            if abs(vv - VARA_DEFAULT) > 0.0008:
+                notes.append({"code": "vara_inferred", "v": "%.5f" % vv})
     if m2 is not None:
         meta["area_m2"] = "%.2f" % m2
     if v2 is not None:
@@ -636,12 +620,8 @@ def extract_meta(text):
             tm = re.match(r"(Ing(?:eniero)?\.?(?:\s*Civil)?|Eng\.?|Top[oó]grafo|Surveyor)\s+", sv, re.I)
             if tm:
                 pre = tm.group(0)
-                if re.search(r"civil", pre, re.I):
-                    meta["title"] = "Ing. Civil"
-                elif re.search(r"eng", pre, re.I):
-                    meta["title"] = "Eng."
-                elif re.search(r"ing", pre, re.I):
-                    meta["title"] = "Ing."
+                meta["title"] = ("Ing. Civil" if re.search(r"civil", pre, re.I)
+                                 else "Eng." if re.search(r"eng", pre, re.I) else "Ing.")
                 sv = sv[tm.end():].strip()
             else:
                 meta["title"] = "Ing. Civil" if re.search(r"Ing\.\s*Civil", t) else "Ing."
@@ -670,7 +650,7 @@ def extract_meta(text):
     equip = ""
     m = re.search(r"utilizando(?:\s+una|\s+un)?\s+(.+?)(?=[.\n])", t, re.I) or \
         re.search(r"using(?:\s+a|\s+an)?\s+(.+?)(?=[.\n])", t, re.I) or \
-        re.search(r"(?:Equipo usado|Equipment used)\s*:\s*(.+?)(?=[.\n]|Hoja|Sheet|$)", t, re.I)
+        re.search(r"(?:Equipo usado|Equipo usodo|Equipment used)\s*:\s*(.+?)(?=[.\n]|Hoja|Hojo|Sheet|$)", t, re.I)
     if m:
         equip = m.group(1).strip()
     else:
@@ -680,8 +660,8 @@ def extract_meta(text):
             model = re.sub(r"\betrex\b", "eTrex", m.group(2).strip(), flags=re.I)
             equip = ("GPS %s %s" % (brand, model)).strip()
     if equip:
-        equip = re.sub(r"\bestaci[oó]n\s+total\b", "Estación Total", equip, flags=re.I)
-        meta["equip"] = equip
+        equip = re.sub(r"\bestacion\b", "Estación", equip, flags=re.I)
+        meta["equip"] = re.sub(r"\bestaci[oó]n\s+total\b", "Estación Total", equip, flags=re.I)
     m = re.search(r"se referencia por(?:\s+el|\s+la)?\s+(.+?)(?=[.,\n])", t, re.I) or \
         re.search(r"referenced by(?:\s+the)?\s+(.+?)(?=[.,\n])", t, re.I)
     if m:
@@ -695,7 +675,7 @@ def extract_meta(text):
         streets.append("Camino de Herradura")
     for w in ("Calle", "Carretera", "Avenida", "Quebrada", "Río"):
         for sm in re.finditer(r"\b%s\s+([A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ ]{1,30})" % w, t):
-            nm = clean_name(sm.group(1))
+            nm = nb_clean(sm.group(1))
             if nm:
                 streets.append(w + " " + nm)
         if re.search(r"\b%s\b" % w, t, re.I) and not any(s.startswith(w) for s in streets):
@@ -706,11 +686,11 @@ def extract_meta(text):
     cmap = {"norte": "N", "north": "N", "sur": "S", "south": "S",
             "este": "E", "east": "E", "oeste": "W", "west": "W"}
     for cm in re.finditer(r"al\s+(Norte|Sur|Este|Oeste)\s+(?:con|colinda con|limita con)\s+(.+?)(?=[,;.\n]|\s+y\s+al\b|$)", t, re.I):
-        nm = clean_name(cm.group(2))
+        nm = nb_clean(cm.group(2))
         if nm:
             cards[cmap[fold(cm.group(1))]] = nm
     for cm in re.finditer(r"(?:on|to)\s+the\s+(North|South|East|West)\s*(?:by|with|adjoins|bounded by)?\s+(.+?)(?=[,;.\n]|\s+and\s+|$)", t, re.I):
-        nm = clean_name(cm.group(2))
+        nm = nb_clean(cm.group(2))
         if nm:
             cards[cmap[fold(cm.group(1))]] = nm
     if cards:
@@ -723,6 +703,7 @@ NARR_DIST_RE = re.compile(
     r"(?:distancia(?:\s+es)?\s+de|distance\s+is|a\s+distance\s+of|distancia\s+de)\s+(.+?)\s*"
     r"(?:\(\s*[\d.,]+\s*\w*\s*\)\s*)?(metros?|meters?|mts?\.?|m\b|pies?|feet|foot|ft\.?|varas?|vrs?\.?)", re.I)
 UNIT_AFTER_RE = re.compile(r"^\s*\(?\s*(metros?|meters?|mts?\.?|m\b|pies?|feet|foot|ft\.?|varas?|vrs?\.?|cadenas?|chains?|ch\.?)", re.I)
+NB_RE = re.compile(r"(?:colinda con|adjoins|bounded by|along)\s+(?:la propiedad de\s+|the property of\s+|el\s+|la\s+|los\s+|las\s+|the\s+)?(.+?)(?=[.;\n]|\s+y\s+del\b|\s+and\s+from\b|$)", re.I)
 
 def _dist_from_match(valstr, unit, vara):
     try:
@@ -753,8 +734,7 @@ def _nums_in_region(region, vara):
 # ============================ TRAVERSE TABLE ================================
 def parse_traverse(text, opts=None):
     opts = opts or {}
-    vara = opts.get("vara", VARA_DEFAULT)
-    assume = opts.get("assume_unit", "m")
+    vara = opts.get("vara", VARA_DEFAULT); assume = opts.get("assume_unit", "m")
     t = normalize_text(text)
     bs = find_bearings(t)
     if not bs:
@@ -775,14 +755,12 @@ def parse_traverse(text, opts=None):
         for l in labs:
             if prev_end <= l["start"] and l["end"] <= b["start"]:
                 lab = l
-        pre_start = lab["end"] if lab else prev_end
-        pre = t[pre_start:b["start"]]
+        pre = t[(lab["end"] if lab else prev_end):b["start"]]
         next_lab = None
         for l in labs:
             if b["end"] <= l["start"] < nxt:
                 next_lab = l; break
-        suf_end = next_lab["start"] if next_lab else nxt
-        suf = t[b["end"]:suf_end]
+        suf = t[b["end"]:(next_lab["start"] if next_lab else nxt)]
         dist = None; unit = ""; dist_end = None
         pm = PAREN_DIST_RE.search(suf) or NARR_DIST_RE.search(suf)
         if pm:
@@ -792,8 +770,7 @@ def parse_traverse(text, opts=None):
                 if pm.re is NARR_DIST_RE and not NUM_RE.search(pm.group(1)):
                     notes.append({"code": "words_num"})
         if dist is None:
-            cpre = _nums_in_region(pre, vara)
-            csuf = _nums_in_region(suf, vara)
+            cpre = _nums_in_region(pre, vara); csuf = _nums_in_region(suf, vara)
             pick = None; src = None
             if order == "before":
                 if cpre:
@@ -816,19 +793,18 @@ def parse_traverse(text, opts=None):
             skipped.append(b["raw"]); prev_end = b["end"]; continue
         if unit and fold(unit).rstrip(".") not in ("m", "metro", "metros", "mts", "mt", "meter", "meters"):
             notes.append({"code": "units_conv", "unit": unit})
-        nb = ""
         tail = suf[dist_end:] if dist_end is not None else suf
-        nm = re.search(r"(?:colinda con|adjoins|bounded by|along)\s+(?:la propiedad de\s+|the property of\s+|el\s+|la\s+|the\s+)?(.+?)(?=[.;\n]|\s+y\s+del\b|\s+and\s+from\b|$)", tail, re.I)
+        nb = ""
+        nm = NB_RE.search(tail)
         if nm:
-            nb = clean_name(nm.group(1))
+            nb = nb_clean(nm.group(1))
         if not nb:
             sm = STOP_RE.search(tail)
             nb = clean_name(tail[:sm.start()] if sm else tail)
         if not nb and lab:
             nb = clean_name(re.sub(NUM_RE, " ", pre))
         a, bb = (lab["a"], lab["b"]) if lab else (len(sides) + 1, len(sides) + 2)
-        sides.append({"a": a, "b": bb, "az": b["az"], "dist": dist, "nb": nb,
-                      "conf": b["conf"]})
+        sides.append({"a": a, "b": bb, "az": b["az"], "dist": dist, "nb": nb, "conf": b["conf"]})
         prev_end = b["end"]
     ded = []
     for s in sides:
@@ -878,26 +854,20 @@ def parse_curve(part, tangent_az, opts):
     dirtxt = fold(m.group("dir") or "")
     if not dirtxt:
         head = fold(part[:m.start("r")])
-        if "izquierda" in head or "left" in head:
-            dirtxt = "left"
-        elif "derecha" in head or "right" in head:
-            dirtxt = "right"
-        else:
-            dirtxt = "right"
+        dirtxt = ("left" if ("izquierda" in head or "left" in head) else "right")
     dirn = -1 if dirtxt in ("izquierda", "left") else 1
     n = max(1, int(math.ceil(math.degrees(delta) / 5.0)))
     step = delta / n
     sides = []
     for k in range(n):
-        chord_az = (tangent_az + dirn * (math.degrees(step) / 2 + k * math.degrees(step))) % 360
-        sides.append({"a": 0, "b": 0, "az": chord_az, "dist": 2 * R * math.sin(step / 2),
-                      "nb": "", "curve": True, "conf": 0.8})
+        sides.append({"a": 0, "b": 0, "nb": "", "curve": True, "conf": 0.8,
+                      "az": (tangent_az + dirn * (math.degrees(step) / 2 + k * math.degrees(step))) % 360,
+                      "dist": 2 * R * math.sin(step / 2)})
     return {"sides": sides, "end_az": (tangent_az + dirn * math.degrees(delta)) % 360, "n": n}
 
 def parse_narrative(text, opts=None):
     opts = opts or {}
-    vara = opts.get("vara", VARA_DEFAULT)
-    assume = opts.get("assume_unit", "m")
+    vara = opts.get("vara", VARA_DEFAULT); assume = opts.get("assume_unit", "m")
     t = normalize_text(text)
     parts = re.split(r"(?=(?:Del|From|De)\s+(?:el\s+)?(?:punto|point)|\bThence\b|\bCurva\b|\bCurve\b|\bA\s+continuaci[oó]n\b)", t, flags=re.I)
     sides = []; notes = []; skipped = []; tangent = None; close_flag = False
@@ -917,8 +887,7 @@ def parse_narrative(text, opts=None):
             if re.search(r"punto de (inicio|partida)|point of beginning|\bPOB\b|lugar de inicio", part, re.I):
                 close_flag = True
             continue
-        b = bs[0]
-        seg = part[b["end"]:]
+        b = bs[0]; seg = part[b["end"]:]
         dist = None; unit = ""
         pm = NARR_DIST_RE.search(seg) or PAREN_DIST_RE.search(seg)
         if pm:
@@ -939,9 +908,9 @@ def parse_narrative(text, opts=None):
         if unit and fold(unit).rstrip(".") not in ("m", "metro", "metros", "mts", "mt", "meter", "meters"):
             notes.append({"code": "units_conv", "unit": unit})
         nb = ""
-        nm = re.search(r"(?:colinda con|adjoins|bounded by|along)\s+(?:la propiedad de\s+|the property of\s+|el\s+|la\s+|los\s+|las\s+|the\s+)?(.+?)(?=[.;\n]|\s+y\s+del\b|\s+and\s+from\b|$)", seg, re.I)
+        nm = NB_RE.search(seg)
         if nm:
-            nb = clean_name(nm.group(1))
+            nb = nb_clean(nm.group(1))
         lab = None
         lm = LABEL_RE.search(part[:b["start"]])
         if lm:
@@ -952,23 +921,16 @@ def parse_narrative(text, opts=None):
     if not sides:
         return parse_traverse(text, opts)
     sides, ren = repair_chain(sides)
-    return sides, {"skipped": skipped, "renumbered": ren, "notes": notes,
-                   "close_flag": close_flag}
+    return sides, {"skipped": skipped, "renumbered": ren, "notes": notes, "close_flag": close_flag}
 
 # ============================ COORDINATES ===================================
 def parse_coords(text, order="auto", opts=None):
     opts = opts or {}
     n0 = opts.get("n0", 1000.0); e0 = opts.get("e0", 1000.0)
-    t = normalize_text(text)
-    lines = [l for l in t.splitlines() if l.strip()]
+    lines = [l for l in normalize_text(text).splitlines() if l.strip()]
     header = " ".join(lines[:2]).lower()
     if order == "auto":
-        if re.search(r"\b(x|este|east|e)\b.*\b(y|norte|north|n)\b", header):
-            order = "en"
-        elif re.search(r"\b(y|norte|north|n)\b.*\b(x|este|east|e)\b", header):
-            order = "ne"
-        else:
-            order = "ne"
+        order = "en" if re.search(r"\b(x|este|east|e)\b.*\b(y|norte|north|n)\b", header) else "ne"
     pts = []; notes = []
     for line in lines:
         ls = line.lstrip()
@@ -982,35 +944,28 @@ def parse_coords(text, order="auto", opts=None):
             vals = [parse_num(x) for x in nums]
         except Exception:
             continue
-        if len(vals) >= 3 and vals[0] == int(vals[0]) and 0 < vals[0] < 100000:
-            vals = vals[1:3]
-        else:
-            vals = vals[:2]
+        vals = vals[1:3] if (len(vals) >= 3 and vals[0] == int(vals[0]) and 0 < vals[0] < 100000) else vals[:2]
         pts.append((vals[0], vals[1]))
     if len(pts) < 3:
         return [], {"notes": notes}
     c0 = [p[0] for p in pts]; c1 = [p[1] for p in pts]
     med0 = sorted(c0)[len(c0) // 2]; med1 = sorted(c1)[len(c1) // 2]
-    latlon = all(abs(a) <= 180 and abs(b) <= 180 for a, b in pts) and \
-        (12 <= med0 <= 18 or 12 <= med1 <= 18)
     meta = {}
+    latlon = all(abs(a) <= 180 and abs(b) <= 180 for a, b in pts) and (12 <= med0 <= 18 or 12 <= med1 <= 18)
     if latlon:
         if 12 <= med0 <= 18 and -90 <= med1 <= -83:
-            lats = c0; lons = c1
+            lats, lons = c0, c1
         elif 12 <= med1 <= 18 and -90 <= med0 <= -83:
-            lats = c1; lons = c0
+            lats, lons = c1, c0
         else:
-            lats = c0; lons = c1
+            lats, lons = c0, c1
         lat0 = sum(lats) / len(lats); lon0 = sum(lons) / len(lons)
         k = 111320.0; ke = k * math.cos(math.radians(lat0))
         pts = [((la - lat0) * k + n0, (lo - lon0) * ke + e0) for la, lo in zip(lats, lons)]
         meta["lat0"] = "%.8f" % lat0; meta["lon0"] = "%.8f" % lon0
-        notes.append({"code": "latlon_proj"})
-        order = "ne"
-    elif order in ("auto", "ne"):
-        if 1e5 < med0 < 9e5 and 1e6 < med1 < 1e7:
-            order = "en"
-            notes.append({"code": "utm_detect"})
+        notes.append({"code": "latlon_proj"}); order = "ne"
+    elif order in ("auto", "ne") and 1e5 < med0 < 9e5 and 1e6 < med1 < 1e7:
+        order = "en"; notes.append({"code": "utm_detect"})
     if order == "en":
         pts = [(b, a) for a, b in pts]
     ded = []
@@ -1024,12 +979,11 @@ def parse_coords(text, order="auto", opts=None):
     sides = []
     for i in range(len(pts)):
         n1, e1 = pts[i]; n2, e2 = pts[(i + 1) % len(pts)]
-        dn, de = n2 - n1, e2 - e1
-        d = math.hypot(dn, de)
+        d = math.hypot(n2 - n1, e2 - e1)
         if d <= 1e-9:
             continue
         sides.append({"a": i + 1, "b": (i + 2) if i < len(pts) - 1 else 1,
-                      "az": math.degrees(math.atan2(de, dn)) % 360,
+                      "az": math.degrees(math.atan2(e2 - e1, n2 - n1)) % 360,
                       "dist": round(d, 4), "nb": "", "conf": 0.95})
     return sides, {"notes": notes, "meta": meta}
 
@@ -1038,11 +992,12 @@ def parse_azimuth(text, opts=None):
     opts = opts or {}
     angle = opts.get("angle_unit", "deg")
     t = normalize_text(text)
-    sides = []; notes = []
-    first = t.splitlines()[0].lower() if t.splitlines() else ""
+    lines = t.splitlines()
+    first = lines[0].lower() if lines else ""
     az_first = bool(re.search(r"(azimut|azimuth|rumbo|bearing).*(dist)", first))
-    gon_doc = bool(GON_WORD_RE.search(t))
-    for line in t.splitlines():
+    gon_doc = bool(GON_WORD_RE.search(first))
+    sides = []; notes = []
+    for line in lines:
         lab = LABEL_RE.search(line)
         rest = line[lab.end():] if lab else line
         nums = list(SNUM_RE.finditer(rest))
@@ -1059,17 +1014,14 @@ def parse_azimuth(text, opts=None):
             if dist <= 360 and az > 360:
                 dist, az = az, dist
         if angle == "gons" or gon_doc or GON_WORD_RE.search(rest):
-            az *= 0.9
-            notes.append({"code": "gons"})
+            az *= 0.9; notes.append({"code": "gons"})
         az = az % 360
         if dist <= 0:
             continue
-        nb = clean_name(rest[nums[1].end():])
-        if lab:
-            a = _lab_int(lab.group("a")) or 0; bb = _lab_int(lab.group("b")) or 0
-        else:
-            a = bb = 0
-        sides.append({"a": a, "b": bb, "az": az, "dist": dist, "nb": nb, "conf": 0.9})
+        a = (_lab_int(lab.group("a")) or 0) if lab else 0
+        bb = (_lab_int(lab.group("b")) or 0) if lab else 0
+        sides.append({"a": a, "b": bb, "az": az, "dist": dist,
+                      "nb": nb_clean(rest[nums[1].end():]), "conf": 0.9})
     sides, _ = repair_chain(sides)
     return sides, {"notes": notes}
 
@@ -1130,13 +1082,11 @@ def parse_json_flex(text, opts=None):
                 if g.get("type") == "Polygon":
                     coords = g["coordinates"][0]; break
         if coords:
-            txt = "\n".join("%f %f" % (c[1], c[0]) for c in coords)
-            sides, rep = parse_coords(txt, "ne", opts)
+            sides, rep = parse_coords("\n".join("%f %f" % (c[1], c[0]) for c in coords), "ne", opts)
             return sides, rep.get("meta", {}), rep.get("notes", []) + [{"code": "geojson"}]
     sl = _find_side_list(data)
     if sl:
-        arr, parent = sl
-        sides = []
+        arr, parent = sl; sides = []
         for s in arr:
             if not isinstance(s, dict):
                 continue
@@ -1207,8 +1157,7 @@ def detect_kind(text):
             return "coords_ne", 0.85
         if re.search(r"azimut|azimuth|\baz\b", t, re.I):
             return "azimuth", 0.85
-        lab_ct = sum(1 for l in lines if LABEL_RE.search(l))
-        if lab_ct >= len(lines) * 0.6:
+        if sum(1 for l in lines if LABEL_RE.search(l)) >= len(lines) * 0.6:
             return "azimuth", 0.75
         return "coords_ne", 0.6
     if GON_RE.search(t):
@@ -1221,14 +1170,12 @@ def split_blocks(text):
     if len(heads) >= 2:
         segs = []
         for i, h in enumerate(heads):
-            end = heads[i + 1].start() if i + 1 < len(heads) else len(t)
-            seg = t[h.start():end]
+            seg = t[h.start():(heads[i + 1].start() if i + 1 < len(heads) else len(t))]
             if len(find_bearings(seg)) >= 2:
                 segs.append((h.group(0).strip()[:40], seg))
         if len(segs) >= 2:
             return segs
-    labs = find_labels(t)
-    cuts = [0]; count = 0
+    labs = find_labels(t); cuts = [0]; count = 0
     for l in labs:
         if l["a"] == 1 and l["b"] == 2 and count >= 3:
             cuts.append(l["start"])
@@ -1236,8 +1183,7 @@ def split_blocks(text):
     if len(cuts) > 1:
         segs = []
         for i in range(len(cuts)):
-            end = cuts[i + 1] if i + 1 < len(cuts) else len(t)
-            seg = t[cuts[i]:end]
+            seg = t[cuts[i]:(cuts[i + 1] if i + 1 < len(cuts) else len(t))]
             if len(find_bearings(seg)) >= 3:
                 segs.append(("Block %d" % (len(segs) + 1), seg))
         if len(segs) >= 2:
@@ -1306,13 +1252,11 @@ def smart_repair(sides, n0=1000.0, e0=1000.0, tol=5000, max_rounds=4):
     comp = compute_geometry(cur, n0, e0)
     if comp["err"] < 1e-6 or comp["per"] <= 0 or len(cur) < 3:
         return [], cur
-    cur_err = comp["err"]
-    suggestions = []
+    cur_err = comp["err"]; suggestions = []
     def err_of(trial):
         return compute_geometry(trial, n0, e0)["err"]
     for _ in range(max_rounds):
-        best = None
-        n = len(cur)
+        best = None; n = len(cur)
         for i in range(n):
             s = cur[i]
             trials = [("ns", dict(s, az=(180.0 - s["az"]) % 360)),
@@ -1324,14 +1268,10 @@ def smart_repair(sides, n0=1000.0, e0=1000.0, tol=5000, max_rounds=4):
             for pos in range(len(ds)):
                 if ds[pos].isdigit():
                     for a, b in (("0", "8"), ("1", "7"), ("5", "6"), ("3", "8")):
-                        if ds[pos] == a:
+                        if ds[pos] in (a, b):
+                            other = b if ds[pos] == a else a
                             try:
-                                trials.append(("digit", dict(s, dist=float(ds[:pos] + b + ds[pos + 1:]))))
-                            except Exception:
-                                pass
-                        elif ds[pos] == b:
-                            try:
-                                trials.append(("digit", dict(s, dist=float(ds[:pos] + a + ds[pos + 1:]))))
+                                trials.append(("digit", dict(s, dist=float(ds[:pos] + other + ds[pos + 1:]))))
                             except Exception:
                                 pass
             for kind, ns in trials:
@@ -1353,8 +1293,7 @@ def smart_repair(sides, n0=1000.0, e0=1000.0, tol=5000, max_rounds=4):
         e, i, kind, old, new, trial = best
         if self_intersections(compute_geometry(trial, n0, e0)["verts"]) > 0:
             break
-        suggestions.append({"i": i, "kind": kind, "old": old, "new": new,
-                            "before": cur_err, "after": e})
+        suggestions.append({"i": i, "kind": kind, "old": old, "new": new, "before": cur_err, "after": e})
         cur = trial; cur_err = e
         if cur_err <= comp["per"] / max(tol, 1):
             break
@@ -1368,10 +1307,7 @@ def parse_one(text, mode="auto", opts=None):
     if kind == "json":
         sides, meta, notes = parse_json_flex(text, opts)
     elif kind in ("table", "narrative"):
-        if kind == "narrative":
-            sides, rep = parse_narrative(text, opts)
-        else:
-            sides, rep = parse_traverse(text, opts)
+        sides, rep = (parse_narrative(text, opts) if kind == "narrative" else parse_traverse(text, opts))
         notes += rep.get("notes", [])
         if rep.get("skipped"):
             warnings.append({"code": "skipped", "n": len(rep["skipped"])})
@@ -1380,16 +1316,13 @@ def parse_one(text, mode="auto", opts=None):
         meta, mnotes = extract_meta(text)
         notes += mnotes
         if rep.get("close_flag") and sides:
-            comp = compute_geometry(sides, opts.get("n0", 1000.0), opts.get("e0", 1000.0))
-            cs = infer_closing_side(sides, comp)
+            cs = infer_closing_side(sides, compute_geometry(sides, opts.get("n0", 1000.0), opts.get("e0", 1000.0)))
             if cs:
-                sides.append(cs)
-                sides, _ = repair_chain(sides)
+                sides.append(cs); sides, _ = repair_chain(sides)
                 notes.append({"code": "closing_added"})
     elif kind in ("coords_ne", "coords_en"):
         sides, rep = parse_coords(text, "ne" if kind == "coords_ne" else "en", opts)
-        notes += rep.get("notes", [])
-        meta = rep.get("meta", {})
+        notes += rep.get("notes", []); meta = rep.get("meta", {})
         m2, mn = extract_meta(text)
         for k, v in m2.items():
             if v and not meta.get(k):
@@ -1398,8 +1331,7 @@ def parse_one(text, mode="auto", opts=None):
     elif kind == "azimuth":
         sides, rep = parse_azimuth(text, opts)
         notes += rep.get("notes", [])
-        meta, mn = extract_meta(text)
-        notes += mn
+        meta, mn = extract_meta(text); notes += mn
     else:
         sides = []
     cards = meta.pop("_cardinals", {})
@@ -1408,18 +1340,10 @@ def parse_one(text, mode="auto", opts=None):
         sign = 1 if comp["signed_area"] > 0 else -1
         for s in sides:
             if not s.get("nb"):
-                out_az = (s["az"] + 90 * sign) % 360
-                if out_az >= 315 or out_az < 45:
-                    c = "N"
-                elif out_az < 135:
-                    c = "E"
-                elif out_az < 225:
-                    c = "S"
-                else:
-                    c = "W"
+                o = (s["az"] + 90 * sign) % 360
+                c = "N" if (o >= 315 or o < 45) else "E" if o < 135 else "S" if o < 225 else "W"
                 if c in cards:
-                    s["nb"] = cards[c]
-                    notes.append({"code": "cardinal_assign", "card": c})
+                    s["nb"] = cards[c]; notes.append({"code": "cardinal_assign", "card": c})
     return {"kind": kind, "sides": sides, "meta": meta, "notes": notes,
             "warnings": warnings, "conf": conf}
 
@@ -1428,9 +1352,7 @@ def parse_input(text, mode="auto", opts=None):
     blocks = split_blocks(text)
     def score(seg):
         nb = len(find_bearings(seg))
-        if nb:
-            return nb * 10
-        return len([l for l in seg.splitlines() if len(NUM_RE.findall(l)) >= 2])
+        return nb * 10 if nb else len([l for l in seg.splitlines() if len(NUM_RE.findall(l)) >= 2])
     idx = max(range(len(blocks)), key=lambda i: score(blocks[i][1])) if blocks else 0
     try:
         best = parse_one(blocks[idx][1], mode, opts)
@@ -1445,24 +1367,22 @@ def parse_input(text, mode="auto", opts=None):
             except Exception:
                 continue
             if r["sides"]:
-                best, idx = r, i
-                break
+                best, idx = r, i; break
     if not best["sides"]:
         return {"kind": "unknown", "sides": [], "meta": {}, "warnings": [{"code": "none"}],
                 "notes": [], "blocks": blocks, "chosen": 0, "conf": 0.0}
     if len(blocks) > 1:
         best["notes"].append({"code": "block_split", "n": len(blocks)})
         try:
-            fm, _fn = extract_meta(text)
+            fm, _ = extract_meta(text)
         except Exception:
             fm = {}
-        skip = {"lot_num", "lot_name", "area_m2", "area_v2", "_cardinals"}
+        skip = {"lot_num", "lot_name", "area_m2", "area_v2", "_cardinals", "_vara"}
         for k, v in fm.items():
             if k not in skip and v and not best["meta"].get(k):
                 best["meta"][k] = v
     best["meta"].pop("_cardinals", None)
-    best["blocks"] = blocks
-    best["chosen"] = idx
+    best["blocks"] = blocks; best["chosen"] = idx
     return best
 
 # ============================ NUMBER WORDS OUT ==============================
@@ -1522,13 +1442,11 @@ def _en_int(n):
     return _en_int(mi) + " million" + (" " + _en_int(r) if r else "")
 
 def words_number(value_str, lang, apocope_final=True):
-    s = str(value_str).strip()
-    ip, _, dp = s.partition(".")
-    ip = ip or "0"
+    ip, _, dp = str(value_str).strip().partition(".")
     try:
-        iv = int(ip)
+        iv = int(ip or "0")
     except ValueError:
-        return s
+        return str(value_str)
     if lang == "es":
         iw = _es_int(iv, apocope_final and not dp)
         if dp:
@@ -1580,12 +1498,8 @@ def classify_nb(name):
 def nb_phrase(name, lang):
     k = classify_nb(name)
     if lang == "es":
-        if k == "person":
-            return "la propiedad de " + name
-        return ("la " if k in ("calle", "quebrada") else "el ") + name
-    if k == "person":
-        return "the property of " + name
-    return "the " + STREET_EN.get(fold(name), name)
+        return ("la propiedad de " + name) if k == "person" else (("la " if k in ("calle", "quebrada") else "el ") + name)
+    return ("the property of " + name) if k == "person" else ("the " + STREET_EN.get(fold(name), name))
 
 def join_and(items, lang):
     items = [i for i in items if i]
@@ -1669,8 +1583,7 @@ def gen_narrative(meta, sides, comp, lang, dec, vara_len):
             if s.get("curve"):
                 txt += " (tramo de curva aproximado por cuerdas)."
             sent.append(txt)
-        p2 = ("Los detalles de la poligonal, incluyendo rumbos y distancias, son los siguientes: "
-              + " ".join(sent))
+        p2 = "Los detalles de la poligonal, incluyendo rumbos y distancias, son los siguientes: " + " ".join(sent)
         p3 = ("Las medidas y datos aquí presentados provienen de un levantamiento topográfico "
               "ejecutado con instrumentos de precisión geodésica, utilizando %s. Se establecieron "
               "coordenadas planas en sistema de proyección local y se verificó que el cierre del "
@@ -1715,6 +1628,21 @@ def gen_narrative(meta, sides, comp, lang, dec, vara_len):
           "this survey was %s." % (equip, _g(meta, "sheet")))
     return p1 + "\n" + p2 + "\n" + p3
 
+def _plan_labels(lang):
+    if lang == "es":
+        return ["Propietario", "Área", "Ubicación", "Total de Lotes", "Trabajo de Campo y oficina",
+                "Colegiación", "Escala", "Equipo usado", "Hoja Cartográfica", "Fecha"]
+    return ["Owner", "Area", "Location", "Total Lots", "Field and office work", "License",
+            "Scale", "Equipment used", "Cartographic sheet", "Date"]
+
+def _plan_vals(meta, m2, v2, lang):
+    return [_g(meta, "owner"), "%.2f M2  /  %.2f V2" % (m2, v2),
+            "%s, %s" % (_g(meta, "muni"), _g(meta, "depto")), _g(meta, "total_lots", "1"),
+            "%s %s" % (_g(meta, "title", "Ing."), _g(meta, "surveyor")),
+            "%s %s" % (_g(meta, "lic_body", "C.I.C.H."), _g(meta, "lic_no")),
+            "1:%s" % _g(meta, "scale", "1000"), _g(meta, "equip"), _g(meta, "sheet"),
+            date_display(str(meta.get("date", "")), lang)]
+
 def gen_plan_text(meta, sides, comp, lang, dec, vara_len):
     m2, v2 = effective_areas(meta, comp, vara_len)
     lot = (_g(meta, "lot_num", "?") + " " + _g(meta, "lot_name", "")).strip()
@@ -1728,21 +1656,17 @@ def gen_plan_text(meta, sides, comp, lang, dec, vara_len):
         lbls = ["Owner", "Area", "Location", "Total Lots", "Field and office work", "Scale",
                 "Equipment used", "Cartographic sheet", "Date"]
         calc = "Verification: Computed area %s M2 | Perimeter %s m | Linear closure %.3f m | Precision 1:%s"
-    lines = ["%s — %s %s" % (H[0], "LOTE" if lang == "es" else "LOT", lot), "",
+    lines = ["%s - %s %s" % (H[0], "LOTE" if lang == "es" else "LOT", lot), "",
              "%-6s %-14s %-18s %s" % H[1:]]
     for s in sides:
         lines.append("%-6s %-14s %-18s %s" % ("%d-%d" % (s["a"], s["b"]),
                      fmt_dist(s["dist"], dec), fmt_bearing(s["az"]), s.get("nb", "")))
     lines.append("")
-    prec = "∞" if (comp and comp["prec"] == float("inf")) else ("%d" % round(comp["prec"]) if comp else "-")
-    vals = [_g(meta, "owner"), "%.2f M2   /   %.2f V2" % (m2, v2),
-            "%s, %s" % (_g(meta, "muni"), _g(meta, "depto")), _g(meta, "total_lots", "1"),
-            "%s %s   %s %s" % (_g(meta, "title", "Ing."), _g(meta, "surveyor"),
-                               _g(meta, "lic_body", "C.I.C.H."), _g(meta, "lic_no")),
-            "1:%s" % _g(meta, "scale", "1000"), _g(meta, "equip"), _g(meta, "sheet"),
-            date_display(str(meta.get("date", "")), lang)]
-    for l, v in zip(lbls, vals):
-        lines.append("%s: %s" % (l, v))
+    prec = "inf" if (comp and comp["prec"] == float("inf")) else ("%d" % round(comp["prec"]) if comp else "-")
+    v = _plan_vals(meta, m2, v2, lang)
+    vals = [v[0], v[1], v[2], v[3], v[4] + "   " + v[5], v[6], v[7], v[8], v[9]]
+    for l, val in zip(lbls, vals):
+        lines.append("%s: %s" % (l, val))
     if comp and sides:
         lines += ["", calc % ("%.2f" % comp["area"], "%.2f" % comp["per"], comp["err"], prec)]
     return "\n".join(lines)
@@ -1755,7 +1679,7 @@ def gen_document(meta, sides, comp, style, lang, dec, vara_len):
     return (gen_plan_text(meta, sides, comp, lang, dec, vara_len) + "\n" + "-" * 70 +
             "\n" + gen_narrative(meta, sides, comp, lang, dec, vara_len))
 
-# ============================ EXPORTERS =====================================
+# ============================ PDF (fpdf2) ===================================
 def _pdf_safe(t):
     return normalize_text(t).encode("latin-1", "replace").decode("latin-1")
 
@@ -1779,7 +1703,7 @@ def build_pdf(path, meta, sides, comp, style, lang, dec, vara_len):
     pdf.set_margins(18, 16, 18); pdf.set_auto_page_break(True, margin=18)
     def sketch_page():
         pdf.add_page(); pdf.set_font("helvetica", "B", 13)
-        pdf.cell(0, 9, _pdf_safe(("PLANO CATASTRAL — LOTE %s" if lang == "es" else "CADASTRAL PLAN — LOT %s") % lot), align="C")
+        pdf.cell(0, 9, _pdf_safe(("PLANO CATASTRAL - LOTE %s" if lang == "es" else "CADASTRAL PLAN - LOT %s") % lot), align="C")
         pdf.ln(11)
         bx, by, bw, bh = 18, 27, 179, 90
         pdf.set_line_width(0.3); pdf.rect(bx, by, bw, bh)
@@ -1823,18 +1747,17 @@ def build_pdf(path, meta, sides, comp, style, lang, dec, vara_len):
         pdf.cell(0, 6, _pdf_safe("Datos de Poligonal" if lang == "es" else "Traverse Data")); pdf.ln(7)
         widths = (16, 26, 46, 91)
         heads = ("Lado", "Distancia Mts", "Rumbo", "Colindante") if lang == "es" else ("Side", "Distance (m)", "Bearing", "Adjoining")
-        def table_header():
+        def thead():
             pdf.set_font("helvetica", "B", 8)
             for w, h in zip(widths, heads):
                 pdf.cell(w, 6, _pdf_safe(h), border=1)
             pdf.ln(6)
-        table_header(); pdf.set_font("helvetica", "", 8)
+        thead(); pdf.set_font("helvetica", "", 8)
         for s in sides:
             if pdf.get_y() > 252:
-                pdf.add_page(); table_header(); pdf.set_font("helvetica", "", 8)
-            row = ("%d-%d" % (s["a"], s["b"]), fmt_dist(s["dist"], dec),
-                   fmt_bearing(s["az"]), s.get("nb", "")[:54])
-            for w, v in zip(widths, row):
+                pdf.add_page(); thead(); pdf.set_font("helvetica", "", 8)
+            for w, v in zip(widths, ("%d-%d" % (s["a"], s["b"]), fmt_dist(s["dist"], dec),
+                                     fmt_bearing(s["az"]), s.get("nb", "")[:54])):
                 pdf.cell(w, 5, _pdf_safe(v), border=1)
             pdf.ln(5)
         if comp:
@@ -1846,24 +1769,14 @@ def build_pdf(path, meta, sides, comp, style, lang, dec, vara_len):
         if pdf.get_y() > 225:
             pdf.add_page()
         pdf.ln(3)
-        labels = (["Propietario", "Área", "Ubicación", "Total de Lotes", "Trabajo de Campo y oficina",
-                   "Colegiación", "Escala", "Equipo usado", "Hoja Cartográfica", "Fecha"] if lang == "es" else
-                  ["Owner", "Area", "Location", "Total Lots", "Field and office work", "License",
-                   "Scale", "Equipment used", "Cartographic sheet", "Date"])
-        vals = [_g(meta, "owner"), "%.2f M2  /  %.2f V2" % (m2, v2),
-                "%s, %s" % (_g(meta, "muni"), _g(meta, "depto")), _g(meta, "total_lots", "1"),
-                "%s %s" % (_g(meta, "title", "Ing."), _g(meta, "surveyor")),
-                "%s %s" % (_g(meta, "lic_body", "C.I.C.H."), _g(meta, "lic_no")),
-                "1:%s" % _g(meta, "scale", "1000"), _g(meta, "equip"), _g(meta, "sheet"),
-                date_display(str(meta.get("date", "")), lang)]
-        for lbl, val in zip(labels, vals):
+        for lbl, val in zip(_plan_labels(lang), _plan_vals(meta, m2, v2, lang)):
             if pdf.get_y() > 258:
                 pdf.add_page()
             pdf.set_font("helvetica", "B", 8.5); pdf.cell(52, 5.5, _pdf_safe(lbl + ":"), border=1)
-            pdf.set_font("helvetica", "", 8.5); pdf.cell(127, 5.5, _pdf_safe(val), border=1); pdf.ln(5.5)
+            pdf.set_font("helvetica", "", 8.5); pdf.cell(127, 5.5, _pdf_safe(val[:96]), border=1); pdf.ln(5.5)
     def narrative_pages():
         pdf.add_page(); pdf.set_font("helvetica", "B", 12)
-        pdf.cell(0, 8, _pdf_safe(("DESCRIPCIÓN CATASTRAL — LOTE %s" if lang == "es" else "CADASTRAL DESCRIPTION — LOT %s") % lot), align="C")
+        pdf.cell(0, 8, _pdf_safe(("DESCRIPCION CATASTRAL - LOTE %s" if lang == "es" else "CADASTRAL DESCRIPTION - LOT %s") % lot), align="C")
         pdf.ln(10); pdf.set_font("helvetica", "", 10)
         for para in gen_narrative(meta, sides, comp, lang, dec, vara_len).split("\n"):
             pdf.multi_cell(0, 5.2, _pdf_safe(para)); pdf.ln(2.5)
@@ -1874,6 +1787,373 @@ def build_pdf(path, meta, sides, comp, style, lang, dec, vara_len):
     pdf.output(path)
     return path
 
+# ============================ PDF (built-in fallback) =======================
+_HW = tuple(int(x) for x in (
+ "278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 "
+ "556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 "
+ "722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 "
+ "278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 "
+ "556 556 333 500 278 556 500 722 500 500 500 334 260 334 584").split())
+
+def _tw(s, size, bold=False):
+    w = 0
+    for ch in s:
+        o = ord(ch)
+        w += _HW[o - 32] if 32 <= o <= 126 else 556
+    return w * size / 1000.0 * (1.03 if bold else 1.0)
+
+def _esc(s):
+    return s.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+
+def _wrap(text, size, width, bold=False):
+    out = []
+    for para in text.split("\n"):
+        line = ""
+        for w in para.split(" "):
+            t = (line + " " + w).strip()
+            if _tw(t, size, bold) <= width or not line:
+                line = t
+            else:
+                out.append(line); line = w
+        out.append(line)
+    return out
+
+class MiniPDF:
+    def __init__(self, foot=""):
+        self.pages = []; self.cur = []; self.foot = foot; self.H = 792.0; self.W = 612.0
+    def add_page(self):
+        if self.cur:
+            self.pages.append("\n".join(self.cur))
+        self.cur = []
+    def text(self, x, y, s, size=10, bold=False, align="L", width=0.0):
+        s = _pdf_safe(s)
+        if width and align != "L":
+            w = _tw(s, size, bold)
+            x += (width - w) / 2 if align == "C" else (width - w)
+        self.cur.append("BT /%s %.2f Tf %.2f %.2f Td (%s) Tj ET" %
+                        ("F2" if bold else "F1", size, x, self.H - y, _esc(s)))
+    def line(self, x1, y1, x2, y2, w=0.5):
+        self.cur.append("q %.2f w %.2f %.2f m %.2f %.2f l S Q" % (w, x1, self.H - y1, x2, self.H - y2))
+    def rect(self, x, y, w, h, lw=0.3):
+        self.cur.append("q %.2f w %.2f %.2f %.2f %.2f re S Q" % (lw, x, self.H - y - h, w, h))
+    def cell(self, x, y, w, h, s, size=8, bold=False):
+        self.rect(x, y, w, h, 0.3)
+        txt = str(s)
+        while txt and _tw(txt, size, bold) > w - 4:
+            txt = txt[:-1]
+        self.text(x + 2, y + h - 4, txt, size, bold)
+    def save(self, path):
+        if self.cur:
+            self.pages.append("\n".join(self.cur)); self.cur = []
+        if not self.pages:
+            self.pages = [""]
+        n = len(self.pages)
+        for i in range(n):
+            f = _pdf_safe("%s  |  %d/%d" % (self.foot, i + 1, n))
+            self.pages[i] += "\nBT /F1 8.00 Tf %.2f %.2f Td (%s) Tj ET" % ((612 - _tw(f, 8)) / 2, 22, _esc(f))
+        objs = {}
+        kids = " ".join("%d 0 R" % (5 + 2 * i) for i in range(n))
+        objs[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+        objs[2] = ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, n)).encode("ascii")
+        objs[3] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+        objs[4] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+        for i, content in enumerate(self.pages):
+            pn = 5 + 2 * i; cn = 6 + 2 * i
+            objs[pn] = ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources "
+                        "<< /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>" % cn).encode("ascii")
+            comp = zlib.compress(content.encode("latin-1", "replace"))
+            objs[cn] = b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(comp) + comp + b"\nendstream"
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offs = {}
+        for num in sorted(objs):
+            offs[num] = len(out)
+            out += ("%d 0 obj\n" % num).encode("ascii") + objs[num] + b"\nendobj\n"
+        xref = len(out); mx = max(objs)
+        out += ("xref\n0 %d\n" % (mx + 1)).encode("ascii") + b"0000000000 65535 f \n"
+        for num in range(1, mx + 1):
+            out += ("%010d 00000 n \n" % offs.get(num, 0)).encode("ascii")
+        out += ("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (mx + 1, xref)).encode("ascii")
+        with open(path, "wb") as f:
+            f.write(bytes(out))
+        return path
+
+def build_pdf_mini(path, meta, sides, comp, style, lang, dec, vara_len):
+    m2, v2 = effective_areas(meta, comp, vara_len)
+    lot = (_g(meta, "lot_num", "?") + " " + _g(meta, "lot_name", "")).strip()
+    pdf = MiniPDF("%s - %s" % (_g(meta, "owner", ""), _g(meta, "sheet", "")))
+    M = 51.0; CW = 510.0
+    if style in ("plan", "complete"):
+        pdf.add_page()
+        pdf.text(M, 60, ("PLANO CATASTRAL - LOTE %s" if lang == "es" else "CADASTRAL PLAN - LOT %s") % lot, 13, True, "C", CW)
+        bx, by, bw, bh = M, 76, CW, 250
+        pdf.rect(bx, by, bw, bh, 0.6)
+        if comp and len(sides) >= 2:
+            verts = comp["verts"]
+            ns = [v[0] for v in verts]; es = [v[1] for v in verts]
+            dn = (max(ns) - min(ns)) or 1.0; de = (max(es) - min(es)) or 1.0
+            sc = min((bw - 70) / de, (bh - 70) / dn)
+            ox = bx + bw / 2 - (min(es) + de / 2) * sc
+            oy = by + bh / 2 + (min(ns) + dn / 2) * sc
+            pt = lambda n, e: (ox + e * sc, oy - n * sc)
+            cn = sum(ns) / len(ns); ce = sum(es) / len(es)
+            for i in range(len(sides)):
+                x1, y1 = pt(*verts[i]); x2, y2 = pt(*verts[i + 1]); pdf.line(x1, y1, x2, y2, 1.0)
+            for i, (n, e) in enumerate(verts[:-1]):
+                x, y = pt(n, e); pdf.text(x + 3, y - 3, str(sides[i]["a"]), 7)
+            for i, s in enumerate(sides):
+                n1, e1 = verts[i]; n2, e2 = verts[i + 1]
+                mn, me = (n1 + n2) / 2, (e1 + e2) / 2
+                x, y = pt(mn, me)
+                vn, ve = mn - cn, me - ce; vl = math.hypot(vn, ve) or 1.0
+                pdf.text(x + (ve / vl) * 9, y - (vn / vl) * 9, fmt_dist(s["dist"], dec), 6)
+            ax, ay = bx + bw - 24, by + 34
+            pdf.line(ax, ay + 26, ax, ay, 1.0); pdf.line(ax, ay, ax - 4, ay + 9, 1.0); pdf.line(ax, ay, ax + 4, ay + 9, 1.0)
+            pdf.text(ax - 3, ay - 5, "N", 9, True)
+            nice = 1.0
+            for cand in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000):
+                if cand <= 70.0 / sc:
+                    nice = cand
+            bar = nice * sc; sx, sy = bx + 18, by + bh - 18
+            pdf.line(sx, sy, sx + bar, sy, 1.5); pdf.line(sx, sy - 4, sx, sy + 4, 1.0); pdf.line(sx + bar, sy - 4, sx + bar, sy + 4, 1.0)
+            pdf.text(sx, sy - 7, "%g m" % nice, 7)
+            pdf.text(sx + bar + 8, sy, "1:%d" % max(1, int(round(2834.6 / sc))), 7)
+        y = by + bh + 22
+        pdf.text(M, y, "Datos de Poligonal" if lang == "es" else "Traverse Data", 10, True)
+        y += 8
+        widths = (45, 75, 130, 260)
+        heads = ("Lado", "Distancia Mts", "Rumbo", "Colindante") if lang == "es" else ("Side", "Distance (m)", "Bearing", "Adjoining")
+        def thead(yy):
+            x = M
+            for w, h in zip(widths, heads):
+                pdf.cell(x, yy, w, 15, h, 8, True); x += w
+            return yy + 15
+        y = thead(y)
+        for s in sides:
+            if y > 700:
+                pdf.add_page(); y = thead(60)
+            x = M
+            for w, v in zip(widths, ("%d-%d" % (s["a"], s["b"]), fmt_dist(s["dist"], dec),
+                                     fmt_bearing(s["az"]), s.get("nb", ""))):
+                pdf.cell(x, y, w, 14, v, 8); x += w
+            y += 14
+        if comp:
+            prec = "-" if comp["prec"] == float("inf") else "%d" % round(comp["prec"])
+            ver = ("Area calc. %.2f M2 | Perim. %.2f m | Cierre %.3f m | Precision 1:%s" if lang == "es"
+                   else "Computed area %.2f M2 | Perim. %.2f m | Closure %.3f m | Precision 1:%s")
+            pdf.text(M, y + 10, ver % (comp["area"], comp["per"], comp["err"], prec), 8)
+            y += 18
+        for lbl, val in zip(_plan_labels(lang), _plan_vals(meta, m2, v2, lang)):
+            if y > 720:
+                pdf.add_page(); y = 60
+            pdf.cell(M, y, 150, 15, lbl + ":", 8, True)
+            pdf.cell(M + 150, y, 360, 15, val, 8)
+            y += 15
+    if style in ("narrative", "complete"):
+        pdf.add_page()
+        pdf.text(M, 60, ("DESCRIPCION CATASTRAL - LOTE %s" if lang == "es" else "CADASTRAL DESCRIPTION - LOT %s") % lot, 12, True, "C", CW)
+        y = 84
+        for para in gen_narrative(meta, sides, comp, lang, dec, vara_len).split("\n"):
+            for ln in _wrap(para, 10, CW):
+                if y > 730:
+                    pdf.add_page(); y = 60
+                pdf.text(M, y, ln, 10); y += 14
+            y += 6
+    return pdf.save(path)
+
+def write_pdf(path, meta, sides, comp, style, lang, dec, vara, engine="auto"):
+    if engine != "mini":
+        ok, _ = fpdf_state()
+        if ok:
+            return build_pdf(path, meta, sides, comp, style, lang, dec, vara)
+        if engine == "fpdf2":
+            raise ImportError("fpdf2 required")
+    return build_pdf_mini(path, meta, sides, comp, style, lang, dec, vara)
+
+# ============================ DEPENDENCY BOOTSTRAP ==========================
+PDF_DEPS = (("defusedxml", "defusedxml"), ("fontTools", "fonttools"), ("PIL", "Pillow"), ("fpdf", "fpdf2"))
+
+def data_dir():
+    if os.name == "nt":
+        d = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+    else:
+        d = os.path.join(os.path.expanduser("~"), ".cadastral_converter")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+def vendor_dir():
+    d = os.path.join(data_dir(), "vendor")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+def _vendor_path():
+    d = vendor_dir()
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    try:
+        import importlib
+        importlib.invalidate_caches()
+    except Exception:
+        pass
+
+def _importable(mod):
+    try:
+        import importlib
+        importlib.import_module(mod)
+        return True
+    except Exception:
+        return False
+
+def fpdf_state():
+    _vendor_path()
+    try:
+        import fpdf
+        return True, getattr(fpdf, "__version__", "?")
+    except Exception:
+        return False, ""
+
+def _run_cmd(args, timeout=300):
+    import subprocess
+    try:
+        flags = 0x08000000 if os.name == "nt" else 0
+        p = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=flags)
+        return p.returncode, ((p.stdout or b"") + (p.stderr or b"")).decode("utf-8", "replace")
+    except Exception as ex:
+        return 1, str(ex)
+
+def _find_pythons():
+    import shutil, glob
+    out = []
+    for name in ("python3", "python", "py"):
+        p = shutil.which(name)
+        if p and "WindowsApps" not in p:
+            out.append([p] + (["-3"] if name == "py" else []))
+    if os.name == "nt":
+        pats = [r"C:\Python*\python.exe",
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Python", "Python*", "python.exe"),
+                r"C:\Program Files\Python*\python.exe"]
+        for pat in pats:
+            try:
+                out += [[p] for p in sorted(glob.glob(pat), reverse=True) if "WindowsApps" not in p]
+            except Exception:
+                pass
+    return out
+
+def _pip_install(py, pinned):
+    args = list(py) + ["-m", "pip", "install", "--target", vendor_dir(), "--upgrade",
+                       "--no-input", "--disable-pip-version-check"]
+    if pinned:
+        vi = sys.version_info
+        args += ["--only-binary=:all:", "--python-version", "%d.%d" % (vi.major, vi.minor),
+                 "--implementation", "cp", "--abi", "cp%d%d" % (vi.major, vi.minor),
+                 "--platform", "win_amd64" if sys.maxsize > 2 ** 32 else "win32"]
+    rc, out = _run_cmd(args + ["fpdf2"])
+    return "pip rc=%d %s" % (rc, out[-160:])
+
+def _wheel_tags():
+    vi = sys.version_info
+    cp = "cp%d%d" % (vi.major, vi.minor)
+    if os.name == "nt":
+        plats = ["win_amd64" if sys.maxsize > 2 ** 32 else "win32", "any"]
+    elif sys.platform == "darwin":
+        plats = ["macosx_11_0_arm64", "macosx_10_9_x86_64", "macosx_12_0_arm64",
+                 "macosx_13_0_arm64", "macosx_14_0_arm64", "any"]
+    else:
+        plats = ["manylinux2014_x86_64", "manylinux_2_17_x86_64", "manylinux1_x86_64",
+                 "manylinux2014_aarch64", "manylinux_2_28_x86_64", "any"]
+    return cp, "py%d" % vi.major, plats
+
+def _wheel_score(fn):
+    cp, py, plats = _wheel_tags()
+    p = fn[:-4].split("-")
+    if len(p) < 3:
+        return 0
+    pyt, abit, plt = p[-3].split("."), p[-2].split("."), p[-1].split(".")
+    ps = 0
+    for t in plt:
+        if t == "any":
+            ps = max(ps, 1)
+        elif t in plats:
+            ps = max(ps, 3)
+    if ps == 0 or not any(a in ("none", "abi3", cp) for a in abit):
+        return 0
+    abi3 = "abi3" in abit
+    ys = 0
+    for t in pyt:
+        if t == cp:
+            ys = max(ys, 3)
+        elif abi3 and t.startswith("cp"):
+            ys = max(ys, 2)
+        elif t.startswith("py"):
+            ys = max(ys, 2)
+    return ps * 10 + ys if ys else 0
+
+def _pypi_pick(pkg):
+    st, body = _http("https://pypi.org/pypi/%s/json" % pkg, timeout=25)
+    data = json.loads(body.decode("utf-8"))
+    cands = list(data.get("urls", []))
+    rel = data.get("releases", {}) or {}
+    try:
+        vers = sorted(rel.keys(), reverse=True)[:15]
+    except Exception:
+        vers = list(rel.keys())[:15]
+    for v in vers:
+        cands += rel.get(v, []) or []
+    best = None; bs = 0
+    for f in cands:
+        fn = f.get("filename", "")
+        if not fn.endswith(".whl") or f.get("yanked"):
+            continue
+        s = _wheel_score(fn)
+        if s > bs:
+            bs = s; best = f
+    if not best:
+        raise RuntimeError("no compatible wheel for " + pkg)
+    return best["url"], best["filename"]
+
+def _install_wheel(url, fn):
+    import zipfile
+    st, body = _http(url, timeout=90)
+    z = zipfile.ZipFile(io.BytesIO(body))
+    try:
+        z.extractall(vendor_dir())
+    finally:
+        z.close()
+    _vendor_path()
+
+def bootstrap_fpdf2():
+    _vendor_path()
+    ok, ver = fpdf_state()
+    if ok:
+        return "fpdf2 %s" % ver
+    log = []
+    if not getattr(sys, "frozen", False):
+        log.append(_pip_install([sys.executable], False))
+        ok, ver = fpdf_state()
+        if ok:
+            return "fpdf2 %s (pip)" % ver
+    for py in _find_pythons():
+        log.append(_pip_install(py, os.name == "nt"))
+        ok, ver = fpdf_state()
+        if ok:
+            return "fpdf2 %s (system pip)" % ver
+    for mod, pkg in PDF_DEPS:
+        if _importable(mod):
+            continue
+        url, fn = _pypi_pick(pkg)
+        _install_wheel(url, fn)
+        log.append("wheel " + fn)
+    ok, ver = fpdf_state()
+    if ok:
+        return "fpdf2 %s (wheels)" % ver
+    raise RuntimeError("install failed: " + " | ".join(log)[-300:])
+
+# ============================ OTHER EXPORTS =================================
 def build_dxf(path, sides, comp):
     lines = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009",
              "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"]
@@ -1895,7 +2175,7 @@ def parse_dxf(path):
         raw = [l.strip() for l in f.readlines()]
     pairs = list(zip(raw[0::2], raw[1::2]))
     segs = []; cur = None; poly = []; in_poly = False
-    def flush_poly():
+    def flush():
         pts = [p for p in poly if p[0] is not None and p[1] is not None]
         if len(pts) >= 3:
             for i in range(len(pts)):
@@ -1910,11 +2190,11 @@ def parse_dxf(path):
                 cur = {"10": None, "20": None, "11": None, "21": None}
             elif val == "LWPOLYLINE":
                 if in_poly:
-                    flush_poly()
+                    flush()
                 in_poly = True; poly = []
             elif val in ("ENDSEC", "EOF"):
                 if in_poly:
-                    flush_poly()
+                    flush()
                 in_poly = False; poly = []
         elif code in ("10", "20", "11", "21") and cur is not None:
             try:
@@ -1935,7 +2215,7 @@ def parse_dxf(path):
     if cur and cur.get("done"):
         segs.append(cur)
     if in_poly:
-        flush_poly()
+        flush()
     pts = []
     for s in segs:
         if s.get("10") is None or s.get("20") is None:
@@ -2000,24 +2280,111 @@ def project_json(meta, sides):
             "sides": [dict(s) for s in sides]}
 
 # ============================ FILE READERS ==================================
+def _read_literal(s, i):
+    depth = 1; i += 1; buf = []; n = len(s)
+    mp = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "(": "(", ")": ")", "\\": "\\"}
+    while i < n and depth:
+        ch = s[i]
+        if ch == "\\":
+            nx = s[i + 1] if i + 1 < n else ""
+            if nx in mp:
+                buf.append(mp[nx]); i += 2
+            elif nx in "01234567":
+                j = i + 1; o = ""
+                while j < n and len(o) < 3 and s[j] in "01234567":
+                    o += s[j]; j += 1
+                buf.append(chr(int(o, 8))); i = j
+            elif nx == "\n":
+                i += 2
+            else:
+                buf.append(nx); i += 2
+        elif ch == "(":
+            depth += 1; buf.append(ch); i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth:
+                buf.append(ch)
+            i += 1
+        else:
+            buf.append(ch); i += 1
+    return "".join(buf), i
+
+def _ops_text(c):
+    parts = []; i = 0; n = len(c); last = 0
+    while i < n:
+        if c[i] == "(":
+            s, j = _read_literal(c, i)
+            if parts and re.search(r"\b(Td|TD|Tm|ET)\b|T\*", c[last:i]):
+                parts.append("\n")
+            parts.append(s); last = j; i = j
+        elif c[i] == "<" and not c.startswith("<<", i):
+            j = c.find(">", i)
+            if j < 0:
+                break
+            hx = re.sub(r"[^0-9A-Fa-f]", "", c[i + 1:j])
+            if len(hx) % 2:
+                hx += "0"
+            try:
+                parts.append(bytes.fromhex(hx).decode("latin-1"))
+            except Exception:
+                pass
+            last = j + 1; i = j + 1
+        else:
+            i += 1
+    return "".join(parts)
+
+def pdf_text_stdlib(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"/Encrypt" in data:
+        raise RuntimeError("encrypted PDF")
+    out = []
+    for m in re.finditer(rb"(?<![A-Za-z])stream\r?\n", data):
+        st = m.end(); e = data.find(b"endstream", st)
+        if e < 0:
+            continue
+        raw = data[st:e]
+        try:
+            dec = zlib.decompress(raw)
+        except Exception:
+            try:
+                dec = zlib.decompressobj().decompress(raw)
+            except Exception:
+                dec = raw
+        if b"BT" not in dec and b"Tj" not in dec and b"TJ" not in dec:
+            continue
+        out.append(_ops_text(dec.decode("latin-1", "replace")))
+    txt = "\n".join(out)
+    good = sum(1 for ch in txt if ch.isprintable() or ch in "\n\t ")
+    if not txt.strip() or good / max(1, len(txt)) < 0.75:
+        raise RuntimeError("no usable text layer")
+    return txt
+
+def read_pdf_text(path):
+    try:
+        return pdf_text_stdlib(path)
+    except Exception:
+        pass
+    for name in ("pymupdf", "fitz"):
+        try:
+            mod = __import__(name)
+        except ImportError:
+            continue
+        try:
+            doc = mod.open(path)
+            txt = "\n".join(p.get_text() for p in doc)
+            doc.close()
+        except Exception:
+            continue
+        if txt.strip():
+            return txt
+        break
+    raise RuntimeError("PDF has no extractable text layer. Install PyMuPDF, or import a page image for OCR.")
+
 def read_any_file(path):
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
-        mod = None
-        for name in ("pymupdf", "fitz"):
-            try:
-                mod = __import__(name)
-                break
-            except ImportError:
-                continue
-        if mod is None:
-            raise RuntimeError("PDF import needs PyMuPDF:  pip install pymupdf")
-        doc = mod.open(path)
-        txt = "\n".join(page.get_text() for page in doc)
-        doc.close()
-        if not txt.strip():
-            raise RuntimeError("PDF has no text layer (scanned image). Try an image import with OCR.")
-        return txt
+        return read_pdf_text(path)
     if ext == ".docx":
         import zipfile, html
         with zipfile.ZipFile(path) as z:
@@ -2025,19 +2392,18 @@ def read_any_file(path):
         xml = xml.replace("</w:p>", "\n").replace("</w:tr>", "\n").replace("<w:tab/>", " ")
         return html.unescape(re.sub(r"<[^>]+>", "", xml))
     if ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
+        _vendor_path()
         try:
             from PIL import Image
             import pytesseract
         except ImportError:
             raise RuntimeError("Image OCR needs:  pip install pillow pytesseract  (and Tesseract-OCR)")
         if os.name == "nt":
-            cands = [r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-                     r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-                     os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe")]
-            for c in cands:
+            for c in (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                      r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+                      os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe")):
                 if c and os.path.isfile(c):
-                    pytesseract.pytesseract.tesseract_cmd = c
-                    break
+                    pytesseract.pytesseract.tesseract_cmd = c; break
         img = Image.open(path)
         try:
             return pytesseract.image_to_string(img, lang="spa+eng")
@@ -2046,47 +2412,91 @@ def read_any_file(path):
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         return f.read()
 
-# ============================ SAMPLES =======================================
-SAMPLE_L27 = '''Con el plano cartográfico elaborado debidamente firmado y sellado por el Ing. Civil JUVINI EDGARDO GODOY MEDINA, con colegiación en el C.I.C.H. número 3215, se describe el inmueble conocido como Lote 27 La Cortina. Este terreno tiene un área de tres mil trescientos treinta y siete punto cuarenta y seis metros cuadrados(3337.46 M2), equivalente a cuatro mil setecientos ochenta y seis punto setenta y nueve varas cuadradas(4786.79 V2). La propiedad se encuentra en el municipio de Yauyupe, Departamento de El Paraíso, y pertenece a la Alcaldía Municipal de Yauyupe. Sus colindantes generales incluyen a Wilberto Sierra y el Lote 28 de Alcaldía municipal. Además, el terreno colinda con una Calle y un Camino de Herradura, y se referencia por el Cerro Cusmatú.
-Los detalles de la poligonal, incluyendo rumbos y distancias, son los siguientes: Del punto(1-2), rumbo Norte(N2°52'27.07"E) Este, la distancia es de ocho punto cero dos metros(8.02 Mts).
-Del punto(2-3), rumbo Sur(S31°30'36.19"E) Este, la distancia es de quince punto cincuenta y cinco metros(15.55 Mts). Del punto(3-4), rumbo Sur(S55°58'37.74"E) Este, la distancia es de trece punto cincuenta y tres metros(13.53 Mts). Del punto(4-5), rumbo Norte(N84°44'35.83"E) Este, la distancia es de treinta y siete punto cincuenta y cuatro metros(37.54 Mts). Del punto(5-6), rumbo Sur(S64°06'34.42"E) Este, la distancia es de diecisiete punto cuarenta y ocho metros(17.48 Mts). Del punto(6-7), rumbo Sur(S79°56'40.96"E) Este, la distancia es de cincuenta y ocho punto veinte metros(58.20 Mts). Este tramo colinda con la propiedad de Wilberto Sierra. Del punto(7-8), rumbo Norte(N85°28'16.60"E) Este, la distancia es de catorce punto cincuenta y ocho metros(14.58 Mts). Este tramo también colinda con la propiedad de Wilberto Sierra. Del punto(8-9), rumbo Sur(S84°24'50.39"E) Este, la distancia es de cincuenta y cinco punto treinta y tres metros(55.33 Mts). Este tramo colinda con la propiedad de Wilberto Sierra. Del punto(9-10), rumbo Norte(N84°41'38.47"E) Este, la distancia es de treinta y nueve punto cuarenta y un metros(39.41 Mts). Este tramo colinda con el Lote 28 de Alcaldía municipal. Del punto(10-11), rumbo Sur(S29°51'24.33"W) Oeste, la distancia es de tres punto veintiún metros(3.21 Mts). Este tramo colinda con el Camino de Herradura. Del punto(11-12), rumbo Sur(S79°37'24.02"W) Oeste, la distancia es de noventa y seis punto cero cinco metros (96.05 Mts). Este tramo colinda con el Camino de Herradura. Del punto(12-13), rumbo Norte(N79°15'10.42"W) Oeste, la distancia es de ciento veinticinco punto veintiún metros(125.21 Mts). Este tramo colinda con el Camino de Herradura. Y finalmente, del punto(13-1), rumbo Norte(N39°05'01.23"W) Oeste, la distancia es de treinta y uno punto cincuenta y seis metros (31.56 Mts). Este tramo colinda con la Calle.
-Las medidas y datos aquí presentados provienen de un levantamiento topográfico ejecutado con instrumentos de precisión geodésica, utilizando una Estación GPS Diferencial. La hoja cartográfica empleada para este levantamiento fue la 1636_wgs84.sid.'''
-SAMPLE_L26 = '''Datos de Poligonal
-Lado Distancia Mts       Rumbo51-2    78.38    N89°50'28.93"E A     Jose       2-3    20.41    N62° 13'20.99"E3-4    28.89    N2°21'43.02"E4-5    19.34    N69*55'55.15"E5-6    44.59    S32°14'05.37"E6-7    29.17    S80°23'59.06"W7-8    82.03    S18°50*25.89"W Jose FFlores               3                                                                8-9     42.91    S73°13'28.80"W6                         9-10    7.82    N65°47'50.29"W1                                                                   210-11    17.77    N12°17'48.14"E711-12   26.70    N36°31'27.53"W12-13   40.86    N48°15'03.06"W13-113                 Palma         19.26    N19*40'58.22"E Q Area：7788.33m2                             La Montana Predio Municipal Area：11，170.49                                    inea Calle PTelegraf/60011  Nelson Sanchez y NormaLi Poligonal8Propietario： Alcaldia Municipal de Total de Lotes：110                                                                                            Yauyupe9D                                                                           Trabajo de Campo y oficina：Ing. Juvini Edgardo Godoy Medina        Escala 1：1000CICH 3215Plano Equipo usodo GPS Gormin Etrex 20x1/1Hojo Cortografico 1636_wgs84.sid     Ubicacion： Yauyupe， El Paraiso
-FECHA： 21 de Julio 2025'''
-SAMPLE_COORDS = '''Vertice  Norte     Este
-1  1000.00  1000.00
-2  1100.00  1000.00
-3  1100.00  1150.00
-4  1000.00  1150.00'''
-SAMPLE_AZ = '''1-2  100.00  0.0000
-2-3  150.00  90.0000
-3-4  100.00  180.0000
-4-1  150.00  270.0000'''
-SAMPLE_EN = '''Lot 12 Oak Ridge. Owner: John Smith. Municipality of Danli, Department of El Paraiso.
-The parcel is bounded on the North by Oak Street, on the East by the property of Mary Jones,
-on the South by Pine Street, on the West by the property of Robert Brown.
-Beginning at a point; thence N 45°30'15" E, a distance of one hundred twenty-five point five zero feet (125.50 ft);
-thence S 44°29'45" E, 150.00 feet;
-thence S 45°30'15" W, 125.50 feet;
-thence N 44°29'45" W, 150.00 feet to the point of beginning.
-Surveyor: Eng. Carlos Rivera. License No. 4521. Scale 1:500. Date: March 15, 2025.'''
-SAMPLE_CURVE = '''Lote 7 Curva Demo. Propietario: Alcaldia Municipal de Danli. Municipio de Danli, Departamento de El Paraiso.
-Del punto de inicio; thence N 00°00'00" E, 100.00 meters;
-thence a curve to the right having a radius of 50.00 meters and an arc length of 78.54 meters;
-thence S 00°00'00" E, 150.00 meters;
-thence N 90°00'00" W, 50.00 meters to the point of beginning.
-Escala 1:500. Fecha: 15 de Marzo 2025.'''
-SAMPLE_LATLON = '''Point  Lat  Lon
-1  13.95000  -86.85000
-2  13.95100  -86.85000
-3  13.95100  -86.84900
-4  13.95000  -86.84900'''
-SAMPLE_JSON = '''{"meta":{"lot_num":"5","owner":"Alcaldia Municipal","muni":"Yauyupe","depto":"El Paraiso"},
-"sides":[{"from":1,"to":2,"bearing":"N45-30-15E","distance":"100.00","colindante":"Jose Flores"},
-{"from":2,"to":3,"azimuth":135.0,"length":150.0},
-{"from":3,"to":4,"rumbo":"S45°30'15\\"W","distancia":100.0},
-{"from":4,"to":1,"bearing":"N45°30'15\\"W","dist":150.0}]}'''
+# ============================ GARBLED SAMPLES ===============================
+G1 = '''Datos de Poligonal ． Lote 26 Copantillo ． Propietario： Alcaldia Municipal de Yauyupe ．
+Ubicacion： Yauyupe， El Paraiso ． Total de Lotes： 110 ． Area： 7788.33m2 ／ 11，170.49 v2
+Trabajo de Campo y oficina： Ing. Juvini Edgardo Godoy Medina ． CICH 3215 ． Escala 1：1000
+Equipo usodo GPS Gormin Etrex 20x ． Hojo Cortografico 1636_wgs84.sid ． FECHA： 21 de Julio 2025
+Del punto (1-2) rumbo N89º50 ' 28.93''E ， la distancia es de setenta y ocho punto treinta y ocho metros (78.38 Mts) ． colinda con A Jose ． 3
+Del punto (2-3) rumbo N62° 13'20.99"E ， distancia de veinte punto cuarenta y un metros (20.41 Mts) ．
+Del punto (3-4) rumbo N2º21 ' 43.02"E ， distancia de veintiocho punto ochenta y nueve metros (28.89 Mts) ． 6
+Del punto (4-5) rumbo N69*55'55.15"E ， distancia de diecinueve punto treinta y cuatro metros (19.34 Mts) ．
+Del punto (5-6) rumbo S32°14 ' 05.37''E ， distancia de cuarenta y cuatro punto cincuenta y nueve metros (44.59 Mts) ．
+Del punto (6-7) rumbo S80°23'59.06"W ， distancia de veintinueve punto diecisiete metros (29.17 Mts) ．
+Del punto (7-8) rumbo S18°50*25.89"W ， distancia de ochenta y dos punto cero tres metros (82.03 Mts) ． colinda con Jose FFlores ．
+Del punto (8-9) rumbo S73º13 ' 28.80''W ， distancia de cuarenta y dos punto noventa y un metros (42.91 Mts) ．
+Del punto (9-10) rumbo N65°47'50.29"W ， distancia de siete punto ochenta y dos metros (7.82 Mts) ． 1
+Del punto (10-11) rumbo N12º17 ' 48.14"E ， distancia de diecisiete punto setenta y siete metros (17.77 Mts) ．
+Del punto (11-12) rumbo N36°31'27.53"W ， distancia de veintiseis punto setenta metros (26.70 Mts) ．
+Del punto (12-13) rumbo N48°15 ' 03.06"W ， distancia de cuarenta punto ochenta y seis metros (40.86 Mts) ． colinda con La Montana Predio Municipal ．
+Y finalmente del punto (13-1) rumbo N19*40'58.22"E ， distancia de diecinueve punto veintiseis metros (19.26 Mts) ． colinda con Palma ．'''
+G2 = '''Lote 27 La Cortina． Propietario： Alcaldia Municipal de Yauyupe． Ubicacion： Yauyupe， El Paraiso
+Area： 3337.46m2 ／ 4786.79 v2． Ing. Civil JUVINI EDGARDO GODOY MEDINA， CICH 3215． Escala 1：1000
+utilizando una Estacion GPS Diferencial． Hoja 1636_wgs84.sid． FECHA： 21 de Julio 2025
+se referencia por el Cerro Cusmatu．
+Del punto(1-2)， rumbo Norte(N2º52 ' 27.07"E) Este， la distancia es de ocho punto cero dos metros．
+Del punto(2-3)， rumbo Sur(S31°30 ' 36.19"E) Este， la distancia es de quince punto cincuenta y cinco metros (15.55Mts)． 12
+Del punto(3-4)， rumbo Sur(S55º58 ' 37.74"E) Este， distancia de trece punto cincuenta y tres metros (13.53 Mts)．
+Del punto(4-5)， rumbo Norte(N84°44 '
+35.83"E) Este， la distancia es de treinta y siete punto cincuenta y cuatro metros (37.54 Mts)．
+Del punto(5-6)， rumbo Sur(S64*06'34.42"E) Este， distancia de diecisiete punto cuarenta y ocho metros (17.48 Mts)． 4
+Del punto(6-7)， rumbo Sur(S79°56 ' 40.96''E) Este， distancia de cincuenta y ocho punto veinte metros (58.20 Mts)． colinda con la propiedad de Wilberto Sierra．
+Del punto(7-8)， rumbo Norte(N85º28 ' 16.60"E) Este， distancia de catorce punto cincuenta y ocho metros (14.58 Mts)． colinda con la propiedad de Wilberto Sierra．
+Del punto(8-9)， rumbo Sur(S84°24 ' 50.39"E) Este， distancia de cincuenta y cinco punto treinta y tres metros (55.33 Mts)． colinda con la propiedad de Wilberto Sierra．
+Del punto(9-10)， rumbo Norte(N84°41 ' 38.47''E) Este， distancia de treinta y nueve punto cuarenta y un metros (39.41 Mts)． colinda con el Lote 28 de Alcaldia municipal．
+Del punto(10-11)， rumbo Sur(S29*51'24.33"W) Oeste， distancia de tres punto veintiun metros (3.21 Mts)． colinda con el Camino de Herradura．
+Del punto(11-12)， rumbo Sur(S79°37 ' 24.02"W) Oeste， distancia de noventa y seis punto cero cinco metros (96.05 Mts)． colinda con el Camino de Herradura．
+Del punto(12-13)， rumbo Norte(N79º15 ' 10.42"W) Oeste， distancia de ciento veinticinco punto veintiun metros (125.21 Mts)． colinda con el Camino de Herradura．
+Y finalmente， del punto(13-1)， rumbo Norte(N39°05 ' 01.23"W) Oeste， distancia de treinta y uno punto cincuenta y seis metros (31.56 Mts)． colinda con la Calle．'''
+G3 = '''Lot 12 Oak Ridge． Owner： John Smith ． Municipality of Danli， Department of El Paraiso ．
+Bounded on the North by Oak Street， on the East by the property of Mary Jones，
+on the South by Pine Street， on the West by the property of Robert Brown．
+BEGINNING at a point; THENCE N 45º30 ' 15" E， a distance of one hundred twenty-five point five zero feet (125.50 ft)；
+THENCE S 44°29 ' 45'' E， 150.00 feet； 7
+THENCE S 45*30'15" W， 125.50 feet；
+THENCE N 44°29'45" W， 150.00 feet to the POINT OF BEGINNING．
+Surveyor： Eng. Carlos Rivera ． License No. 4521 ． Scale 1：500 ． Date： March 15， 2025．'''
+G4 = '''Lote 9 Poligonal Mixta． Propietario： Alcaldia Municipal de Danli． Municipio de Danli， Departamento de El Paraiso．
+Del punto (1-2) con rumbo Norte 0 grados Este， la distancia es de cien metros (100.00 Mts)．
+Del punto (2-3) rumbo N900000E， distancia de ciento cincuenta metros (150.00 Mts)．
+Del punto (3-4) con azimut de 200 gon， distancia de cien metros (100.00 Mts)．
+Del punto (4-1) rumbo N 90 00 00 W， distancia de ciento cincuenta metros (150.00 Mts)．
+Escala 1：500． FECHA： 15 de Marzo 2025．'''
+G5 = '''Lote 101 Norte． Propietario： Alcaldia Municipal de Yauyupe． Ubicacion： Yauyupe， El Paraiso．
+Del punto (1-2) rumbo N0º00'00"E， distancia de cien metros (100.00 Mts)．
+Del punto (2-3) rumbo N90*00'00"E， distancia de ciento veinte metros (120.00 Mts)．
+Del punto (3-4) rumbo S0°00 ' 00"E， distancia de cien metros (100.00 Mts)．
+Del punto (4-1) rumbo N90°00'00"W， distancia de ciento veinte metros (120.00 Mts)．
+
+Lote 102 Sur． Propietario： Alcaldia Municipal de Yauyupe．
+Del punto (1-2) rumbo N0°00'00"E， distancia de ochenta metros (80.00 Mts)．
+Del punto (2-3) rumbo N90°00'00"E， distancia de sesenta metros (60.00 Mts)．
+Del punto (3-4) rumbo S0°00'00"E， distancia de ochenta metros (80.00 Mts)．
+Del punto (4-1) rumbo N90°00'00"W， distancia de sesenta metros (60.00 Mts)．
+FECHA： 21 de Julio 2025． Escala 1：1000．'''
+G6 = '''Lote 7 La Curva． Propietario： Alcaldia Municipal de Danli． Municipio de Danli， Departamento de El Paraiso．
+Del punto de inicio; thence N 00º00 ' 00" E， 100.00 varas；
+thence una curva a la derecha con radio de 50.00 varas y longitud de arco de 78.54 varas；
+thence S 00°00'00" E， 150.00 varas；
+thence N 90*00'00" W， 50.00 varas to the point of beginning．
+Escala 1：500． FECHA： 15 de Marzo 2025．'''
+GARBLED = [("g1", G1, 13), ("g2", G2, 13), ("g3", G3, 4),
+           ("g4", G4, 4), ("g5", G5, 4), ("g6", G6, 20)]
+SAMPLES = {k: s for k, s, _ in GARBLED}
+
+def engine_selftest():
+    rows = []
+    for key, sample, expect in GARBLED:
+        try:
+            r = parse_input(sample, "auto", {})
+            sides = r["sides"]
+            c = compute_geometry(sides) if sides else None
+            prec = c["prec"] if c else 0.0
+            ok = len(sides) >= expect and prec >= 5000
+            rows.append((key, len(sides), c["area"] if c else 0.0, prec, ok))
+        except Exception:
+            rows.append((key, 0, 0.0, 0.0, False))
+    return rows
 
 # ============================ GUI ===========================================
 import tkinter as tk
@@ -2104,20 +2514,24 @@ LANG = {"en": {
  "mi_csv": "CSV — Traverse data", "mi_json": "JSON — Project", "mi_dxf": "DXF — CAD polygon (R12)",
  "mi_geojson": "GeoJSON — GIS polygon",
  "mi_exit": "Exit", "mi_paste": "Paste input from clipboard", "mi_copy": "Copy document to clipboard",
- "mi_clear": "Clear all", "mi_ex27": "Load Lote 27 La Cortina (narrative)",
- "mi_ex26": "Load Lote 26 (garbled plan table)", "mi_excoords": "Load coordinate demo",
- "mi_exaz": "Load azimuth demo", "mi_exen": "Load English metes & bounds (feet)",
- "mi_excurve": "Load curve demo (radius + arc)",
- "mi_exll": "Load lat/lon demo", "mi_exjson": "Load flexible JSON demo",
+ "mi_clear": "Clear all",
+ "mi_g1": "Garbled ES narration — Lote 26 Copantillo",
+ "mi_g2": "Garbled ES narration — Lote 27 La Cortina",
+ "mi_g3": "Garbled EN metes & bounds — feet + cardinals",
+ "mi_g4": "Garbled mixed — word bearing, compact, gons",
+ "mi_g5": "Garbled multi-lot — two blocks",
+ "mi_g6": "Garbled curve — varas + radius/arc",
  "mi_parse": "Detect && parse input", "mi_validate": "Validate project",
  "mi_bowditch": "Adjust closure (Bowditch)", "mi_smart": "Smart closure repair",
- "mi_closing": "Infer missing closing side", "mi_netdate": "Fetch network date",
- "mi_check": "Check connection", "mi_en": "English", "mi_es": "Español",
+ "mi_closing": "Infer missing closing side", "mi_selftest": "Engine self-test",
+ "mi_batch": "Batch export all lot blocks (PDF)", "mi_installpdf": "Install PDF engine now",
+ "mi_netdate": "Fetch network date", "mi_check": "Check connection",
+ "mi_en": "English", "mi_es": "Español",
  "mi_about": "About", "mi_guide": "Quick guide", "mi_build": "Build .exe instructions",
  "tb_lang": "Language:", "tb_parse": "Parse input", "tb_validate": "Validate", "tb_pdf": "Export PDF",
  "tab_input": "1. Input && Details", "tab_traverse": "2. Traverse && Results", "tab_sketch": "3. Sketch",
  "tab_preview": "4. Document preview", "tab_network": "5. Network", "tab_settings": "6. Settings",
- "in_hint": "Paste ANY survey data: garbled tables, narrative, bearings (15+ notations), word-numbers, azimuths, gons, coordinates N/E, UTM, lat/lon, JSON/GeoJSON. Auto-detected.",
+ "in_hint": "Paste ANY survey text: garbled OCR narrations, tables, bearings (15+ notations), word-numbers, azimuths, gons, coordinates, UTM, lat/lon, JSON/GeoJSON. Auto-detected.",
  "in_parse": "Detect && parse", "in_file": "Load file…", "in_paste": "Paste", "in_clear": "Clear",
  "in_mode": "Input mode:", "mode_auto": "Auto-detect", "mode_table": "Traverse table",
  "mode_narr": "Narrative text", "mode_az": "Distance + azimuth", "mode_ne": "Coordinates N,E",
@@ -2154,21 +2568,24 @@ LANG = {"en": {
  "n_lib": "PDF engine", "n_libbtn": "Check fpdf2 version online", "n_hook": "Webhook delivery",
  "n_url": "Endpoint URL:", "n_token": "Bearer token (optional):", "n_test": "Send test ping",
  "n_upload": "Upload last exported PDF",
- "n_note": "Privacy: only the place text you search is sent to Nominatim; PDF upload goes only to the URL you configure. Everything else works fully offline.",
+ "n_note": "Privacy: place text goes to Nominatim; the PDF engine is fetched from PyPI only if missing; uploads go only to the URL you set. Everything else works offline.",
  "st_online": "Online", "st_offline": "Offline", "st_unknown": "Unknown", "st_checking": "Checking…",
  "f_opts": "Options", "o_tol": "Closure tolerance 1:", "o_vara": "Vara length (m):",
  "o_n0": "Start North:", "o_e0": "Start East:", "o_dec": "Decimals:",
  "o_angle": "Angle unit:", "au_deg": "Degrees (360)", "au_gon": "Gons / grads (400)",
  "o_unit": "Assume unit for bare distances:", "u_m": "Meters", "u_ft": "Feet", "u_vara": "Varas",
+ "o_pdfengine": "PDF engine:", "pe_auto": "Auto (fpdf2, else built-in)",
+ "pe_fpdf": "fpdf2 only", "pe_mini": "Built-in only",
+ "b_installpdf": "Install fpdf2 now", "pdf_ok": "fpdf2 ready: {v}",
+ "pdf_missing": "fpdf2 not installed (built-in writer available)",
  "o_autoparse": "Auto-parse after paste / file load", "o_autopreview": "Live document preview",
  "o_openafter": "Open file after export", "o_autosave": "Restore session on startup",
  "o_save": "Save settings", "o_reset": "Reset defaults", "o_folder": "Open data folder",
- "o_datafolder": "Data folder: {path}", "ready": "Ready.",
+ "o_datafolder": "Data folder: {path}", "ready": "Ready.", "msg_busy": "A task is already running; please wait.",
  "msg_parsed": "Parsed {n} sides ({kind}, {conf}%). Metadata auto-filled where found.",
  "msg_none": "No usable survey data found. Check the quick guide for supported formats.",
  "msg_exported": "Exported: {path}", "msg_exporterr": "Export failed: {e}",
  "msg_needsides": "At least 3 sides are required to compute an area and export.",
- "msg_needfpdf": "The fpdf2 library is required for PDF export.\nInstall it with:\npip install fpdf2",
  "msg_missing": "Missing fields: {fields}",
  "msg_closure": "Closure precision 1:{prec} is below the tolerance 1:{tol}.",
  "msg_inter": "The polygon self-intersects ({n} crossing(s)).",
@@ -2191,6 +2608,14 @@ LANG = {"en": {
  "msg_adjnone": "Closure is already within numerical precision; nothing to adjust.",
  "msg_confirmnew": "Discard the current project and start a new one?",
  "msg_confirmclear": "Remove all traverse sides?",
+ "msg_installing": "Installing PDF engine…", "msg_installok": "PDF engine ready: {r}",
+ "msg_installfail": "Auto-install failed ({e}). Using the built-in PDF writer.",
+ "msg_usingmini": "Exported with the built-in PDF writer.",
+ "msg_batch_none": "Only one lot block is loaded; nothing to batch.",
+ "msg_batch_dir": "Choose a folder for the batch PDFs",
+ "msg_batch_done": "Batch finished: {n} PDF(s) written. {e}",
+ "st_title": "Engine self-test", "st_run": "Running garbled samples…",
+ "st_head": "Sample            Sides    Area m²      Precision    Result",
  "msg_err": "Error", "msg_info": "Information", "msg_warn": "Warning", "msg_ok": "Done",
  "msg_badbearing": "Invalid bearing. Use N/S d°m's\" E/W, words, or an azimuth 0–360.",
  "msg_baddist": "Invalid distance. Use a positive number.", "msg_selectside": "Select a side in the table first.",
@@ -2211,23 +2636,25 @@ LANG = {"en": {
  "note_dept_infer": "Department inferred from municipality: {dept}.",
  "note_cardinal_assign": "Assigned cardinal-boundary neighbor ({card}).",
  "note_curve_approx": "Curve approximated by {n} chord segments.",
- "note_curve_skip": "A curve was found but lacked radius/arc data or a preceding tangent; skipped.",
+ "note_curve_skip": "A curve lacked radius/arc data or a preceding tangent; skipped.",
  "note_closing_added": "Added computed closing side to point of beginning.",
  "note_dup_removed": "Removed duplicate consecutive side.",
  "note_latlon_proj": "Projected lat/lon to local meters (equirectangular).",
  "note_utm_detect": "Detected UTM-like coordinates; swapped to N,E.",
  "note_block_split": "Document contains {n} lot blocks; selected the largest.",
  "note_area_conv": "Converted area from {unit} to m².",
+ "note_vara_inferred": "Vara length inferred from the m²/v² pair: {v} m (applied).",
  "note_geojson": "Imported GeoJSON polygon.",
  "warn_skipped": "{n} bearing(s) had no usable distance and were skipped.",
  "warn_renumbered": "Side labels were renumbered sequentially.",
  "warn_none": "No usable survey data found.",
  "rep_kind": "Detected: {kind}  (confidence {conf}%)", "rep_sides": "Sides parsed: {n}",
  "rep_notes": "Notes:", "rep_warn": "Warnings:", "rep_clean": "No issues detected.",
+ "rep_area_check": "Stated area {a} m² vs computed {b} m² → deviation {d}%.",
  "about_title": "About", "guide_title": "Quick guide", "build_title": "Build a standalone .exe",
- "about_text": "Cadastral Converter {ver}\nSmart survey-text understanding + municipal cadastral\ndocuments: narrative with numbers spelled out, traverse\ntable, closure/area verification, plan sketch, exports.\nPDF engine: fpdf2. Optional importers: PyMuPDF, OCR.\nNetwork: geocoding, date, elevation, version check, webhook.\nSettings, session and crash log live in your user data folder.",
- "guide_text": "SUPPORTED INPUTS (auto-detected)\n1) Traverse tables — any column order, OCR-garbled plans,\n   station/target pairs, multiple sides per line.\n2) Narrative / metes & bounds — Spanish or English,\n   word-numbers, curves (radius/arc/delta/chord), POB.\n3) Bearings — N45°30'15\"E · N45-30-15E · N 45 30 15 E ·\n   45°30'15\"NE · N453015E · Norte cuarenta y cinco grados Este ·\n   AZ 123.45 · 123.45 gon.\n4) Distance + azimuth per line.\n5) Coordinates N,E / E,N / UTM / lat,lon (auto-projected).\n6) JSON / GeoJSON projects (flexible keys).\nUnits: m, feet, varas, chains, links, yards.\nAreas: m², v², ha, manzanas, acres, tareas, caballerías.\nWORKFLOW\nPaste → Parse → review report → Smart fixes if needed →\nedit sides/metadata → Preview → Export PDF/TXT/CSV/JSON/DXF/GeoJSON.\nImport: TXT, CSV, JSON, DAT, PDF (PyMuPDF), DOCX, DXF, images (OCR).",
- "build_text": "Build a single-file Windows executable:\n1) pip install fpdf2 pyinstaller\n2) pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py\n3) Find the .exe in the dist folder.\nOptional: pip install pymupdf pillow pytesseract\nNotes: fpdf2 is pure Python and bundles automatically.\nOptional importers are bundled only if installed before building.\nSettings/session/log live in %APPDATA%/CadastralConverter.\nIf startup fails, read crash.log in that folder.",
+ "about_text": "Cadastral Converter {ver}\nGarbled-text understanding + municipal cadastral documents:\nplan sheet with scaled polygon sketch, traverse table,\nclosure/area verification and narrative with numbers spelled out.\nPDF: fpdf2, auto-installed on demand; a built-in writer\nkeeps export working offline and inside a frozen .exe.\nPDF text import uses a built-in extractor (PyMuPDF optional).\nNetwork: geocoding, date, elevation, version check, webhook.",
+ "guide_text": "SUPPORTED INPUTS (auto-detected)\n1) Garbled OCR narrations and traverse tables, any column\n   order, station/target pairs, several sides per line.\n2) Metes & bounds, Spanish or English, word-numbers,\n   curves (radius/arc/delta/chord), point of beginning.\n3) Bearings: N45°30'15\"E · N45-30-15E · N 45 30 15 E ·\n   45°30'15\"NE · N453015E · Norte cuarenta y cinco grados Este ·\n   AZ 123.45 · 200 gon.  Marks °, º, ª and * are accepted.\n4) Distance + azimuth per line.\n5) Coordinates N,E / E,N / UTM / lat,lon (auto-projected).\n6) JSON / GeoJSON projects with flexible keys.\nUnits: m, feet, varas, chains, links, yards.\nAreas: m², v², ha, manzanas, acres, tareas, caballerías.\nWORKFLOW\nPaste → Parse → read the report → Smart fixes if needed →\nedit sides/metadata → Preview → Export.\nImport: TXT, CSV, JSON, DAT, PDF, DOCX, DXF, images (OCR).",
+ "build_text": "Build a single-file Windows executable:\n1) pip install pyinstaller\n2) pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py\n3) The .exe is in the dist folder.\nfpdf2 does not need to be installed first: the app fetches it\non first PDF export into %APPDATA%/CadastralConverter/vendor.\nIf it is installed before building, PyInstaller bundles it.\nWithout network the built-in PDF writer is used automatically.\nSettings, session and crash.log live in the same data folder.",
  "lang_en": "English", "lang_es": "Español",
  "kind_table": "traverse table", "kind_narrative": "narrative", "kind_coords_ne": "coordinates N,E",
  "kind_coords_en": "coordinates E,N", "kind_azimuth": "distance + azimuth", "kind_json": "JSON project",
@@ -2243,20 +2670,24 @@ LANG = {"en": {
  "mi_csv": "CSV — Datos de poligonal", "mi_json": "JSON — Proyecto", "mi_dxf": "DXF — Polígono CAD (R12)",
  "mi_geojson": "GeoJSON — Polígono SIG",
  "mi_exit": "Salir", "mi_paste": "Pegar entrada del portapapeles", "mi_copy": "Copiar documento al portapapeles",
- "mi_clear": "Limpiar todo", "mi_ex27": "Cargar Lote 27 La Cortina (narrativa)",
- "mi_ex26": "Cargar Lote 26 (tabla de plano ilegible)", "mi_excoords": "Cargar demo de coordenadas",
- "mi_exaz": "Cargar demo de azimuts", "mi_exen": "Cargar metes & bounds en inglés (pies)",
- "mi_excurve": "Cargar demo de curva (radio + arco)",
- "mi_exll": "Cargar demo lat/lon", "mi_exjson": "Cargar demo JSON flexible",
+ "mi_clear": "Limpiar todo",
+ "mi_g1": "Narrativa ES ilegible — Lote 26 Copantillo",
+ "mi_g2": "Narrativa ES ilegible — Lote 27 La Cortina",
+ "mi_g3": "Metes & bounds EN ilegible — pies + cardinales",
+ "mi_g4": "Mixto ilegible — rumbo en palabras, compacto, gons",
+ "mi_g5": "Multi-lote ilegible — dos bloques",
+ "mi_g6": "Curva ilegible — varas + radio/arco",
  "mi_parse": "Detectar y analizar entrada", "mi_validate": "Validar proyecto",
  "mi_bowditch": "Ajustar cierre (Bowditch)", "mi_smart": "Reparación inteligente de cierre",
- "mi_closing": "Inferir lado de cierre faltante", "mi_netdate": "Obtener fecha de red",
- "mi_check": "Verificar conexión", "mi_en": "English", "mi_es": "Español",
+ "mi_closing": "Inferir lado de cierre faltante", "mi_selftest": "Autoprueba del motor",
+ "mi_batch": "Exportar todos los bloques de lote (PDF)", "mi_installpdf": "Instalar motor PDF ahora",
+ "mi_netdate": "Obtener fecha de red", "mi_check": "Verificar conexión",
+ "mi_en": "English", "mi_es": "Español",
  "mi_about": "Acerca de", "mi_guide": "Guía rápida", "mi_build": "Instrucciones para crear .exe",
  "tb_lang": "Idioma:", "tb_parse": "Analizar entrada", "tb_validate": "Validar", "tb_pdf": "Exportar PDF",
  "tab_input": "1. Entrada y Detalles", "tab_traverse": "2. Poligonal y Resultados", "tab_sketch": "3. Croquis",
  "tab_preview": "4. Vista del documento", "tab_network": "5. Red", "tab_settings": "6. Ajustes",
- "in_hint": "Pegue CUALQUIER dato: tablas ilegibles, narrativa, rumbos (15+ notaciones), números en palabras, azimuts, gons, coordenadas N/E, UTM, lat/lon, JSON/GeoJSON. Detección automática.",
+ "in_hint": "Pegue CUALQUIER texto: narrativas OCR ilegibles, tablas, rumbos (15+ notaciones), números en palabras, azimuts, gons, coordenadas, UTM, lat/lon, JSON/GeoJSON. Detección automática.",
  "in_parse": "Detectar y analizar", "in_file": "Cargar archivo…", "in_paste": "Pegar", "in_clear": "Limpiar",
  "in_mode": "Modo de entrada:", "mode_auto": "Detección automática", "mode_table": "Tabla de poligonal",
  "mode_narr": "Texto narrativo", "mode_az": "Distancia + azimut", "mode_ne": "Coordenadas N,E",
@@ -2293,21 +2724,24 @@ LANG = {"en": {
  "n_lib": "Motor PDF", "n_libbtn": "Verificar versión de fpdf2 en línea", "n_hook": "Entrega por webhook",
  "n_url": "URL del endpoint:", "n_token": "Token Bearer (opcional):", "n_test": "Enviar ping de prueba",
  "n_upload": "Subir el último PDF exportado",
- "n_note": "Privacidad: solo el texto del lugar buscado se envía a Nominatim; el PDF se sube únicamente a la URL que usted configure. Todo lo demás funciona sin conexión.",
+ "n_note": "Privacidad: el texto del lugar va a Nominatim; el motor PDF se descarga de PyPI solo si falta; las subidas van solo a la URL que usted configure. Todo lo demás funciona sin conexión.",
  "st_online": "En línea", "st_offline": "Sin conexión", "st_unknown": "Desconocido", "st_checking": "Verificando…",
  "f_opts": "Opciones", "o_tol": "Tolerancia de cierre 1:", "o_vara": "Longitud de vara (m):",
  "o_n0": "Norte inicial:", "o_e0": "Este inicial:", "o_dec": "Decimales:",
  "o_angle": "Unidad angular:", "au_deg": "Grados (360)", "au_gon": "Gons / gradianes (400)",
  "o_unit": "Unidad para distancias sin unidad:", "u_m": "Metros", "u_ft": "Pies", "u_vara": "Varas",
+ "o_pdfengine": "Motor PDF:", "pe_auto": "Automático (fpdf2 o integrado)",
+ "pe_fpdf": "Solo fpdf2", "pe_mini": "Solo integrado",
+ "b_installpdf": "Instalar fpdf2 ahora", "pdf_ok": "fpdf2 listo: {v}",
+ "pdf_missing": "fpdf2 no instalado (escritor integrado disponible)",
  "o_autoparse": "Analizar automáticamente tras pegar / cargar", "o_autopreview": "Vista previa en vivo",
  "o_openafter": "Abrir archivo tras exportar", "o_autosave": "Restaurar sesión al iniciar",
  "o_save": "Guardar ajustes", "o_reset": "Restaurar predeterminados", "o_folder": "Abrir carpeta de datos",
- "o_datafolder": "Carpeta de datos: {path}", "ready": "Listo.",
+ "o_datafolder": "Carpeta de datos: {path}", "ready": "Listo.", "msg_busy": "Ya hay una tarea en curso; espere por favor.",
  "msg_parsed": "Se analizaron {n} lados ({kind}, {conf}%). Metadatos completados donde se encontraron.",
  "msg_none": "No se encontraron datos topográficos utilizables. Consulte la guía rápida.",
  "msg_exported": "Exportado: {path}", "msg_exporterr": "Error al exportar: {e}",
  "msg_needsides": "Se requieren al menos 3 lados para calcular el área y exportar.",
- "msg_needfpdf": "La biblioteca fpdf2 es necesaria para exportar PDF.\nInstálela con:\npip install fpdf2",
  "msg_missing": "Campos faltantes: {fields}",
  "msg_closure": "La precisión de cierre 1:{prec} es inferior a la tolerancia 1:{tol}.",
  "msg_inter": "El polígono se auto-interseca ({n} cruce(s)).",
@@ -2330,6 +2764,14 @@ LANG = {"en": {
  "msg_adjnone": "El cierre ya está dentro de la precisión numérica; nada que ajustar.",
  "msg_confirmnew": "¿Descartar el proyecto actual y crear uno nuevo?",
  "msg_confirmclear": "¿Eliminar todos los lados de la poligonal?",
+ "msg_installing": "Instalando motor PDF…", "msg_installok": "Motor PDF listo: {r}",
+ "msg_installfail": "Falló la instalación automática ({e}). Se usará el escritor PDF integrado.",
+ "msg_usingmini": "Exportado con el escritor PDF integrado.",
+ "msg_batch_none": "Solo hay un bloque de lote cargado; nada que exportar en lote.",
+ "msg_batch_dir": "Elija la carpeta para los PDF del lote",
+ "msg_batch_done": "Lote terminado: {n} PDF(s) escritos. {e}",
+ "st_title": "Autoprueba del motor", "st_run": "Ejecutando ejemplos ilegibles…",
+ "st_head": "Ejemplo           Lados    Área m²      Precisión    Resultado",
  "msg_err": "Error", "msg_info": "Información", "msg_warn": "Advertencia", "msg_ok": "Listo",
  "msg_badbearing": "Rumbo inválido. Use N/S d°m's\" E/W, palabras, o un azimut 0–360.",
  "msg_baddist": "Distancia inválida. Use un número positivo.", "msg_selectside": "Seleccione primero un lado de la tabla.",
@@ -2350,23 +2792,25 @@ LANG = {"en": {
  "note_dept_infer": "Departamento inferido del municipio: {dept}.",
  "note_cardinal_assign": "Colindante cardinal asignado ({card}).",
  "note_curve_approx": "Curva aproximada por {n} cuerdas.",
- "note_curve_skip": "Se encontró una curva sin radio/arco o sin tangente previa; omitida.",
+ "note_curve_skip": "Una curva no tenía radio/arco o tangente previa; omitida.",
  "note_closing_added": "Se agregó el lado de cierre calculado al punto de inicio.",
  "note_dup_removed": "Se eliminó un lado consecutivo duplicado.",
  "note_latlon_proj": "Lat/lon proyectado a metros locales (equirrectangular).",
  "note_utm_detect": "Coordenadas tipo UTM detectadas; intercambiadas a N,E.",
  "note_block_split": "El documento contiene {n} bloques de lote; se seleccionó el mayor.",
  "note_area_conv": "Área convertida de {unit} a m².",
+ "note_vara_inferred": "Longitud de vara inferida del par m²/v²: {v} m (aplicada).",
  "note_geojson": "Polígono GeoJSON importado.",
  "warn_skipped": "{n} rumbo(s) sin distancia utilizable fueron omitidos.",
  "warn_renumbered": "Los lados fueron renumerados secuencialmente.",
  "warn_none": "No se encontraron datos topográficos utilizables.",
  "rep_kind": "Detectado: {kind}  (confianza {conf}%)", "rep_sides": "Lados analizados: {n}",
  "rep_notes": "Notas:", "rep_warn": "Advertencias:", "rep_clean": "Sin problemas detectados.",
+ "rep_area_check": "Área declarada {a} m² vs calculada {b} m² → desviación {d}%.",
  "about_title": "Acerca de", "guide_title": "Guía rápida", "build_title": "Crear un .exe independiente",
- "about_text": "Conversor Catastral {ver}\nComprensión inteligente de texto topográfico +\ndocumentos catastrales municipales: narrativa con números\nen palabras, tabla de poligonal, verificación de cierre y\nárea, croquis y exportaciones.\nMotor PDF: fpdf2. Importadores opcionales: PyMuPDF, OCR.\nRed: geocodificación, fecha, elevación, versión, webhook.\nAjustes, sesión y registro de fallos viven en su carpeta de datos.",
- "guide_text": "ENTRADAS SOPORTADAS (detección automática)\n1) Tablas de poligonal — cualquier orden de columnas,\n   planos ilegibles por OCR, pares estación/visado,\n   varios lados por línea.\n2) Narrativa / metes & bounds — español o inglés,\n   números en palabras, curvas (radio/arco/delta/cuerda), POB.\n3) Rumbos — N45°30'15\"E · N45-30-15E · N 45 30 15 E ·\n   45°30'15\"NE · N453015E · Norte cuarenta y cinco grados Este ·\n   AZ 123.45 · 123.45 gon.\n4) Distancia + azimut por línea.\n5) Coordenadas N,E / E,N / UTM / lat,lon (proyectadas).\n6) Proyectos JSON / GeoJSON (claves flexibles).\nUnidades: m, pies, varas, cadenas, links, yardas.\nÁreas: m², v², ha, manzanas, acres, tareas, caballerías.\nFLUJO\nPegar → Analizar → revisar informe → Correcciones inteligentes →\neditar lados/metadatos → Vista previa → Exportar PDF/TXT/CSV/JSON/DXF/GeoJSON.\nImportar: TXT, CSV, JSON, DAT, PDF (PyMuPDF), DOCX, DXF, imágenes (OCR).",
- "build_text": "Crear un ejecutable de Windows de un solo archivo:\n1) pip install fpdf2 pyinstaller\n2) pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py\n3) El .exe queda en la carpeta dist.\nOpcional: pip install pymupdf pillow pytesseract\nNotas: fpdf2 es Python puro y se incluye automáticamente.\nLos importadores opcionales se incluyen solo si están instalados antes de compilar.\nAjustes/sesión/registro viven en %APPDATA%/CadastralConverter.\nSi el inicio falla, lea crash.log en esa carpeta.",
+ "about_text": "Conversor Catastral {ver}\nComprensión de texto ilegible + documentos catastrales\nmunicipales: plano con croquis a escala, tabla de poligonal,\nverificación de cierre y área, y narrativa con números en palabras.\nPDF: fpdf2, autoinstalado cuando se necesita; un escritor\nintegrado mantiene la exportación sin conexión y dentro del .exe.\nLa importación de PDF usa un extractor integrado (PyMuPDF opcional).\nRed: geocodificación, fecha, elevación, versión, webhook.",
+ "guide_text": "ENTRADAS SOPORTADAS (detección automática)\n1) Narrativas OCR ilegibles y tablas de poligonal, cualquier\n   orden de columnas, pares estación/visado, varios lados por línea.\n2) Metes & bounds, español o inglés, números en palabras,\n   curvas (radio/arco/delta/cuerda), punto de inicio.\n3) Rumbos: N45°30'15\"E · N45-30-15E · N 45 30 15 E ·\n   45°30'15\"NE · N453015E · Norte cuarenta y cinco grados Este ·\n   AZ 123.45 · 200 gon.  Se aceptan marcas °, º, ª y *.\n4) Distancia + azimut por línea.\n5) Coordenadas N,E / E,N / UTM / lat,lon (proyectadas).\n6) Proyectos JSON / GeoJSON con claves flexibles.\nUnidades: m, pies, varas, cadenas, links, yardas.\nÁreas: m², v², ha, manzanas, acres, tareas, caballerías.\nFLUJO\nPegar → Analizar → leer el informe → Correcciones inteligentes →\neditar lados/metadatos → Vista previa → Exportar.\nImportar: TXT, CSV, JSON, DAT, PDF, DOCX, DXF, imágenes (OCR).",
+ "build_text": "Crear un ejecutable de Windows de un solo archivo:\n1) pip install pyinstaller\n2) pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py\n3) El .exe queda en la carpeta dist.\nNo hace falta instalar fpdf2 antes: la app lo descarga en la\nprimera exportación a %APPDATA%/CadastralConverter/vendor.\nSi se instala antes de compilar, PyInstaller lo incluye.\nSin red se usa automáticamente el escritor PDF integrado.\nAjustes, sesión y crash.log viven en la misma carpeta de datos.",
  "lang_en": "English", "lang_es": "Español",
  "kind_table": "tabla de poligonal", "kind_narrative": "narrativa", "kind_coords_ne": "coordenadas N,E",
  "kind_coords_en": "coordenadas E,N", "kind_azimuth": "distancia + azimut", "kind_json": "proyecto JSON",
@@ -2379,35 +2823,22 @@ MODE_KEYS = ["auto", "table", "narrative", "azimuth", "coords_ne", "coords_en", 
 MODE_TR = ["mode_auto", "mode_table", "mode_narr", "mode_az", "mode_ne", "mode_en", "mode_json"]
 STYLE_KEYS = ["narrative", "plan", "complete"]
 STYLE_TR = ["st_narr", "st_plan", "st_full"]
-DL_KEYS = ["auto", "es", "en"]
-DL_TR = ["dl_auto", "dl_es", "dl_en"]
-ANGLE_KEYS = ["deg", "gons"]
-ANGLE_TR = ["au_deg", "au_gon"]
-UNIT_KEYS = ["m", "ft", "vara"]
-UNIT_TR = ["u_m", "u_ft", "u_vara"]
+DL_KEYS = ["auto", "es", "en"]; DL_TR = ["dl_auto", "dl_es", "dl_en"]
+ANGLE_KEYS = ["deg", "gons"]; ANGLE_TR = ["au_deg", "au_gon"]
+UNIT_KEYS = ["m", "ft", "vara"]; UNIT_TR = ["u_m", "u_ft", "u_vara"]
+ENG_KEYS = ["auto", "fpdf2", "mini"]; ENG_TR = ["pe_auto", "pe_fpdf", "pe_mini"]
+EX_KEYS = ["g1", "g2", "g3", "g4", "g5", "g6"]
 
 def default_settings():
     return {"lang": "en", "doc_lang": "es", "style": "complete", "tol": 5000,
             "vara": VARA_DEFAULT, "n0": 1000.0, "e0": 1000.0, "dec": 2,
-            "angle_unit": "deg", "assume_unit": "m",
+            "angle_unit": "deg", "assume_unit": "m", "pdf_engine": "auto",
             "autoparse": True, "autopreview": True, "openafter": True,
             "autosave": True, "hook_url": "", "hook_token": "", "geo": ""}
 
-def data_dir():
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", os.path.expanduser("~"))
-        d = os.path.join(base, APP_NAME)
-    else:
-        d = os.path.join(os.path.expanduser("~"), ".cadastral_converter")
-    try:
-        os.makedirs(d, exist_ok=True)
-    except Exception:
-        pass
-    return d
-
 def _http(url, data=None, headers=None, timeout=8):
     import urllib.request
-    h = {"User-Agent": "CadastralConverter/2.0 (tkinter desktop app)"}
+    h = {"User-Agent": "CadastralConverter/2.1 (tkinter desktop app)"}
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, data=data, headers=h)
@@ -2417,24 +2848,13 @@ def _http(url, data=None, headers=None, timeout=8):
 class App:
     def __init__(self, root):
         self.root = root
-        self.reg = []
-        self.q = queue.Queue()
-        self._cbs = {}
-        self.busy = set()
-        self.sides = []
-        self.comp = None
-        self.last_pdf = None
-        self.project_path = None
-        self.geo_results = []
-        self.net_state = "unknown"
-        self._pv_job = None
-        self._parsing = False
-        self._drag = None
-        self.blocks = [("1", "")]
-        self.report = {}
+        self.reg = []; self.q = queue.Queue(); self._cbs = {}; self.busy = set()
+        self.sides = []; self.comp = None; self.last_pdf = None; self.project_path = None
+        self.geo_results = []; self.net_state = "unknown"
+        self._pv_job = None; self._parsing = False; self._drag = None
+        self.blocks = [("1", "")]; self.report = {}
         self.data_dir = data_dir()
-        self.settings = default_settings()
-        self._load_settings()
+        self.settings = default_settings(); self._load_settings()
         self.lang = self.settings.get("lang", "en")
         if self.lang not in ("en", "es"):
             self.lang = "en"
@@ -2451,6 +2871,9 @@ class App:
         self.unit_key = self.settings.get("assume_unit", "m")
         if self.unit_key not in UNIT_KEYS:
             self.unit_key = "m"
+        self.eng_key = self.settings.get("pdf_engine", "auto")
+        if self.eng_key not in ENG_KEYS:
+            self.eng_key = "auto"
         self.sk = {"zoom": 1.0, "px": 0.0, "py": 0.0}
         self.vars = {k: tk.StringVar() for k in META_KEYS}
         self.ov = {
@@ -2476,12 +2899,9 @@ class App:
                                 level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         except Exception:
             pass
-        self._build()
-        self._binds()
-        self.retranslate()
-        restored = self._restore_session() if self.settings["autosave"] else False
-        if not restored:
-            self.load_example("l27", silent=True)
+        self._build(); self._binds(); self.retranslate()
+        if not (self.settings["autosave"] and self._restore_session()):
+            self.load_example("g1", silent=True)
         self.root.after(80, self._poll)
         self.root.after(400, self.check_conn)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -2581,7 +3001,7 @@ class App:
         self.mode_cb = ttk.Combobox(row, state="readonly", width=22, values=[self.tr(k) for k in MODE_TR])
         self.mode_cb.current(0); self.mode_cb.pack(side="left", padx=4)
         self.mode_cb.bind("<<ComboboxSelected>>", lambda e: setattr(self, "mode_key", MODE_KEYS[self.mode_cb.current()]))
-        self.lot_lbl = self.lab(row, "lot_block"); self.lot_lbl.pack(side="left", padx=(8, 0))
+        self.lab(row, "lot_block").pack(side="left", padx=(8, 0))
         self.lot_cb = ttk.Combobox(row, state="readonly", width=16, values=["1"])
         self.lot_cb.current(0); self.lot_cb.pack(side="left", padx=2)
         self.lot_cb.bind("<<ComboboxSelected>>", self._on_lot)
@@ -2603,18 +3023,16 @@ class App:
         self.report_txt.pack(fill="both", expand=True, padx=4, pady=4)
         fp = tk.LabelFrame(right, text=self.tr("f_prop")); self.reg.append((fp, "f_prop"))
         fp.pack(fill="x", padx=6, pady=(6, 2))
-        pairs1 = [("p_num", "lot_num"), ("p_name", "lot_name"), ("p_owner", "owner"),
-                  ("p_muni", "muni"), ("p_depto", "depto"), ("p_country", "country"),
-                  ("p_ref", "reference"), ("p_streets", "streets"), ("p_lots", "total_lots"),
-                  ("p_m2", "area_m2"), ("p_v2", "area_v2")]
-        self._grid_pairs(fp, pairs1)
+        self._grid_pairs(fp, [("p_num", "lot_num"), ("p_name", "lot_name"), ("p_owner", "owner"),
+                              ("p_muni", "muni"), ("p_depto", "depto"), ("p_country", "country"),
+                              ("p_ref", "reference"), ("p_streets", "streets"), ("p_lots", "total_lots"),
+                              ("p_m2", "area_m2"), ("p_v2", "area_v2")])
         self.lab(fp, "p_hint", wraplength=420, justify="left").grid(row=6, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
         fs = tk.LabelFrame(right, text=self.tr("f_surv")); self.reg.append((fs, "f_surv"))
         fs.pack(fill="x", padx=6, pady=2)
-        pairs2 = [("s_title", "title"), ("s_name", "surveyor"), ("s_body", "lic_body"),
-                  ("s_no", "lic_no"), ("s_equip", "equip"), ("s_scale", "scale"),
-                  ("s_sheet", "sheet"), ("s_date", "date")]
-        self._grid_pairs(fs, pairs2)
+        self._grid_pairs(fs, [("s_title", "title"), ("s_name", "surveyor"), ("s_body", "lic_body"),
+                              ("s_no", "lic_no"), ("s_equip", "equip"), ("s_scale", "scale"),
+                              ("s_sheet", "sheet"), ("s_date", "date")])
         dr = tk.Frame(fs); dr.grid(row=4, column=0, columnspan=4, sticky="w", padx=4, pady=2)
         self.btn(dr, "s_today", lambda: self.vars["date"].set(datetime.date.today().isoformat())).pack(side="left")
         self.btn(dr, "s_net", self.fetch_time).pack(side="left", padx=4)
@@ -2640,8 +3058,7 @@ class App:
         top.pack(fill="both", expand=True, padx=6, pady=(6, 2))
         cols = ("side", "brg", "dist", "dn", "de", "n", "e", "nb")
         self.tree = ttk.Treeview(top, columns=cols, show="headings", height=11)
-        widths = (55, 130, 80, 80, 80, 95, 95, 220)
-        for c, w in zip(cols, widths):
+        for c, w in zip(cols, (55, 130, 80, 80, 80, 95, 95, 220)):
             self.tree.column(c, width=w, anchor="w")
         ys = tk.Scrollbar(top, command=self.tree.yview); self.tree.config(yscrollcommand=ys.set)
         ys.pack(side="right", fill="y"); self.tree.pack(fill="both", expand=True, padx=4, pady=4)
@@ -2663,8 +3080,7 @@ class App:
         mf = tk.LabelFrame(self.tab2, text=self.tr("f_metrics")); self.reg.append((mf, "f_metrics"))
         mf.pack(fill="x", padx=6, pady=(2, 6))
         self.mv = {}
-        keys = ["m_sides", "m_per", "m_area", "m_v2", "m_close", "m_prec", "m_tol", "m_inter"]
-        for i, k in enumerate(keys):
+        for i, k in enumerate(["m_sides", "m_per", "m_area", "m_v2", "m_close", "m_prec", "m_tol", "m_inter"]):
             r, c = divmod(i, 2)
             l = tk.Label(mf, text=self.tr(k)); l.grid(row=r, column=c * 2, sticky="w", padx=6, pady=2)
             if k != "m_tol":
@@ -2733,6 +3149,7 @@ class App:
         fl = tk.LabelFrame(right, text=self.tr("n_lib")); self.reg.append((fl, "n_lib"))
         fl.pack(fill="x")
         self.btn(fl, "n_libbtn", self.lib_check).pack(side="left", padx=4, pady=4)
+        self.btn(fl, "b_installpdf", self.install_pdf).pack(side="left", padx=4, pady=4)
         fh = tk.LabelFrame(right, text=self.tr("n_hook")); self.reg.append((fh, "n_hook"))
         fh.pack(fill="x", pady=6)
         self.lab(fh, "n_url").grid(row=0, column=0, sticky="w", padx=4, pady=3)
@@ -2747,23 +3164,26 @@ class App:
     def _build_settings(self):
         f = tk.LabelFrame(self.tab6, text=self.tr("f_opts")); self.reg.append((f, "f_opts"))
         f.pack(fill="x", padx=8, pady=8)
-        rows = [("o_tol", "tol"), ("o_vara", "vara"), ("o_n0", "n0"), ("o_e0", "e0"), ("o_dec", "dec")]
-        for i, (lk, vk) in enumerate(rows):
+        for i, (lk, vk) in enumerate([("o_tol", "tol"), ("o_vara", "vara"), ("o_n0", "n0"),
+                                      ("o_e0", "e0"), ("o_dec", "dec")]):
             self.lab(f, lk).grid(row=i, column=0, sticky="w", padx=6, pady=3)
             tk.Entry(f, textvariable=self.ov[vk], width=14).grid(row=i, column=1, sticky="w", padx=6)
         self.lab(f, "o_angle").grid(row=5, column=0, sticky="w", padx=6, pady=3)
-        self.angle_cb = ttk.Combobox(f, state="readonly", width=22, values=[self.tr(k) for k in ANGLE_TR])
-        self.angle_cb.current(ANGLE_KEYS.index(self.angle_key))
-        self.angle_cb.grid(row=5, column=1, sticky="w", padx=6)
+        self.angle_cb = ttk.Combobox(f, state="readonly", width=24, values=[self.tr(k) for k in ANGLE_TR])
+        self.angle_cb.current(ANGLE_KEYS.index(self.angle_key)); self.angle_cb.grid(row=5, column=1, sticky="w", padx=6)
         self.angle_cb.bind("<<ComboboxSelected>>", lambda e: setattr(self, "angle_key", ANGLE_KEYS[self.angle_cb.current()]))
         self.lab(f, "o_unit").grid(row=6, column=0, sticky="w", padx=6, pady=3)
-        self.unit_cb = ttk.Combobox(f, state="readonly", width=22, values=[self.tr(k) for k in UNIT_TR])
-        self.unit_cb.current(UNIT_KEYS.index(self.unit_key))
-        self.unit_cb.grid(row=6, column=1, sticky="w", padx=6)
+        self.unit_cb = ttk.Combobox(f, state="readonly", width=24, values=[self.tr(k) for k in UNIT_TR])
+        self.unit_cb.current(UNIT_KEYS.index(self.unit_key)); self.unit_cb.grid(row=6, column=1, sticky="w", padx=6)
         self.unit_cb.bind("<<ComboboxSelected>>", lambda e: setattr(self, "unit_key", UNIT_KEYS[self.unit_cb.current()]))
+        self.lab(f, "o_pdfengine").grid(row=7, column=0, sticky="w", padx=6, pady=3)
+        self.eng_cb = ttk.Combobox(f, state="readonly", width=24, values=[self.tr(k) for k in ENG_TR])
+        self.eng_cb.current(ENG_KEYS.index(self.eng_key)); self.eng_cb.grid(row=7, column=1, sticky="w", padx=6)
+        self.eng_cb.bind("<<ComboboxSelected>>", lambda e: setattr(self, "eng_key", ENG_KEYS[self.eng_cb.current()]))
+        self.pdf_lbl = tk.Label(f, text="", anchor="w"); self.pdf_lbl.grid(row=8, column=0, columnspan=2, sticky="w", padx=6, pady=3)
+        self.btn(f, "b_installpdf", self.install_pdf).grid(row=8, column=2, sticky="w", padx=12)
         for i, k in enumerate(("o_autoparse", "o_autopreview", "o_openafter", "o_autosave")):
-            key = k[2:]
-            c = tk.Checkbutton(f, text=self.tr(k), variable=self.ov[key])
+            c = tk.Checkbutton(f, text=self.tr(k), variable=self.ov[k[2:]])
             self.reg.append((c, k)); c.grid(row=i, column=2, sticky="w", padx=12)
         br = tk.Frame(self.tab6); br.pack(fill="x", padx=8)
         self.btn(br, "o_save", self.save_settings).pack(side="left", padx=4)
@@ -2810,14 +3230,8 @@ class App:
         em.add_command(label=self.tr("mi_clear"), command=self.new_project)
         m.add_cascade(label=self.tr("m_edit"), menu=em)
         xm = tk.Menu(m, tearoff=0)
-        xm.add_command(label=self.tr("mi_ex27"), command=lambda: self.load_example("l27"))
-        xm.add_command(label=self.tr("mi_ex26"), command=lambda: self.load_example("l26"))
-        xm.add_command(label=self.tr("mi_excoords"), command=lambda: self.load_example("coords"))
-        xm.add_command(label=self.tr("mi_exaz"), command=lambda: self.load_example("az"))
-        xm.add_command(label=self.tr("mi_exen"), command=lambda: self.load_example("en"))
-        xm.add_command(label=self.tr("mi_excurve"), command=lambda: self.load_example("curve"))
-        xm.add_command(label=self.tr("mi_exll"), command=lambda: self.load_example("ll"))
-        xm.add_command(label=self.tr("mi_exjson"), command=lambda: self.load_example("json"))
+        for k in EX_KEYS:
+            xm.add_command(label=self.tr("mi_" + k), command=lambda kk=k: self.load_example(kk))
         m.add_cascade(label=self.tr("m_examples"), menu=xm)
         tm = tk.Menu(m, tearoff=0)
         tm.add_command(label=self.tr("mi_parse"), command=self.do_parse)
@@ -2825,6 +3239,11 @@ class App:
         tm.add_command(label=self.tr("mi_smart"), command=self.open_smartfix)
         tm.add_command(label=self.tr("mi_closing"), command=self.do_closing)
         tm.add_command(label=self.tr("mi_bowditch"), command=self.do_bowditch)
+        tm.add_separator()
+        tm.add_command(label=self.tr("mi_selftest"), command=self.selftest)
+        tm.add_command(label=self.tr("mi_batch"), command=self.batch_export)
+        tm.add_command(label=self.tr("mi_installpdf"), command=self.install_pdf)
+        tm.add_separator()
         tm.add_command(label=self.tr("mi_netdate"), command=self.fetch_time)
         tm.add_command(label=self.tr("mi_check"), command=self.check_conn)
         m.add_cascade(label=self.tr("m_tools"), menu=tm)
@@ -2841,9 +3260,7 @@ class App:
         self.root.config(menu=m)
 
     def set_language(self, lang):
-        self.lang = lang
-        self.settings["lang"] = lang
-        self.retranslate()
+        self.lang = lang; self.settings["lang"] = lang; self.retranslate()
 
     def retranslate(self):
         self.root.title(self.tr("app_title"))
@@ -2852,8 +3269,7 @@ class App:
                 w.config(text=self.tr(k))
             except Exception:
                 pass
-        titles = ["tab_input", "tab_traverse", "tab_sketch", "tab_preview", "tab_network", "tab_settings"]
-        for i, k in enumerate(titles):
+        for i, k in enumerate(["tab_input", "tab_traverse", "tab_sketch", "tab_preview", "tab_network", "tab_settings"]):
             self.nb.tab(i, text=self.tr(k))
         for c, k in zip(("side", "brg", "dist", "dn", "de", "n", "e", "nb"),
                         ("c_side", "c_brg", "c_dist", "c_dn", "c_de", "c_n", "c_e", "c_nb")):
@@ -2865,12 +3281,25 @@ class App:
         self.st_cb.config(values=[self.tr(k) for k in STYLE_TR]); self.st_cb.current(STYLE_KEYS.index(self.style_key))
         self.angle_cb.config(values=[self.tr(k) for k in ANGLE_TR]); self.angle_cb.current(ANGLE_KEYS.index(self.angle_key))
         self.unit_cb.config(values=[self.tr(k) for k in UNIT_TR]); self.unit_cb.current(UNIT_KEYS.index(self.unit_key))
+        self.eng_cb.config(values=[self.tr(k) for k in ENG_TR]); self.eng_cb.current(ENG_KEYS.index(self.eng_key))
         self.folder_lbl.config(text=self.tr("o_datafolder", path=self.data_dir))
         if hasattr(self, "_lang_var"):
             self._lang_var.set(self.lang)
-        self.build_menus()
+        self.build_menus(); self.refresh_pdf_state()
         self.refresh_metrics(); self.refresh_status(); self.refresh_preview(); self._net_label()
         self._render_report()
+
+    def refresh_pdf_state(self):
+        ok, ver = fpdf_state()
+        self.pdf_lbl.config(text=self.tr("pdf_ok", v=ver) if ok else self.tr("pdf_missing"))
+
+    def install_pdf(self):
+        if "dep" in self.busy:
+            self.status(self.tr("msg_busy")); return
+        self.status(self.tr("msg_installing"))
+        self._run("dep", bootstrap_fpdf2,
+                  lambda r: (self.refresh_pdf_state(), self.status(self.tr("msg_installok", r=r))),
+                  lambda e: (self.refresh_pdf_state(), messagebox.showerror(self.tr("msg_err"), self.tr("msg_installfail", e=e))))
 
     def _on_doclang(self, e):
         self.doclang_key = DL_KEYS[self.dl_cb.current()]; self.schedule_refresh()
@@ -2885,7 +3314,7 @@ class App:
                 r = parse_one(self.blocks[i][1], self.mode_key, self.parse_opts())
                 if r["sides"]:
                     self.sides = r["sides"]; self.apply_meta(r["meta"])
-                    self.report = r; self.refresh_all(); self._render_report()
+                    self.report = r; self.refresh_all()
             except Exception:
                 logging.exception("lot")
 
@@ -2926,9 +3355,16 @@ class App:
                 return
             self.sides = res["sides"]
             self.apply_meta(res["meta"])
+            vv = res["meta"].get("_vara")
+            if vv:
+                try:
+                    if abs(float(vv) - self.opt_float("vara", VARA_DEFAULT)) > 0.0008:
+                        self.ov["vara"].set(vv)
+                except Exception:
+                    pass
             conf = int(res.get("conf", 0) * 100)
             self.det_lbl.config(text=self.tr("in_detected", kind=self.tr("kind_" + res["kind"]), conf=conf))
-            self.refresh_all(); self._render_report()
+            self.refresh_all()
             self.status(self.tr("msg_parsed", n=len(self.sides), kind=self.tr("kind_" + res["kind"]), conf=conf))
         except Exception as ex:
             logging.exception("parse")
@@ -2946,8 +3382,7 @@ class App:
             lines.append(self.tr("rep_sides", n=len(r.get("sides", []))))
             notes = r.get("notes", []); warns = r.get("warnings", [])
             if notes:
-                lines.append(self.tr("rep_notes"))
-                seen = set()
+                lines.append(self.tr("rep_notes")); seen = set()
                 for nt in notes:
                     args = {k: v for k, v in nt.items() if k != "code"}
                     s = self.tr("note_" + nt.get("code", ""), **args)
@@ -2960,17 +3395,23 @@ class App:
                     lines.append("  - " + self.tr("warn_" + w.get("code", ""), **args))
             if not notes and not warns:
                 lines.append(self.tr("rep_clean"))
+            if self.comp and self.sides:
+                try:
+                    a = float(str(self.get_meta().get("area_m2", "")).replace(",", "."))
+                    b = self.comp["area"]
+                    if a > 0 and b > 0:
+                        lines.append(self.tr("rep_area_check", a="%.2f" % a, b="%.2f" % b,
+                                             d="%.3f" % (100 * abs(a - b) / b)))
+                except (ValueError, TypeError):
+                    pass
         self.report_txt.config(state="normal")
         self.report_txt.delete("1.0", "end")
         self.report_txt.insert("1.0", "\n".join(lines))
         self.report_txt.config(state="disabled")
 
     def load_example(self, which, silent=False):
-        samples = {"l27": SAMPLE_L27, "l26": SAMPLE_L26, "coords": SAMPLE_COORDS,
-                   "az": SAMPLE_AZ, "en": SAMPLE_EN, "curve": SAMPLE_CURVE,
-                   "ll": SAMPLE_LATLON, "json": SAMPLE_JSON}
         self._defaults()
-        self.input.delete("1.0", "end"); self.input.insert("1.0", samples[which])
+        self.input.delete("1.0", "end"); self.input.insert("1.0", SAMPLES[which])
         self.mode_key = "auto"; self.mode_cb.current(0)
         self.do_parse(silent=silent)
 
@@ -3020,18 +3461,16 @@ class App:
 
     def add_side(self):
         s = self._read_side_entries()
-        if not s:
-            return
-        self.sides.append(s); self.sides, _ = repair_chain(self.sides); self.refresh_all()
+        if s:
+            self.sides.append(s); self.sides, _ = repair_chain(self.sides); self.refresh_all()
 
     def update_side(self):
         i = self._sel_index()
         if i is None:
             messagebox.showinfo(self.tr("msg_info"), self.tr("msg_selectside")); return
         s = self._read_side_entries()
-        if not s:
-            return
-        self.sides[i] = s; self.sides, _ = repair_chain(self.sides); self.refresh_all()
+        if s:
+            self.sides[i] = s; self.sides, _ = repair_chain(self.sides); self.refresh_all()
 
     def delete_side(self):
         i = self._sel_index()
@@ -3066,10 +3505,10 @@ class App:
 
     def refresh_all(self):
         self._pv_job = None
-        n0 = self.opt_float("n0", 1000.0); e0 = self.opt_float("e0", 1000.0)
-        self.comp = compute_geometry(self.sides, n0, e0) if self.sides else None
+        self.comp = compute_geometry(self.sides, self.opt_float("n0", 1000.0),
+                                     self.opt_float("e0", 1000.0)) if self.sides else None
         self.refresh_tree(); self.refresh_metrics(); self.draw_sketch()
-        self.refresh_preview(); self.refresh_status()
+        self.refresh_preview(); self.refresh_status(); self._render_report()
 
     def refresh_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -3084,8 +3523,7 @@ class App:
                 "%.3f" % n, "%.3f" % e, s.get("nb", "")))
 
     def refresh_metrics(self):
-        vara = self.opt_float("vara", VARA_DEFAULT)
-        tol = self.opt_int("tol", 5000)
+        vara = self.opt_float("vara", VARA_DEFAULT); tol = self.opt_int("tol", 5000)
         self.tol_lbl.config(text=self.tr("m_tol", tol=tol))
         if not self.comp or not self.sides:
             for v in self.mv.values():
@@ -3145,26 +3583,23 @@ class App:
         verts = self.comp["verts"]
         ns = [v[0] for v in verts]; es = [v[1] for v in verts]
         dn = (max(ns) - min(ns)) or 1.0; de = (max(es) - min(es)) or 1.0
-        base = min((w - 90) / de, (h - 90) / dn)
-        sc = base * self.sk["zoom"]
+        sc = min((w - 90) / de, (h - 90) / dn) * self.sk["zoom"]
         ox = w / 2 - (min(es) + de / 2) * sc + self.sk["px"]
         oy = h / 2 + (min(ns) + dn / 2) * sc + self.sk["py"]
         pt = lambda n, e: (ox + e * sc, oy - n * sc)
         if self.ov["k_grid"].get():
             step = 10 ** math.floor(math.log10(max(dn, de) / 5 or 1))
-            x0 = math.floor(min(es) / step) * step; x1 = math.ceil(max(es) / step) * step
-            y0 = math.floor(min(ns) / step) * step; y1 = math.ceil(max(ns) / step) * step
-            gx = x0
+            gx = math.floor(min(es) / step) * step; x1 = math.ceil(max(es) / step) * step
             while gx <= x1:
                 x, _ = pt(0, gx); c.create_line(x, 0, x, h, fill="#dddddd"); gx += step
-            gy = y0
+            gy = math.floor(min(ns) / step) * step; y1 = math.ceil(max(ns) / step) * step
             while gy <= y1:
                 _, y = pt(gy, 0); c.create_line(0, y, w, y, fill="#dddddd"); gy += step
         cn = sum(ns) / len(ns); ce = sum(es) / len(es)
         dec = self.opt_int("dec", 2)
         for i in range(len(self.sides)):
-            x1, y1 = pt(*verts[i]); x2, y2 = pt(*verts[i + 1])
-            c.create_line(x1, y1, x2, y2, width=2)
+            xa, ya = pt(*verts[i]); xb, yb = pt(*verts[i + 1])
+            c.create_line(xa, ya, xb, yb, width=2)
             if self.ov["k_labels"].get():
                 mn, me = (verts[i][0] + verts[i + 1][0]) / 2, (verts[i][1] + verts[i + 1][1]) / 2
                 x, y = pt(mn, me)
@@ -3180,8 +3615,8 @@ class App:
             c.create_text(x + 9, y - 9, text=str(self.sides[i]["a"]), font=("TkDefaultFont", 9))
         tol = self.opt_int("tol", 5000)
         if self.comp["err"] > self.comp["per"] / max(tol, 1):
-            x1, y1 = pt(*verts[-1]); x2, y2 = pt(*verts[0])
-            c.create_line(x1, y1, x2, y2, fill="red", dash=(4, 3), width=2)
+            xa, ya = pt(*verts[-1]); xb, yb = pt(*verts[0])
+            c.create_line(xa, ya, xb, yb, fill="red", dash=(4, 3), width=2)
         ax, ay = w - 30, 40
         c.create_line(ax, ay + 26, ax, ay, width=2, arrow="last")
         c.create_text(ax, ay - 12, text="N", font=("TkDefaultFont", 10, "bold"))
@@ -3195,8 +3630,7 @@ class App:
         c.create_text(sx + bar / 2, sy - 12, text="%g m" % nice, font=("TkDefaultFont", 8))
 
     def _issues(self):
-        issues = []
-        meta = self.get_meta()
+        issues = []; meta = self.get_meta()
         missing = [self.tr(k) for k, mk in [("p_owner", "owner"), ("s_name", "surveyor"),
                    ("s_no", "lic_no"), ("p_num", "lot_num"), ("p_muni", "muni"), ("p_depto", "depto")]
                    if not meta.get(mk)]
@@ -3244,30 +3678,24 @@ class App:
         if not cs:
             messagebox.showinfo(self.tr("msg_info"), self.tr("sf_closingnone")); return
         self.sides.append(cs); self.sides, _ = repair_chain(self.sides)
-        self.refresh_all()
-        self.status(self.tr("note_closing_added"))
+        self.refresh_all(); self.status(self.tr("note_closing_added"))
 
     def open_smartfix(self):
         if not self.comp or len(self.sides) < 3:
             messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
         sides = [dict(s) for s in self.sides]
-        n0 = self.opt_float("n0", 1000.0); e0 = self.opt_float("e0", 1000.0)
-        tol = self.opt_int("tol", 5000)
+        n0 = self.opt_float("n0", 1000.0); e0 = self.opt_float("e0", 1000.0); tol = self.opt_int("tol", 5000)
         self.status(self.tr("sf_computing"))
-        def work():
-            return smart_repair(sides, n0, e0, tol)
-        def ok(res):
-            self._smart_dialog(res[0])
-        def err(e):
-            messagebox.showerror(self.tr("msg_err"), self.tr("sf_fail", e=e))
-        self._run("smart", work, ok, err)
+        self._run("smart", lambda: smart_repair(sides, n0, e0, tol),
+                  lambda r: self._smart_dialog(r[0]),
+                  lambda e: messagebox.showerror(self.tr("msg_err"), self.tr("sf_fail", e=e)))
 
     def _smart_dialog(self, sugg):
         w = tk.Toplevel(self.root); w.title(self.tr("sf_title")); w.geometry("700x430")
         tk.Label(w, text=self.tr("sf_hint"), wraplength=660, justify="left").pack(fill="x", padx=8, pady=6)
-        cols = ("side", "change", "before", "after")
-        tv = ttk.Treeview(w, columns=cols, show="headings", height=10)
-        for c, k, wd in zip(cols, ("sf_side", "sf_change", "sf_before", "sf_after"), (60, 330, 120, 120)):
+        tv = ttk.Treeview(w, columns=("side", "change", "before", "after"), show="headings", height=10)
+        for c, k, wd in zip(("side", "change", "before", "after"),
+                            ("sf_side", "sf_change", "sf_before", "sf_after"), (60, 330, 120, 120)):
             tv.heading(c, text=self.tr(k)); tv.column(c, width=wd, anchor="w")
         tv.pack(fill="both", expand=True, padx=8, pady=4)
         for i, sg in enumerate(sugg):
@@ -3284,6 +3712,8 @@ class App:
             tv.insert("", "end", values=("", self.tr("sf_none"), "", ""))
         br = tk.Frame(w); br.pack(fill="x", padx=8, pady=6)
         def apply(idx_list):
+            if not idx_list:
+                return
             for i in sorted(idx_list):
                 sg = sugg[i]
                 if sg["i"] >= len(self.sides):
@@ -3294,23 +3724,75 @@ class App:
                     self.sides[sg["i"] + 1] = dict(self.sides[sg["i"] + 1], dist=d1)
                 else:
                     self.sides[sg["i"]] = dict(sg["new"])
-            self.sides, _ = repair_chain(self.sides)
-            self.refresh_all()
+            self.sides, _ = repair_chain(self.sides); self.refresh_all()
             self.status(self.tr("sf_applied", n=len(idx_list), err="%.3f" % self.comp["err"]))
             w.destroy()
-        tk.Button(br, text=self.tr("sf_apply"),
-                  command=lambda: apply([int(s) for s in tv.selection()])).pack(side="left", padx=4)
-        tk.Button(br, text=self.tr("sf_applyall"),
-                  command=lambda: apply(list(range(len(sugg))))).pack(side="left", padx=4)
+        tk.Button(br, text=self.tr("sf_apply"), command=lambda: apply([int(s) for s in tv.selection()])).pack(side="left", padx=4)
+        tk.Button(br, text=self.tr("sf_applyall"), command=lambda: apply(list(range(len(sugg))))).pack(side="left", padx=4)
         tk.Button(br, text=self.tr("sf_closing"), command=lambda: (self.do_closing(), w.destroy())).pack(side="left", padx=4)
         tk.Button(br, text=self.tr("sf_close"), command=w.destroy).pack(side="right", padx=4)
         w.transient(self.root)
 
+    def selftest(self):
+        self.status(self.tr("st_run"))
+        def ok(rows):
+            w = tk.Toplevel(self.root); w.title(self.tr("st_title")); w.geometry("680x300")
+            t = scrolledtext.ScrolledText(w, wrap="none", font="TkFixedFont")
+            t.pack(fill="both", expand=True, padx=8, pady=8)
+            lines = [self.tr("st_head")]
+            for key, n, area, prec, good in rows:
+                p = "inf" if prec == float("inf") else "%d" % round(prec)
+                lines.append("%-17s %-8d %-12.2f 1:%-10s %s" %
+                             (self.tr("mi_" + key)[:17], n, area, p,
+                              self.tr("v_pass") if good else self.tr("v_fail")))
+            t.insert("1.0", "\n".join(lines)); t.config(state="disabled")
+            tk.Button(w, text=self.tr("msg_ok"), command=w.destroy).pack(pady=(0, 8))
+            w.transient(self.root)
+            self.status(self.tr("ready"))
+        self._run("selftest", engine_selftest, ok,
+                  lambda e: messagebox.showerror(self.tr("msg_err"), str(e)))
+
+    def batch_export(self):
+        if len(self.blocks) < 2:
+            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_batch_none")); return
+        d = filedialog.askdirectory(title=self.tr("msg_batch_dir"))
+        if not d:
+            return
+        blocks = list(self.blocks); meta = self.get_meta(); opts = self.parse_opts()
+        dec = self.opt_int("dec", 2); vara = self.opt_float("vara", VARA_DEFAULT)
+        lang = self.doc_lang(); style = self.style_key; eng = self.eng_key
+        def work():
+            if eng != "mini" and not fpdf_state()[0]:
+                try:
+                    bootstrap_fpdf2()
+                except Exception:
+                    pass
+            n = 0; errs = []
+            for i, (title, seg) in enumerate(blocks):
+                try:
+                    r = parse_one(seg, "auto", opts)
+                    if len(r["sides"]) < 3:
+                        continue
+                    mm = dict(meta)
+                    for k, v in r["meta"].items():
+                        if v and not k.startswith("_"):
+                            mm[k] = v
+                    mm["streets"] = meta.get("streets", [])
+                    c = compute_geometry(r["sides"], opts.get("n0", 1000.0), opts.get("e0", 1000.0))
+                    name = re.sub(r"[^\w\-]+", "_", "Lote_%s" % (mm.get("lot_num") or (i + 1)))
+                    write_pdf(os.path.join(d, name + ".pdf"), mm, r["sides"], c, style, lang, dec, vara, eng)
+                    n += 1
+                except Exception as ex:
+                    errs.append(str(ex)[:60])
+            return n, "; ".join(errs[:3])
+        self._run("batch", work,
+                  lambda r: messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_batch_done", n=r[0], e=r[1])),
+                  lambda e: messagebox.showerror(self.tr("msg_err"), str(e)))
+
     def _default_name(self, ext):
         meta = self.get_meta()
         base = ("Lote_%s_%s" % (meta.get("lot_num") or "X", meta.get("lot_name") or "")).strip("_ ")
-        base = re.sub(r"[^\w\-]+", "_", base) or "proyecto"
-        return base + "." + ext
+        return (re.sub(r"[^\w\-]+", "_", base) or "proyecto") + "." + ext
 
     def _ask_save(self, ext, ftypes):
         return filedialog.asksaveasfilename(defaultextension="." + ext,
@@ -3337,16 +3819,32 @@ class App:
         p = self._ask_save("pdf", [("PDF", "*.pdf")])
         if not p:
             return
-        try:
-            build_pdf(p, self.get_meta(), self.sides, self.comp, style, self.doc_lang(),
-                      self.opt_int("dec", 2), self.opt_float("vara", VARA_DEFAULT))
-            self.last_pdf = p
-            self._after_export(p)
-        except ImportError:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_needfpdf"))
-        except Exception as ex:
-            logging.exception("pdf")
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
+        args = (self.get_meta(), [dict(s) for s in self.sides], self.comp, style, self.doc_lang(),
+                self.opt_int("dec", 2), self.opt_float("vara", VARA_DEFAULT))
+        def finish(engine):
+            try:
+                write_pdf(p, *args, engine=engine)
+                self.last_pdf = p
+                self._after_export(p)
+                if engine == "mini":
+                    self.status(self.tr("msg_usingmini"))
+            except Exception as ex:
+                logging.exception("pdf")
+                messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
+        if self.eng_key == "mini":
+            finish("mini"); return
+        if fpdf_state()[0]:
+            finish(self.eng_key); return
+        if "dep" in self.busy:
+            self.status(self.tr("msg_busy")); return
+        self.status(self.tr("msg_installing"))
+        if self.eng_key == "fpdf2":
+            self._run("dep", bootstrap_fpdf2, lambda r: (self.refresh_pdf_state(), finish("fpdf2")),
+                      lambda e: messagebox.showerror(self.tr("msg_err"), self.tr("msg_installfail", e=e)))
+        else:
+            self._run("dep", bootstrap_fpdf2,
+                      lambda r: (self.refresh_pdf_state(), finish("auto")),
+                      lambda e: (self.refresh_pdf_state(), finish("mini")))
 
     def export_txt(self):
         if not self.sides:
@@ -3367,44 +3865,40 @@ class App:
         if not self.sides:
             messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
         p = self._ask_save("csv", [("CSV", "*.csv")])
-        if not p:
-            return
-        try:
-            build_csv(p, self.sides, self.comp, self.doc_lang(), self.opt_int("dec", 2))
-            self._after_export(p)
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
+        if p:
+            try:
+                build_csv(p, self.sides, self.comp, self.doc_lang(), self.opt_int("dec", 2))
+                self._after_export(p)
+            except Exception as ex:
+                messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
 
     def export_dxf(self):
         if not self.sides:
             messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
         p = self._ask_save("dxf", [("DXF", "*.dxf")])
-        if not p:
-            return
-        try:
-            build_dxf(p, self.sides, self.comp); self._after_export(p)
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
+        if p:
+            try:
+                build_dxf(p, self.sides, self.comp); self._after_export(p)
+            except Exception as ex:
+                messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
 
     def export_geojson(self):
         if not self.sides:
             messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
         p = self._ask_save("geojson", [("GeoJSON", "*.geojson")])
-        if not p:
-            return
-        try:
-            build_geojson(p, self.get_meta(), self.sides, self.comp,
-                          self.opt_float("n0", 1000.0), self.opt_float("e0", 1000.0))
-            self._after_export(p)
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
+        if p:
+            try:
+                build_geojson(p, self.get_meta(), self.sides, self.comp,
+                              self.opt_float("n0", 1000.0), self.opt_float("e0", 1000.0))
+                self._after_export(p)
+            except Exception as ex:
+                messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
 
     def new_project(self):
         if self.sides and not messagebox.askyesno(self.tr("msg_warn"), self.tr("msg_confirmnew")):
             return
         self._defaults(); self.sides = []; self.project_path = None; self.report = {}
-        self.input.delete("1.0", "end"); self.refresh_all(); self._render_report()
-        self.status(self.tr("msg_new"))
+        self.input.delete("1.0", "end"); self.refresh_all(); self.status(self.tr("msg_new"))
 
     def save_project(self, ask):
         p = self.project_path if (not ask and self.project_path) else self._ask_save("json", [("JSON", "*.json")])
@@ -3425,8 +3919,7 @@ class App:
             with open(p, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             sides, meta, _n = parse_json_flex(json.dumps(data), self.parse_opts())
-            self.sides = sides
-            self._defaults(); self.apply_meta(meta)
+            self.sides = sides; self._defaults(); self.apply_meta(meta)
             self.project_path = p; self.refresh_all(); self.status(self.tr("msg_loaded", path=p))
         except Exception as ex:
             messagebox.showerror(self.tr("msg_err"), str(ex))
@@ -3436,8 +3929,8 @@ class App:
         s.update(lang=self.lang, doc_lang=self.doclang_key, style=self.style_key,
                  tol=self.opt_int("tol", 5000), vara=self.opt_float("vara", VARA_DEFAULT),
                  n0=self.opt_float("n0", 1000.0), e0=self.opt_float("e0", 1000.0),
-                 dec=self.opt_int("dec", 2), angle_unit=self.angle_key,
-                 assume_unit=self.unit_key,
+                 dec=self.opt_int("dec", 2), angle_unit=self.angle_key, assume_unit=self.unit_key,
+                 pdf_engine=self.eng_key,
                  autoparse=self.ov["autoparse"].get(), autopreview=self.ov["autopreview"].get(),
                  openafter=self.ov["openafter"].get(), autosave=self.ov["autosave"].get(),
                  hook_url=self.ov["hook_url"].get().strip(), hook_token=self.ov["hook_token"].get().strip())
@@ -3467,10 +3960,10 @@ class App:
 
     def reset_settings(self):
         self.settings = default_settings()
-        self.ov["tol"].set(str(self.settings["tol"])); self.ov["vara"].set(str(self.settings["vara"]))
-        self.ov["n0"].set(str(self.settings["n0"])); self.ov["e0"].set(str(self.settings["e0"]))
-        self.ov["dec"].set(str(self.settings["dec"]))
+        for k in ("tol", "vara", "n0", "e0", "dec"):
+            self.ov[k].set(str(self.settings[k]))
         self.angle_key = self.settings["angle_unit"]; self.unit_key = self.settings["assume_unit"]
+        self.eng_key = self.settings["pdf_engine"]
         for k in ("autoparse", "autopreview", "openafter", "autosave"):
             self.ov[k].set(self.settings[k])
         self.ov["hook_url"].set(""); self.ov["hook_token"].set("")
@@ -3513,7 +4006,7 @@ class App:
         self.root.destroy()
 
     def show_text(self, title_key, text_key, **kw):
-        w = tk.Toplevel(self.root); w.title(self.tr(title_key)); w.geometry("660x560")
+        w = tk.Toplevel(self.root); w.title(self.tr(title_key)); w.geometry("680x560")
         t = scrolledtext.ScrolledText(w, wrap="word", font="TkFixedFont")
         t.pack(fill="both", expand=True, padx=8, pady=8)
         t.insert("1.0", self.tr(text_key, **kw)); t.config(state="disabled")
@@ -3522,7 +4015,7 @@ class App:
 
     def _run(self, name, fn, ok, err):
         if name in self.busy:
-            return
+            self.status(self.tr("msg_busy")); return
         self.busy.add(name); self._cbs[name] = (ok, err)
         def worker():
             try:
@@ -3589,8 +4082,7 @@ class App:
             st, body = _http(url, timeout=8)
             return json.loads(body.decode("utf-8"))
         def ok(res):
-            self.geo_results = res
-            self.geo_lb.delete(0, "end")
+            self.geo_results = res; self.geo_lb.delete(0, "end")
             if not res:
                 self.status(self.tr("msg_geonone")); return
             for r in res:
@@ -3604,17 +4096,14 @@ class App:
         sel = self.geo_lb.curselection()
         if not sel or not self.geo_results:
             self.status(self.tr("msg_geonone")); return
-        r = self.geo_results[sel[0]]
-        addr = r.get("address", {})
+        r = self.geo_results[sel[0]]; addr = r.get("address", {})
         muni = (addr.get("city") or addr.get("town") or addr.get("village") or
                 addr.get("municipality") or addr.get("hamlet") or addr.get("county") or "")
         depto = addr.get("state", "")
         if muni:
-            fx, _c, _d = fuzzy_place(muni, "muni")
-            self.vars["muni"].set(fx)
+            self.vars["muni"].set(fuzzy_place(muni, "muni")[0])
         if depto:
-            fx, _c, _d = fuzzy_place(depto, "depto")
-            self.vars["depto"].set(fx)
+            self.vars["depto"].set(fuzzy_place(depto, "depto")[0])
         if addr.get("country"):
             self.vars["country"].set(addr["country"])
         lat = float(r.get("lat", 0)); lon = float(r.get("lon", 0))
@@ -3640,9 +4129,7 @@ class App:
             self.geo_results = res; self.geo_lb.delete(0, "end")
             self.geo_lb.insert("end", res[0].get("display_name", "")[:110])
             self.geo_lb.selection_set(0); self.apply_geo()
-        def err(e):
-            self.status(self.tr("msg_netfail", e=e))
-        self._run("rev", work, ok, err)
+        self._run("rev", work, ok, lambda e: self.status(self.tr("msg_netfail", e=e)))
 
     def fetch_time(self):
         def work():
@@ -3652,11 +4139,9 @@ class App:
             except Exception:
                 st, body = _http("https://timeapi.io/api/Time/current/zone?timeZone=America/Tegucigalpa", timeout=6)
                 return json.loads(body.decode("utf-8"))["dateTime"][:10]
-        def ok(d):
-            self.vars["date"].set(d); self.status(self.tr("msg_timeok", date=d))
-        def err(e):
-            self.status(self.tr("msg_timefail", e=e))
-        self._run("time", work, ok, err)
+        self._run("time", work,
+                  lambda d: (self.vars["date"].set(d), self.status(self.tr("msg_timeok", date=d))),
+                  lambda e: self.status(self.tr("msg_timefail", e=e)))
 
     def fetch_elev(self):
         try:
@@ -3668,27 +4153,19 @@ class App:
             st, body = _http("https://api.open-elevation.com/api/v1/lookup", data=data,
                              headers={"Content-Type": "application/json"}, timeout=10)
             return json.loads(body.decode("utf-8"))["results"][0]["elevation"]
-        def ok(ev):
-            self.status(self.tr("msg_elevok", elev=ev))
-        def err(e):
-            self.status(self.tr("msg_elevfail", e=e))
-        self._run("elev", work, ok, err)
+        self._run("elev", work, lambda ev: self.status(self.tr("msg_elevok", elev=ev)),
+                  lambda e: self.status(self.tr("msg_elevfail", e=e)))
 
     def lib_check(self):
         def work():
-            try:
-                import fpdf
-                cur = getattr(fpdf, "__version__", "?")
-            except ImportError:
+            ok, cur = fpdf_state()
+            if not ok:
                 cur = "not installed"
             st, body = _http("https://pypi.org/pypi/fpdf2/json", timeout=8)
-            latest = json.loads(body.decode("utf-8"))["info"]["version"]
-            return cur, latest
-        def ok(r):
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_libok", cur=r[0], latest=r[1]))
-        def err(e):
-            self.status(self.tr("msg_libfail", e=e))
-        self._run("lib", work, ok, err)
+            return cur, json.loads(body.decode("utf-8"))["info"]["version"]
+        self._run("lib", work,
+                  lambda r: messagebox.showinfo(self.tr("msg_info"), self.tr("msg_libok", cur=r[0], latest=r[1])),
+                  lambda e: self.status(self.tr("msg_libfail", e=e)))
 
     def _hook_headers(self, ctype):
         h = {"Content-Type": ctype}
@@ -3706,11 +4183,9 @@ class App:
             data = json.dumps({"event": "test", "app": APP_NAME, "version": APP_VERSION}).encode("utf-8")
             st, body = _http(url, data=data, headers=headers, timeout=10)
             return st, body[:200].decode("utf-8", "replace")
-        def ok(r):
-            messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_hookok", code=r[0], body=r[1]))
-        def err(e):
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_hookfail", e=e))
-        self._run("hook", work, ok, err)
+        self._run("hook", work,
+                  lambda r: messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_hookok", code=r[0], body=r[1])),
+                  lambda e: messagebox.showerror(self.tr("msg_err"), self.tr("msg_hookfail", e=e)))
 
     def hook_upload(self):
         url = self.ov["hook_url"].get().strip()
@@ -3730,11 +4205,9 @@ class App:
                     + content + ("\r\n--%s--\r\n" % boundary).encode("utf-8"))
             st, resp = _http(url, data=body, headers=headers, timeout=20)
             return st, resp[:200].decode("utf-8", "replace")
-        def ok(r):
-            messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_uploadok", code=r[0], body=r[1]))
-        def err(e):
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_uploadfail", e=e))
-        self._run("upload", work, ok, err)
+        self._run("upload", work,
+                  lambda r: messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_uploadok", code=r[0], body=r[1])),
+                  lambda e: messagebox.showerror(self.tr("msg_err"), self.tr("msg_uploadfail", e=e)))
 
 def main():
     if os.name == "nt":
