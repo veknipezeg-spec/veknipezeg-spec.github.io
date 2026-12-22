@@ -1,2130 +1,3451 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-'''
-Cadastral Converter / Conversor Catastral  v1.0.0
-Converts ANY survey input (traverse tables, narrative descriptions, bearings,
-azimuths, coordinates, JSON) into the municipal cadastral document format:
-narrative with numbers spelled out, Datos de Poligonal table, closure/area
-verification, plan sketch, and PDF / TXT / CSV / JSON / DXF exports.
-Native tkinter window, default styles, instant startup. PDF engine: fpdf2.
+"""
+ProjectDesk — Gantt / CPM scheduling, resources, baselines, earned value.
+Native Tkinter desktop app. Standard library only; fpdf2 optional (better PDF).
 
-Build .exe:
-    pip install fpdf2 pyinstaller
-    pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py
-'''
-from __future__ import annotations
-import math, re, json, os, sys, unicodedata, datetime
-
-APP_NAME = "CadastralConverter"
-APP_VERSION = "1.0.0"
-VARA_DEFAULT = 0.835
-M2_TO_V2 = 1.0 / (VARA_DEFAULT ** 2)
-
-# ============================ PURE ENGINE ===================================
-
-HONDURAS_DEPTS = ["Atlántida", "Choluteca", "Colón", "Comayagua", "Copán",
-    "Cortés", "El Paraíso", "Francisco Morazán", "Gracias a Dios", "Intibucá",
-    "Islas de la Bahía", "La Paz", "Lempira", "Ocotepeque", "Olancho",
-    "Santa Bárbara", "Valle", "Yoro"]
-
-def strip_accents(s):
-    return "".join(c for c in unicodedata.normalize("NFD", s)
-                   if unicodedata.category(c) != "Mn")
-
-DEPT_FIX = {strip_accents(d).lower(): d for d in HONDURAS_DEPTS}
-WORD_FIX = {"alcaldia": "Alcaldía", "paraiso": "Paraíso", "cortes": "Cortés",
-            "colon": "Colón", "copan": "Copán", "atlantida": "Atlántida",
-            "intibuca": "Intibucá", "olanchо".replace("о", "o"): "Olancho"}
-_FULLWIDTH = str.maketrans({"：": ":", "，": ",", "（": "(", "）": ")",
-    "；": ";", "！": "!", "？": "?", "“": '"', "”": '"', "‘": "'", "’": "'",
-    "–": "-", "—": "-", "‑": "-", "…": "...", "\u00a0": " ", "\t": " "})
-
-def normalize_text(t):
-    return t.translate(_FULLWIDTH)
-
-def parse_num(tok):
-    tok = tok.strip().replace(" ", "")
-    if "," in tok and "." in tok:
-        tok = tok.replace(",", "")
-    elif "," in tok:
-        a, _, b = tok.partition(",")
-        tok = a + b if (len(b) == 3 and len(a) <= 3 and b.isdigit()) else tok.replace(",", ".")
-    return float(tok)
-
-NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
-LABEL_RE = re.compile(r"(\d{1,3})(?:\s*[-–>→]\s*|\s+a\s+)(\d{1,3})")
-BEARING_RE = re.compile(
-    r"(?P<ns>[NS])\s*(?P<d>\d{1,3})\s*(?:[°º*:\-]\s*)?"
-    r"(?:(?P<m>\d{1,2})\s*(?:['´′*:\-]\s*)?"
-    r"(?:(?P<s>\d{1,2}(?:[.,]\d+)?)\s*(?:[\"″']\s*)?)?)?"
-    r"(?P<ew>[EW])", re.IGNORECASE)
-BEARING_TRAIL_RE = re.compile(
-    r"(?P<d>\d{1,3})\s*[°º*]\s*(?P<m>\d{1,2})\s*['´′*]\s*"
-    r"(?P<s>\d{1,2}(?:[.,]\d+)?)\s*[\"″]\s*(?P<ns>[NS])\s*(?P<ew>[EW])", re.IGNORECASE)
-PAREN_DIST_RE = re.compile(r"\(\s*(\d+(?:[.,]\d+)?)\s*(?:Mts?|mts?|M|m)\s*\)")
-NARR_DIST_RE = re.compile(r"(?:distancia es de|distance is)[^()0-9]{0,90}?(\d+(?:[.,]\d+)?)\s*(?:metros|meters|mts?|m)\b", re.IGNORECASE)
-NB_NARR_RE = re.compile(r"(?:colinda con|adjoins)\s+(?:la propiedad de\s+|the property of\s+|el\s+|la\s+|los\s+|las\s+|the\s+)?(.+?)(?=[.;\n]|\s+y del\b|\s+and from\b|$)", re.IGNORECASE)
-STOP_RE = re.compile(r"\d|Área|Area|Propietario|Owner|Escala|Scale|Total|Fecha|Date|Hoja|Hojo|Ubicaci|Trabajo|Equipo|Plano|Lado|Distancia|Rumbo|CICH", re.IGNORECASE)
-HEADER_WORDS = {"lado", "distancia", "rumbo", "poligonal", "datos", "bearing",
-    "distance", "side", "area", "área", "propietario", "escala", "total",
-    "fecha", "hoja", "hojo", "ubicacion", "ubicación", "equipo", "plano",
-    "trabajo", "mts", "m2", "v2", "q"}
-
-def _quad_azimuth(ns, deg, ew):
-    ns, ew = ns.upper(), ew.upper()
-    if ns == "N" and ew == "E": return deg % 360
-    if ns == "S" and ew == "E": return (180.0 - deg) % 360
-    if ns == "S" and ew == "W": return (180.0 + deg) % 360
-    return (360.0 - deg) % 360
-
-def find_bearings(t):
-    out = []
-    for rx in (BEARING_RE, BEARING_TRAIL_RE):
-        for m in rx.finditer(t):
-            try:
-                d = int(m.group("d")); mm = int(m.group("m") or 0)
-                ss = parse_num(m.group("s")) if m.group("s") else 0.0
-            except (ValueError, TypeError):
-                continue
-            if d > 90 or mm >= 60 or ss >= 60: continue
-            az = _quad_azimuth(m.group("ns"), d + mm / 60.0 + ss / 3600.0, m.group("ew"))
-            out.append({"start": m.start(), "end": m.end(), "az": az, "raw": m.group(0)})
-    out.sort(key=lambda b: b["start"])
-    merged = []
-    for b in out:
-        if merged and b["start"] < merged[-1]["end"]: continue
-        merged.append(b)
-    return merged
-
-def fmt_bearing(az):
-    az = az % 360.0
-    if az < 90: ns, ew, q = "N", "E", az
-    elif az < 180: ns, ew, q = "S", "E", 180.0 - az
-    elif az < 270: ns, ew, q = "S", "W", az - 180.0
-    else: ns, ew, q = "N", "W", 360.0 - az
-    h = int(round(q * 360000)); deg, h = divmod(h, 360000)
-    minute, h = divmod(h, 6000); sec = h / 100.0
-    return "%s%d°%02d'%05.2f\"%s" % (ns, deg, minute, sec, ew)
-
-def fmt_dist(d, dec=2):
-    return ("%." + str(dec) + "f") % d
-
-def parse_bearing_str(s):
-    bs = find_bearings(normalize_text(s).strip())
-    if len(bs) == 1: return bs[0]["az"]
-    az = parse_num(s)
-    if not (0 <= az <= 360): raise ValueError("bad bearing")
-    return az % 360.0
-
-def clean_name(s):
-    s = re.sub(r"\s+", " ", s).strip(" .,:;-")
-    s = re.sub(r"\b([A-ZÁÉÍÓÚÑ])\1(?=[a-záéíóúñ])", r"\1", s)
-    toks = [t for t in s.split(" ") if t]
-    while toks and (len(toks[0]) == 1 or toks[0].lower() in ("a", "al", "con", "the", "of", "y")):
-        toks.pop(0)
-    while toks and len(toks[-1]) == 1:
-        toks.pop()
-    toks = [t for t in toks if not t.isdigit() and t.lower().strip(":.,") not in ("mts", "m", "m2", "v2")]
-    if any(t.lower().strip(":.,") in HEADER_WORDS for t in toks): return ""
-    return " ".join(toks)[:80].strip(" .,:;-")
-
-def repair_chain(sides):
-    n = len(sides)
-    if n == 0: return sides, False
-    ok = (sides[0]["a"] == 1 and all(sides[i]["b"] == sides[i + 1]["a"] for i in range(n - 1))
-          and sides[-1]["b"] == sides[0]["a"])
-    if ok: return sides, False
-    return [dict(s, a=i + 1, b=(i + 2) if i < n - 1 else 1) for i, s in enumerate(sides)], True
-
-def parse_traverse(text):
-    t = normalize_text(text); bs = find_bearings(t)
-    sides, skipped = [], []; prev_end = 0
-    for i, b in enumerate(bs):
-        pre = t[prev_end:b["start"]]
-        nxt = bs[i + 1]["start"] if i + 1 < len(bs) else min(len(t), b["end"] + 700)
-        suf = t[b["end"]:nxt]; prev_end = b["end"]
-        dist = None; lab_pair = None; pre_rem = ""
-        labs = list(LABEL_RE.finditer(pre))
-        if labs:
-            lab = labs[-1]; lab_pair = (int(lab.group(1)), int(lab.group(2)))
-        pm = PAREN_DIST_RE.search(suf) or NARR_DIST_RE.search(suf)
-        if pm:
-            try: dist = parse_num(pm.group(1))
-            except ValueError: dist = None
-        if dist is None:
-            if labs:
-                tail = pre[labs[-1].end():]
-                nums = list(NUM_RE.finditer(tail))
-                if nums:
-                    try: dist = parse_num(nums[-1].group(0))
-                    except ValueError: dist = None
-                    pre_rem = tail[:nums[-1].start()] + tail[nums[-1].end():]
-            else:
-                nums = list(NUM_RE.finditer(pre))
-                if nums:
-                    try: dist = parse_num(nums[-1].group(0))
-                    except ValueError: dist = None
-        if dist is None or dist <= 0:
-            skipped.append(b["raw"]); continue
-        nb = ""
-        nm = NB_NARR_RE.search(suf)
-        if nm: nb = clean_name(nm.group(1))
-        if not nb:
-            sm = STOP_RE.search(suf)
-            nb = clean_name(suf[:sm.start()] if sm else suf)
-        if not nb and pre_rem: nb = clean_name(pre_rem)
-        a, bb = lab_pair if lab_pair else (len(sides) + 1, len(sides) + 2)
-        sides.append({"a": a, "b": bb, "az": b["az"], "dist": dist, "nb": nb})
-    sides, ren = repair_chain(sides)
-    return sides, {"skipped": skipped, "renumbered": ren}
-
-def parse_coords(text, order="ne"):
-    pts = []
-    for line in normalize_text(text).splitlines():
-        nums = NUM_RE.findall(line)
-        if len(nums) < 2: continue
-        try: vals = [parse_num(x) for x in nums]
-        except ValueError: continue
-        if len(vals) >= 3 and vals[0] == int(vals[0]) and 0 < vals[0] < 100000:
-            vals = vals[1:3]
-        else: vals = vals[:2]
-        n, e = (vals[0], vals[1]) if order == "ne" else (vals[1], vals[0])
-        pts.append((n, e))
-    if len(pts) < 3: return []
-    sides = []
-    for i in range(len(pts)):
-        n1, e1 = pts[i]; n2, e2 = pts[(i + 1) % len(pts)]
-        dn, de = n2 - n1, e2 - e1; d = math.hypot(dn, de)
-        if d <= 1e-9: continue
-        sides.append({"a": i + 1, "b": (i + 2) if i < len(pts) - 1 else 1,
-                      "az": math.degrees(math.atan2(de, dn)) % 360,
-                      "dist": round(d, 4), "nb": ""})
-    return sides
-
-def parse_azimuth(text):
-    sides = []
-    for line in normalize_text(text).splitlines():
-        lab = LABEL_RE.search(line)
-        rest = line[lab.end():] if lab else line
-        nums = list(NUM_RE.finditer(rest))
-        if len(nums) < 2: continue
-        try: dist = parse_num(nums[0].group(0)); az = parse_num(nums[1].group(0))
-        except ValueError: continue
-        if dist <= 0 or not (0 <= az <= 360): continue
-        sides.append({"a": 0, "b": 0, "az": az % 360, "dist": dist,
-                      "nb": clean_name(rest[nums[1].end():])})
-    sides, _ = repair_chain(sides)
-    return sides
-
-def detect_kind(text):
-    t = normalize_text(text).strip()
-    if t[:1] in "{[":
-        try: json.loads(t); return "json"
-        except Exception: pass
-    bs = find_bearings(t)
-    if len(bs) >= 2:
-        return "narrative" if re.search(r"colinda con|adjoins|distancia es de|distance is", t, re.I) else "table"
-    lines = [l for l in t.splitlines() if len(NUM_RE.findall(l)) >= 2]
-    if len(lines) >= 3:
-        flat = []
-        for l in lines:
-            for x in NUM_RE.findall(l):
-                try: flat.append(parse_num(x))
-                except ValueError: pass
-        if any(abs(v) > 360 or v < 0 for v in flat): return "coords_ne"
-        if re.search(r"azimut|azimuth|\baz\b", t, re.I): return "azimuth"
-        return "coords_ne"
-    return "table" if len(bs) == 1 else "unknown"
-
-MONTHS_ES = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
-    "julio": 7, "agosto": 8, "septiembre": 9, "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12}
-MONTHS_EN = {"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
-    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12}
-
-def parse_date_any(t):
-    m = re.search(r"(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚáéíóú]+)\s+(?:de\s+)?(\d{4})", t)
-    if m:
-        mo = MONTHS_ES.get(strip_accents(m.group(2)).lower())
-        if mo: return "%04d-%02d-%02d" % (int(m.group(3)), mo, int(m.group(1)))
-    m = re.search(r"([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})", t)
-    if m:
-        mo = MONTHS_EN.get(m.group(1).lower())
-        if mo: return "%04d-%02d-%02d" % (int(m.group(3)), mo, int(m.group(2)))
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", t)
-    return m.group(0) if m else None
-
-def fix_accents_word(w):
-    return WORD_FIX.get(strip_accents(w).lower(), w)
-
-def extract_meta(text):
-    t = normalize_text(text); meta = {}
-    m = re.search(r"(?:Lote|Lot)\s*(\d{1,4})\s*[,\":]?\s*([A-Za-zÁÉÍÓÚÑáéíóúñ][A-Za-zÁÉÍÓÚÑáéíóúñ ]{0,40}?)?(?=\s*[.,\n\"]|$)", t)
-    if m:
-        meta["lot_num"] = m.group(1)
-        name = (m.group(2) or "").strip()
-        if name and not name.lower().startswith("de "): meta["lot_name"] = name
-    m2 = v2 = None
-    m = re.search(r"\(\s*([\d.,]+)\s*M2\s*\)", t, re.I) or re.search(r"[AÁ]rea\s*:\s*([\d.,]+)\s*m2", t, re.I)
-    if m:
-        try: m2 = parse_num(m.group(1))
-        except ValueError: pass
-    m = re.search(r"\(\s*([\d.,]+)\s*V2\s*\)", t, re.I) or re.search(r"[AÁ]rea\s*:\s*([\d.,]+)\s*v2", t, re.I)
-    if m:
-        try: v2 = parse_num(m.group(1))
-        except ValueError: pass
-    if m2 and not v2:
-        for mm in re.finditer(r"[AÁ]rea\s*:\s*([\d.,]+)", t, re.I):
-            try: val = parse_num(mm.group(1))
-            except ValueError: continue
-            if abs(val - m2 * M2_TO_V2) < max(2.0, m2 * 0.001): v2 = val; break
-    if m2: meta["area_m2"] = "%.2f" % m2
-    if v2: meta["area_v2"] = "%.2f" % v2
-    m = (re.search(r"pertenece a(?:\s+la|\s+el)?\s+(.+?)(?=[.,\n])", t, re.I) or
-         re.search(r"belongs to(?:\s+the)?\s+(.+?)(?=[.,\n])", t, re.I) or
-         re.search(r"Propietario\s*:\s*(.+?)(?=\s*Total\b|\s*Owner\b|$)", t, re.I))
-    owner = m.group(1).strip() if m else ""
-    muni = depto = ""
-    m = re.search(r"municipio de\s+([A-Za-zÁÉÍÓÚÑáéíóúñ]+)", t, re.I) or re.search(r"municipality of\s+([A-Za-z]+)", t, re.I)
-    if m: muni = m.group(1).strip()
-    m = re.search(r"Departamento de\s+([A-Za-zÁÉÍÓÚÑáéíóúñ ]+?)(?=[.,\n])", t, re.I) or re.search(r"Department of\s+([A-Za-z ]+?)(?=[.,\n])", t, re.I)
-    if m: depto = m.group(1).strip()
-    u = re.search(r"Ubicaci[oó]n\s*:\s*([^,\n]+?)\s*,\s*([^\n]+)", t, re.I)
-    if u:
-        if not muni: muni = u.group(1).strip()
-        if not depto: depto = u.group(2).strip()
-    if muni: meta["muni"] = fix_accents_word(muni)
-    if depto: meta["depto"] = DEPT_FIX.get(strip_accents(depto).lower(), depto)
-    if owner:
-        owner = " ".join(fix_accents_word(w) for w in re.sub(r"\s+", " ", owner).split(" "))
-        if owner.lower().endswith(" de") and muni: owner += " " + meta.get("muni", muni)
-        meta["owner"] = owner
-    for pat in (r"Ing\.\s*Civil\s+([A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ ]+?)(?=\s*,|\s+con\b)",
-                r"(?:Trabajo de Campo y oficina|Field and office work)\s*:\s*(?:Ing\.|Eng\.)\s*(.+?)(?=\s*(?:Escala|Scale|CICH|C\.I\.C\.H|$))",
-                r"(?:por el|by)\s+(?:Ing\.|Eng\.)\s*(.+?)(?=,|\s+con\b|\s+registered)"):
-        m = re.search(pat, t)
-        if m:
-            meta["surveyor"] = re.sub(r"\s+", " ", m.group(1)).strip()
-            meta["title"] = "Ing. Civil" if re.search(r"Ing\.\s*Civil", t) else "Ing."
-            break
-    if re.search(r"C\.?\s*I\.?\s*C\.?\s*H\.?", t): meta["lic_body"] = "C.I.C.H."
-    m = re.search(r"(?:n[uú]mero|number|No\.?|CICH)\s*[:#]?\s*(\d{3,6})", t, re.I)
-    if m: meta["lic_no"] = m.group(1)
-    m = re.search(r"([A-Za-z0-9]+_wgs84\.sid)", t)
-    if m: meta["sheet"] = m.group(1)
-    else:
-        m = re.search(r"(\d{3,4})_w\s*g\s*s\s*84\s*\.\s*sid", t, re.I)
-        if m: meta["sheet"] = m.group(1) + "_wgs84.sid"
-    m = re.search(r"(?:Escala|Scale)\s*1\s*:\s*(\d+)", t, re.I)
-    if m: meta["scale"] = m.group(1)
-    m = re.search(r"Total de Lotes\s*:\s*(\d+)|Total (?:of )?Lots?\s*:\s*(\d+)", t, re.I)
-    if m: meta["total_lots"] = m.group(1) or m.group(2)
-    equip = ""
-    m = re.search(r"utilizando(?:\s+una|\s+un)?\s+(.+?)(?=[.\n])", t, re.I) or re.search(r"using(?:\s+a|\s+an)?\s+(.+?)(?=[.\n])", t, re.I)
-    if m: equip = m.group(1).strip()
-    else:
-        m = re.search(r"GPS\s+([A-Za-z]+)\s+([A-Za-z0-9 ]+?)(?=\d/\d|Hoja|Hojo|Cartogr|$)", t)
-        if m:
-            brand = "Garmin" if m.group(1).lower() in ("gormin", "garmin") else m.group(1)
-            model = re.sub(r"\betrex\b", "eTrex", m.group(2).strip(), flags=re.I)
-            equip = ("GPS %s %s" % (brand, model)).strip()
-    if equip: meta["equip"] = equip
-    m = re.search(r"se referencia por(?:\s+el|\s+la)?\s+(.+?)(?=[.,\n])", t, re.I) or re.search(r"referenced by(?:\s+the)?\s+(.+?)(?=[.,\n])", t, re.I)
-    if m: meta["reference"] = m.group(1).strip()
-    dm = re.search(r"FECHA\s*:\s*(.+)", t, re.I)
-    iso = parse_date_any(dm.group(1) if dm else t)
-    if iso: meta["date"] = iso
-    streets = []
-    if re.search(r"camino de herradura", t, re.I): streets.append("Camino de Herradura")
-    for w in ("Calle", "Carretera", "Avenida"):
-        if re.search(r"\b%s\b" % w, t, re.I): streets.append(w)
-    if streets: meta["streets"] = streets
-    return meta
-
-def parse_input(text, mode="auto"):
-    warnings = []
-    kind = detect_kind(text) if mode == "auto" else mode
-    if kind == "json":
-        data = json.loads(normalize_text(text))
-        if isinstance(data, dict) and "sides" in data:
-            sides = [{"a": int(s.get("a", 0)), "b": int(s.get("b", 0)),
-                      "az": float(s["az"]) % 360, "dist": float(s["dist"]),
-                      "nb": str(s.get("nb", ""))} for s in data["sides"]]
-            sides, ren = repair_chain(sides)
-            if ren: warnings.append("renumbered")
-            return {"kind": "json", "sides": sides, "meta": data.get("meta", {}), "warnings": warnings}
-        raise ValueError("JSON without sides")
-    if kind in ("table", "narrative"):
-        sides, rep = parse_traverse(text)
-        if rep["skipped"]: warnings.append("skipped:%d" % len(rep["skipped"]))
-        if rep["renumbered"]: warnings.append("renumbered")
-        return {"kind": kind, "sides": sides, "meta": extract_meta(text), "warnings": warnings}
-    if kind in ("coords_ne", "coords_en"):
-        return {"kind": kind, "sides": parse_coords(text, "ne" if kind == "coords_ne" else "en"),
-                "meta": extract_meta(text), "warnings": warnings}
-    if kind == "azimuth":
-        return {"kind": kind, "sides": parse_azimuth(text), "meta": extract_meta(text), "warnings": warnings}
-    return {"kind": "unknown", "sides": [], "meta": {}, "warnings": ["none"]}
-
-# ------------------------------ number words --------------------------------
-_ES_U = ["cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho",
-    "nueve", "diez", "once", "doce", "trece", "catorce", "quince", "dieciséis",
-    "diecisiete", "dieciocho", "diecinueve", "veinte", "veintiuno", "veintidós",
-    "veintitrés", "veinticuatro", "veinticinco", "veintiséis", "veintisiete",
-    "veintiocho", "veintinueve"]
-_ES_T = ["", "", "", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa"]
-_ES_C = ["", "ciento", "doscientos", "trescientos", "cuatrocientos", "quinientos",
-    "seiscientos", "setecientos", "ochocientos", "novecientos"]
-_EN_U = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
-    "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
-    "sixteen", "seventeen", "eighteen", "nineteen"]
-_EN_T = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
-
-def _es_int(n, apoc=False):
-    if n == 0: w = "cero"
-    elif n < 30: w = _ES_U[n]
-    elif n < 100:
-        t, u = divmod(n, 10); w = _ES_T[t] + (" y " + _ES_U[u] if u else "")
-    elif n == 100: return "cien"
-    elif n < 1000:
-        c, r = divmod(n, 100); w = _ES_C[c] + (" " + _es_int(r, apoc) if r else "")
-    elif n < 1000000:
-        th, r = divmod(n, 1000)
-        w = ("mil" if th == 1 else _es_int(th) + " mil") + (" " + _es_int(r, apoc) if r else "")
-    else:
-        mi, r = divmod(n, 1000000)
-        w = ("un millón" if mi == 1 else _es_int(mi) + " millones") + (" " + _es_int(r, apoc) if r else "")
-    if apoc:
-        if w.endswith("veintiuno"): w = w[:-9] + "veintiún"
-        elif w.endswith(" uno"): w = w[:-4] + " un"
-        elif w == "uno": w = "un"
-    return w
-
-def _en_int(n):
-    if n < 20: return _EN_U[n]
-    if n < 100:
-        t, u = divmod(n, 10); return _EN_T[t] + ("-" + _EN_U[u] if u else "")
-    if n < 1000:
-        c, r = divmod(n, 100); return _EN_U[c] + " hundred" + (" " + _en_int(r) if r else "")
-    if n < 1000000:
-        th, r = divmod(n, 1000); return _en_int(th) + " thousand" + (" " + _en_int(r) if r else "")
-    mi, r = divmod(n, 1000000)
-    return _en_int(mi) + " million" + (" " + _en_int(r) if r else "")
-
-def words_number(value_str, lang, apocope_final=True):
-    s = str(value_str).strip()
-    ip, _, dp = s.partition(".")
-    ip = ip or "0"
-    if lang == "es":
-        iw = _es_int(int(ip), apocope_final and not dp)
-        if dp:
-            dw = " ".join(_ES_U[int(c)] for c in dp) if dp.startswith("0") else _es_int(int(dp), apocope_final)
-            return iw + " punto " + dw
-        return iw
-    iw = _en_int(int(ip))
-    if dp:
-        dw = " ".join(_EN_U[int(c)] for c in dp) if dp.startswith("0") else _en_int(int(dp))
-        return iw + " point " + dw
-    return iw
-
-# -------------------------------- geometry ----------------------------------
-def compute_geometry(sides, n0=1000.0, e0=1000.0):
-    verts = [(n0, e0)]; dns = []; des = []
-    for s in sides:
-        a = math.radians(s["az"])
-        dn = s["dist"] * math.cos(a); de = s["dist"] * math.sin(a)
-        dns.append(dn); des.append(de)
-        verts.append((verts[-1][0] + dn, verts[-1][1] + de))
-    per = sum(s["dist"] for s in sides)
-    cn = verts[-1][0] - n0; ce = verts[-1][1] - e0
-    err = math.hypot(cn, ce)
-    prec = (per / err) if err > 1e-9 else float("inf")
-    area = 0.0
-    for i in range(len(sides)):
-        n1, e1 = verts[i]; n2, e2 = verts[i + 1]
-        area += e1 * n2 - e2 * n1
-    return {"verts": verts, "dn": dns, "de": des, "per": per, "cn": cn, "ce": ce,
-            "err": err, "prec": prec, "area": abs(area) / 2.0}
-
-def bowditch_adjust(sides, comp):
-    per = comp["per"]
-    if per <= 0 or comp["err"] < 1e-9: return [dict(s) for s in sides]
-    out = []
-    for i, s in enumerate(sides):
-        dn = comp["dn"][i] - comp["cn"] * s["dist"] / per
-        de = comp["de"][i] - comp["ce"] * s["dist"] / per
-        out.append(dict(s, dist=round(math.hypot(dn, de), 4),
-                        az=math.degrees(math.atan2(de, dn)) % 360))
-    return out
-
-def _orient(a, b, c):
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-
-def self_intersections(verts):
-    n = len(verts) - 1; cnt = 0
-    for i in range(n):
-        a, b = verts[i], verts[i + 1]
-        for j in range(i + 1, n):
-            if j == i + 1 or (i == 0 and j == n - 1): continue
-            c, d = verts[j], verts[j + 1]
-            if _orient(a, b, c) * _orient(a, b, d) < 0 and _orient(c, d, a) * _orient(c, d, b) < 0:
-                cnt += 1
-    return cnt
-
-# --------------------------- document generation ----------------------------
-EQUIP_TRANSLATE = {"estación gps diferencial": "Differential GPS Station",
-                   "differential gps station": "Estación GPS Diferencial"}
-STREET_EN = {"calle": "Street", "camino de herradura": "Bridle Path",
-    "carretera": "Highway", "avenida": "Avenue", "quebrada": "Creek",
-    "río": "River", "rio": "River", "cerro": "Hill"}
-MONTH_NAMES_ES = ["", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
-    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
-MONTH_NAMES_EN = ["", "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December"]
-
-def date_display(iso, lang):
-    try:
-        y, m, d = (int(x) for x in iso.split("-"))
-        return "%d de %s %d" % (d, MONTH_NAMES_ES[m], y) if lang == "es" else "%s %d, %d" % (MONTH_NAMES_EN[m], d, y)
-    except Exception:
-        return iso or ""
-
-def classify_nb(name):
-    low = name.lower()
-    if low.startswith(("lote", "lot")): return "lote"
-    if low.startswith(("camino", "carretera", "sendero", "acceso")): return "camino"
-    if low.startswith(("calle", "avenida", "vereda", "autopista")): return "calle"
-    if low.startswith("quebrada"): return "quebrada"
-    if low.startswith(("río", "rio")): return "rio"
-    if low.startswith("cerro"): return "cerro"
-    if "predio" in low or "parcela" in low: return "predio"
-    return "person"
-
-def nb_phrase(name, lang):
-    k = classify_nb(name)
-    if lang == "es":
-        if k == "person": return "la propiedad de " + name
-        return ("la " if k in ("calle", "quebrada") else "el ") + name
-    if k == "person": return "the property of " + name
-    return "the " + STREET_EN.get(name.lower(), name)
-
-def join_and(items, lang):
-    items = [i for i in items if i]
-    if not items: return ""
-    if len(items) == 1: return items[0]
-    return ", ".join(items[:-1]) + (" y " if lang == "es" else " and ") + items[-1]
-
-def street_phrase(names, lang):
-    parts = []
-    for n in sorted(names):
-        if lang == "es":
-            parts.append(("una " if classify_nb(n) in ("calle", "quebrada") else "un ") + n)
-        else:
-            parts.append("a " + STREET_EN.get(n.lower(), n))
-    return join_and(parts, lang)
-
-def unique_neighbors(sides):
-    seen, out = set(), []
-    for s in sides:
-        nb = s.get("nb", "").strip()
-        if nb and nb.lower() not in seen:
-            seen.add(nb.lower()); out.append(nb)
-    return out
-
-def effective_areas(meta, comp, vara_len):
-    def fv(k):
-        try: return float(str(meta.get(k, "")).replace(",", "."))
-        except (ValueError, TypeError): return None
-    m2 = fv("area_m2"); v2 = fv("area_v2")
-    if m2 is None: m2 = comp["area"] if comp else 0.0
-    if v2 is None: v2 = m2 / (vara_len ** 2)
-    return m2, v2
-
-def _g(meta, key, default="________"):
-    v = str(meta.get(key, "") or "").strip()
-    return v if v else default
-
-def gen_narrative(meta, sides, comp, lang, dec, vara_len):
-    m2, v2 = effective_areas(meta, comp, vara_len)
-    m2s, v2s = "%.2f" % m2, "%.2f" % v2
-    lot = (_g(meta, "lot_num", "?") + " " + _g(meta, "lot_name", "")).strip()
-    equip = _g(meta, "equip")
-    if equip != "________": equip = EQUIP_TRANSLATE.get(equip.lower(), equip)
-    nbs = unique_neighbors(sides)
-    streets = meta.get("streets") or []
-    ref = str(meta.get("reference", "") or "").strip()
-    if lang == "es":
-        p1 = ("Con el plano cartográfico elaborado debidamente firmado y sellado por el %s %s, "
-              "con colegiación en el %s número %s, se describe el inmueble conocido como Lote %s." %
-              (_g(meta, "title", "Ing."), _g(meta, "surveyor"), _g(meta, "lic_body", "C.I.C.H."),
-               _g(meta, "lic_no"), lot))
-        p1 += (" Este terreno tiene un área de %s metros cuadrados (%s M2), equivalente a %s "
-               "varas cuadradas (%s V2)." % (words_number(m2s, "es"), m2s, words_number(v2s, "es"), v2s))
-        p1 += (" La propiedad se encuentra en el municipio de %s, Departamento de %s, y pertenece a %s." %
-               (_g(meta, "muni"), _g(meta, "depto"), _g(meta, "owner")))
-        if nbs:
-            ph = [nb if classify_nb(nb) == "person" else ("la " if classify_nb(nb) in ("calle", "quebrada") else "el ") + nb for nb in nbs]
-            p1 += " Sus colindantes generales incluyen a %s." % join_and(ph, "es")
-        if streets:
-            p1 += " Además, el terreno colinda con %s" % street_phrase(streets, "es")
-            p1 += (", y se referencia por el %s." % ref) if ref else "."
-        elif ref:
-            p1 += " El terreno se referencia por el %s." % ref
-        sent = []
-        for i, s in enumerate(sides):
-            brg = fmt_bearing(s["az"]); ds = fmt_dist(s["dist"], dec)
-            txt = ("Del punto (%d-%d), rumbo %s (%s) %s, la distancia es de %s metros (%s Mts)." %
-                   (s["a"], s["b"], "Norte" if brg[0] == "N" else "Sur", brg,
-                    "Este" if brg[-1] == "E" else "Oeste", words_number(ds, "es"), ds))
-            if i == len(sides) - 1: txt = "Y finalmente, " + txt[0].lower() + txt[1:]
-            if s.get("nb"): txt += " Este tramo colinda con %s." % nb_phrase(s["nb"], "es")
-            sent.append(txt)
-        p2 = ("Los detalles de la poligonal, incluyendo rumbos y distancias, son los siguientes: "
-              + " ".join(sent))
-        p3 = ("Las medidas y datos aquí presentados provienen de un levantamiento topográfico "
-              "ejecutado con instrumentos de precisión geodésica, utilizando %s. Se establecieron "
-              "coordenadas planas en sistema de proyección local y se verificó que el cierre del "
-              "polígono cumpliera con las tolerancias técnicas establecidas para este tipo de "
-              "trabajos catastrales. La hoja cartográfica empleada para este levantamiento fue la %s." %
-              (equip, _g(meta, "sheet")))
-        return p1 + "\n\n" + p2 + "\n\n" + p3
-    p1 = ("With the cartographic plan duly prepared, signed and sealed by %s %s, registered with "
-          "%s under number %s, the property known as Lot %s is described." %
-          (_g(meta, "title", "Eng."), _g(meta, "surveyor"), _g(meta, "lic_body", "C.I.C.H."),
-           _g(meta, "lic_no"), lot))
-    p1 += (" This land has an area of %s square meters (%s M2), equivalent to %s square varas (%s V2)." %
-           (words_number(m2s, "en"), m2s, words_number(v2s, "en"), v2s))
-    p1 += (" The property is located in the municipality of %s, Department of %s, and belongs to %s." %
-           (_g(meta, "muni"), _g(meta, "depto"), _g(meta, "owner")))
-    if nbs:
-        ph = [nb if classify_nb(nb) == "person" else "the " + STREET_EN.get(nb.lower(), nb) for nb in nbs]
-        p1 += " Its general adjoining owners include %s." % join_and(ph, "en")
-    if streets:
-        p1 += " In addition, the land adjoins %s" % street_phrase(streets, "en")
-        p1 += (", and is referenced by %s." % ref) if ref else "."
-    elif ref:
-        p1 += " The land is referenced by %s." % ref
-    sent = []
-    for i, s in enumerate(sides):
-        brg = fmt_bearing(s["az"]); ds = fmt_dist(s["dist"], dec)
-        txt = ("From point (%d-%d), bearing %s (%s) %s, the distance is %s meters (%s Mts)." %
-               (s["a"], s["b"], "North" if brg[0] == "N" else "South", brg,
-                "East" if brg[-1] == "E" else "West", words_number(ds, "en"), ds))
-        if i == len(sides) - 1: txt = "And finally, " + txt[0].lower() + txt[1:]
-        if s.get("nb"): txt += " This segment adjoins %s." % nb_phrase(s["nb"], "en")
-        sent.append(txt)
-    p2 = "The details of the traverse, including bearings and distances, are as follows: " + " ".join(sent)
-    p3 = ("The measurements and data presented herein come from a topographic survey executed with "
-          "geodetic-precision instruments, using %s. Plane coordinates were established in a local "
-          "projection system and it was verified that the polygon closure met the technical "
-          "tolerances established for this type of cadastral work. The cartographic sheet used for "
-          "this survey was %s." % (equip, _g(meta, "sheet")))
-    return p1 + "\n\n" + p2 + "\n\n" + p3
-
-def gen_plan_text(meta, sides, comp, lang, dec, vara_len):
-    m2, v2 = effective_areas(meta, comp, vara_len)
-    lot = (_g(meta, "lot_num", "?") + " " + _g(meta, "lot_name", "")).strip()
-    if lang == "es":
-        H = ("DATOS DE POLIGONAL", "Lado", "Distancia Mts", "Rumbo", "Colindante")
-        lbls = ["Propietario", "Área", "Ubicación", "Total de Lotes",
-                "Trabajo de Campo y oficina", "Escala", "Equipo usado", "Hoja Cartográfica", "Fecha"]
-        calc = "Verificación: Área calculada %s M2 | Perímetro %s m | Cierre lineal %.3f m | Precisión 1:%s"
-    else:
-        H = ("TRAVERSE DATA", "Side", "Distance (m)", "Bearing", "Adjoining")
-        lbls = ["Owner", "Area", "Location", "Total Lots", "Field and office work",
-                "Scale", "Equipment used", "Cartographic sheet", "Date"]
-        calc = "Verification: Computed area %s M2 | Perimeter %s m | Linear closure %.3f m | Precision 1:%s"
-    lines = ["%s — %s %s" % (H[0], "LOTE" if lang == "es" else "LOT", lot), "",
-             "%-6s %-14s %-18s %s" % H[1:]]
-    for s in sides:
-        lines.append("%-6s %-14s %-18s %s" % ("%d-%d" % (s["a"], s["b"]),
-                     fmt_dist(s["dist"], dec), fmt_bearing(s["az"]), s.get("nb", "")))
-    lines.append("")
-    prec = "∞" if (comp and comp["prec"] == float("inf")) else ("%d" % round(comp["prec"]) if comp else "-")
-    vals = [_g(meta, "owner"), "%.2f M2   /   %.2f V2" % (m2, v2),
-            "%s, %s" % (_g(meta, "muni"), _g(meta, "depto")), _g(meta, "total_lots", "1"),
-            "%s %s   %s %s" % (_g(meta, "title", "Ing."), _g(meta, "surveyor"),
-                               _g(meta, "lic_body", "C.I.C.H."), _g(meta, "lic_no")),
-            "1:%s" % _g(meta, "scale", "1000"), _g(meta, "equip"), _g(meta, "sheet"),
-            date_display(str(meta.get("date", "")), lang)]
-    for l, v in zip(lbls, vals): lines.append("%s: %s" % (l, v))
-    if comp and sides:
-        lines += ["", calc % ("%.2f" % comp["area"], "%.2f" % comp["per"], comp["err"], prec)]
-    return "\n".join(lines)
-
-def gen_document(meta, sides, comp, style, lang, dec, vara_len):
-    if style == "narrative": return gen_narrative(meta, sides, comp, lang, dec, vara_len)
-    if style == "plan": return gen_plan_text(meta, sides, comp, lang, dec, vara_len)
-    return (gen_plan_text(meta, sides, comp, lang, dec, vara_len) + "\n\n" + "-" * 70 +
-            "\n\n" + gen_narrative(meta, sides, comp, lang, dec, vara_len))
-
-# -------------------------------- exporters ---------------------------------
-def _pdf_safe(t):
-    return t.translate(_FULLWIDTH).encode("latin-1", "replace").decode("latin-1")
-
-def build_pdf(path, meta, sides, comp, style, lang, dec, vara_len):
-    from fpdf import FPDF
-
-    class PlanPDF(FPDF):
-        def __init__(self, foot):
-            super().__init__(format="letter"); self.foot = foot
-        def footer(self):
-            self.set_y(-14); self.set_font("helvetica", "", 8)
-            self.cell(0, 5, _pdf_safe("%s  |  %d/{nb}" % (self.foot, self.page_no())), align="C")
-
-    m2, v2 = effective_areas(meta, comp, vara_len)
-    lot = (_g(meta, "lot_num", "?") + " " + _g(meta, "lot_name", "")).strip()
-    pdf = PlanPDF("%s - %s" % (_g(meta, "owner", ""), _g(meta, "sheet", "")))
-    pdf.alias_nb_pages(); pdf.set_margins(18, 16, 18); pdf.set_auto_page_break(True, margin=18)
-
-    def sketch_page():
-        pdf.add_page(); pdf.set_font("helvetica", "B", 13)
-        pdf.cell(0, 9, _pdf_safe(("PLANO CATASTRAL — LOTE %s" if lang == "es" else "CADASTRAL PLAN — LOT %s") % lot), align="C")
-        pdf.ln(11)
-        bx, by, bw, bh = 18, 27, 179, 90
-        pdf.set_line_width(0.3); pdf.rect(bx, by, bw, bh)
-        if comp and len(sides) >= 2:
-            verts = comp["verts"]
-            ns = [v[0] for v in verts]; es = [v[1] for v in verts]
-            dn = (max(ns) - min(ns)) or 1.0; de = (max(es) - min(es)) or 1.0
-            sc = min((bw - 24) / de, (bh - 24) / dn)
-            ox = bx + bw / 2 - (min(es) + de / 2) * sc
-            oy = by + bh / 2 + (min(ns) + dn / 2) * sc
-            pt = lambda n, e: (ox + e * sc, oy - n * sc)
-            cn = sum(ns) / len(ns); ce = sum(es) / len(es)
-            pdf.set_line_width(0.5)
-            for i in range(len(sides)):
-                x1, y1 = pt(*verts[i]); x2, y2 = pt(*verts[i + 1]); pdf.line(x1, y1, x2, y2)
-            pdf.set_font("helvetica", "", 7)
-            for i, (n, e) in enumerate(verts[:-1]):
-                x, y = pt(n, e); pdf.text(x + 1.2, y - 1.2, str(sides[i]["a"]))
-            pdf.set_font("helvetica", "", 6)
-            for i, s in enumerate(sides):
-                n1, e1 = verts[i]; n2, e2 = verts[i + 1]
-                mn, me = (n1 + n2) / 2, (e1 + e2) / 2
-                x, y = pt(mn, me)
-                vn, ve = mn - cn, me - ce; vl = math.hypot(vn, ve) or 1.0
-                pdf.text(x + (ve / vl) * 3.0, y - (vn / vl) * 3.0, _pdf_safe(fmt_dist(s["dist"], dec)))
-            ax, ay = bx + bw - 8, by + 14
-            pdf.set_line_width(0.4)
-            pdf.line(ax, ay + 8, ax, ay); pdf.line(ax, ay, ax - 1.5, ay + 3); pdf.line(ax, ay, ax + 1.5, ay + 3)
-            pdf.set_font("helvetica", "B", 8); pdf.text(ax - 2, ay - 1.5, "N")
-            nice = 1.0
-            for cand in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000):
-                if cand <= 25.0 / sc: nice = cand
-            bar = nice * sc; sx, sy = bx + 6, by + bh - 6
-            pdf.set_line_width(0.6)
-            pdf.line(sx, sy, sx + bar, sy); pdf.line(sx, sy - 1.5, sx, sy + 1.5); pdf.line(sx + bar, sy - 1.5, sx + bar, sy + 1.5)
-            pdf.set_font("helvetica", "", 6)
-            pdf.text(sx, sy - 2, _pdf_safe("%g m" % nice))
-            pdf.text(sx + bar + 3, sy, _pdf_safe("1:%d" % int(round(1000.0 / sc))))
-        pdf.set_y(by + bh + 4); pdf.set_font("helvetica", "B", 10)
-        pdf.cell(0, 6, _pdf_safe("Datos de Poligonal" if lang == "es" else "Traverse Data")); pdf.ln(7)
-        widths = (16, 26, 46, 91)
-        heads = ("Lado", "Distancia Mts", "Rumbo", "Colindante") if lang == "es" else ("Side", "Distance (m)", "Bearing", "Adjoining")
-        def table_header():
-            pdf.set_font("helvetica", "B", 8)
-            for w, h in zip(widths, heads): pdf.cell(w, 6, _pdf_safe(h), border=1)
-            pdf.ln(6)
-        table_header(); pdf.set_font("helvetica", "", 8)
-        for s in sides:
-            if pdf.get_y() > 252:
-                pdf.add_page(); table_header(); pdf.set_font("helvetica", "", 8)
-            for w, v in zip(widths, ("%d-%d" % (s["a"], s["b"]), fmt_dist(s["dist"], dec), fmt_bearing(s["az"]), s.get("nb", ""))):
-                pdf.cell(w, 5, _pdf_safe(v), border=1)
-            pdf.ln(5)
-        if pdf.get_y() > 225: pdf.add_page()
-        pdf.ln(3)
-        labels = (["Propietario", "Área", "Ubicación", "Total de Lotes", "Trabajo de Campo y oficina",
-                   "Colegiación", "Escala", "Equipo usado", "Hoja Cartográfica", "Fecha"] if lang == "es" else
-                  ["Owner", "Area", "Location", "Total Lots", "Field and office work", "License",
-                   "Scale", "Equipment used", "Cartographic sheet", "Date"])
-        vals = [_g(meta, "owner"), "%.2f M2  /  %.2f V2" % (m2, v2),
-                "%s, %s" % (_g(meta, "muni"), _g(meta, "depto")), _g(meta, "total_lots", "1"),
-                "%s %s" % (_g(meta, "title", "Ing."), _g(meta, "surveyor")),
-                "%s %s" % (_g(meta, "lic_body", "C.I.C.H."), _g(meta, "lic_no")),
-                "1:%s" % _g(meta, "scale", "1000"), _g(meta, "equip"), _g(meta, "sheet"),
-                date_display(str(meta.get("date", "")), lang)]
-        for lbl, val in zip(labels, vals):
-            if pdf.get_y() > 258: pdf.add_page()
-            pdf.set_font("helvetica", "B", 8.5); pdf.cell(52, 5.5, _pdf_safe(lbl + ":"), border=1)
-            pdf.set_font("helvetica", "", 8.5); pdf.cell(127, 5.5, _pdf_safe(val), border=1); pdf.ln(5.5)
-
-    def narrative_pages():
-        pdf.add_page(); pdf.set_font("helvetica", "B", 12)
-        pdf.cell(0, 8, _pdf_safe(("DESCRIPCIÓN CATASTRAL — LOTE %s" if lang == "es" else "CADASTRAL DESCRIPTION — LOT %s") % lot), align="C")
-        pdf.ln(10); pdf.set_font("helvetica", "", 10)
-        for para in gen_narrative(meta, sides, comp, lang, dec, vara_len).split("\n\n"):
-            pdf.multi_cell(0, 5.2, _pdf_safe(para)); pdf.ln(2.5)
-
-    if style in ("plan", "complete"): sketch_page()
-    if style in ("narrative", "complete"): narrative_pages()
-    pdf.output(path)
-    return path
-
-def build_dxf(path, sides, comp):
-    lines = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009",
-             "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"]
-    verts = comp["verts"]
-    for i in range(len(sides)):
-        n1, e1 = verts[i]; n2, e2 = verts[i + 1]
-        lines += ["0", "LINE", "8", "POLIGONAL", "10", "%.4f" % e1, "20", "%.4f" % n1,
-                  "30", "0.0", "11", "%.4f" % e2, "21", "%.4f" % n2, "31", "0.0"]
-    for i, (n, e) in enumerate(verts[:-1]):
-        lines += ["0", "TEXT", "8", "VERTICES", "10", "%.4f" % (e + 1.0),
-                  "20", "%.4f" % (n + 1.0), "30", "0.0", "40", "2.5", "1", str(sides[i]["a"])]
-    lines += ["0", "ENDSEC", "0", "EOF"]
-    with open(path, "w", encoding="ascii", errors="replace") as f:
-        f.write("\n".join(lines) + "\n")
-    return path
-
-def build_csv(path, sides, comp, lang, dec):
-    import csv
-    heads = (["Lado", "Distancia_Mts", "Rumbo", "Azimut", "Colindante", "dN", "dE", "N", "E"]
-             if lang == "es" else ["Side", "Distance_m", "Bearing", "Azimuth", "Adjoining", "dN", "dE", "N", "E"])
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f); w.writerow(heads)
-        for i, s in enumerate(sides):
-            n, e = comp["verts"][i]
-            w.writerow(["%d-%d" % (s["a"], s["b"]), fmt_dist(s["dist"], dec), fmt_bearing(s["az"]),
-                        "%.6f" % s["az"], s.get("nb", ""), "%.4f" % comp["dn"][i],
-                        "%.4f" % comp["de"][i], "%.4f" % n, "%.4f" % e])
-    return path
-
-def project_json(meta, sides):
-    return {"app": "cadastral-converter", "version": 1, "meta": dict(meta), "sides": [dict(s) for s in sides]}
-
-# --------------------------------- samples ----------------------------------
-SAMPLE_L27 = '''Con el plano cartográfico elaborado debidamente firmado y sellado por el Ing. Civil JUVINI EDGARDO GODOY MEDINA, con colegiación en el C.I.C.H. número 3215, se describe el inmueble conocido como Lote 27 La Cortina. Este terreno tiene un área de tres mil trescientos treinta y siete punto cuarenta y seis metros cuadrados(3337.46 M2), equivalente a cuatro mil setecientos ochenta y seis punto setenta y nueve varas cuadradas(4786.79 V2). La propiedad se encuentra en el municipio de Yauyupe, Departamento de El Paraíso, y pertenece a la Alcaldía Municipal de Yauyupe. Sus colindantes generales incluyen a Wilberto Sierra y el Lote 28 de Alcaldía municipal. Además, el terreno colinda con una Calle y un Camino de Herradura, y se referencia por el Cerro Cusmatú.
-Los detalles de la poligonal, incluyendo rumbos y distancias, son los siguientes: Del punto(1-2), rumbo Norte(N2°52 ' 27.07"E) Este, la distancia es de ocho punto cero dos metros(8.02 Mts).
-Del punto(2-3), rumbo Sur(S31°30 ' 36.19"E) Este, la distancia es de quince punto cincuenta y cinco metros(15.55 Mts). Del punto(3-4), rumbo Sur(S55°58 ' 37.74"E) Este, la distancia es de trece punto cincuenta y tres metros(13.53 Mts). Del punto(4-5), rumbo Norte(N84°44 '
-35.83"E)
-Este, la distancia es de treinta y siete punto cincuenta y cuatro metros(37.54 Mts). Del punto (5-6), rumbo Sur(S64°06 ' 34.42"E) Este, la distancia es de diecisiete punto cuarenta y ocho metros(17.48 Mts). Del punto(6-7), rumbo Sur(S79°56 ' 40.96"E) Este, la distancia es de cincuenta y ocho punto veinte metros(58.20 Mts). Este tramo colinda con la propiedad de Wilberto Sierra. Del punto(7-8), rumbo Norte(N85°28 ' 16.60"E) Este, la distancia es de catorce punto cincuenta y ocho metros(14.58 Mts). Este tramo también colinda con la propiedad de Wilberto Sierra. Del punto(8-9), rumbo Sur(S84°24 ' 50.39"E) Este, la distancia es de cincuenta y cinco punto treinta y tres metros(55.33 Mts). Este tramo colinda con la propiedad de Wilberto Sierra. Del punto(9-10), rumbo Norte(N84°41 ' 38.47"E) Este, la distancia es de treinta y nueve punto cuarenta y un metros(39.41 Mts). Este tramo colinda con el Lote 28 de Alcaldía municipal. Del punto(10-11), rumbo Sur(S29°51 ' 24.33"W) Oeste, la distancia es de tres punto veintiún metros(3.21 Mts). Este tramo colinda con el Camino de Herradura. Del punto(11-12), rumbo Sur(S79°37 ' 24.02"W) Oeste, la distancia es de noventa y seis punto cero cinco metros (96.05 Mts). Este tramo colinda con el Camino de Herradura. Del punto(12-13), rumbo Norte (N79°15 ' 10.42"W) Oeste, la distancia es de ciento veinticinco punto veintiún metros(125.21 Mts). Este tramo colinda con el Camino de Herradura. Y finalmente, del punto(13-1), rumbo Norte(N39°05 ' 01.23"W) Oeste, la distancia es de treinta y uno punto cincuenta y seis metros (31.56 Mts). Este tramo colinda con la Calle.
-Las medidas y datos aquí presentados provienen de un levantamiento topográfico ejecutado
-con instrumentos de precisión geodésica, utilizando una Estación GPS Diferencial. Se
-establecieron coordenadas planas en sistema de proyección local y se verificó que el cierre del
-polígono cumpliera con las tolerancias técnicas establecidas para este tipo de trabajos
-catastrales. La hoja cartográfica empleada para este levantamiento fue la 1636_wgs84.sid.'''
-
-SAMPLE_L26 = '''Datos de Poligonal
- 
-Lado Distancia Mts       Rumbo51-2    78.38    N89°50'28.93"E A     Jose       2-3    20.41    N62° 13'20.99"E3-4    28.89    N2°21'43.02"E4-5    19.34    N69*55'55.15"E5-6    44.59    S32°14'05.37"E6-7    29.17    S80°23'59.06"W7-8    82.03    S18°50*25.89"W Jose FFlores               3                                                                8-9     42.91    S73°13'28.80"W6                         9-10    7.82    N65°47'50.29"W1                                                                   210-11    17.77    N12°17'48.14"E711-12   26.70    N36°31'27.53"W12-13   40.86    N48°15'03.06"W13-113                 Palma         19.26    N19*40'58.22"E Q Area：7788.33m2                             La Montana Predio Municipal Area：11，170.49                                    inea Calle PTelegraf/60011  Nelson Sanchez y NormaLi Poligonal8Propietario： Alcaldia Municipal de Total de Lotes：110                                                                                            Yauyupe9D                                                                           Trabajo de Campo y oficina：Ing. Juvini Edgardo Godoy Medina        Escala 1：1000CICH 3215Plano Equipo usodo GPS Gormin Etrex 20x1/1Hojo Cortografico 1636_wgs84.sid     Ubicacion： Yauyupe， El Paraiso 
-FECHA： 21 de Julio 2025'''
-
-SAMPLE_COORDS = '''Vertice  Norte     Este
-1  1000.00  1000.00
-2  1100.00  1000.00
-3  1100.00  1150.00
-4  1000.00  1150.00'''
-
-SAMPLE_AZ = '''1-2  100.00  0.0000
-2-3  150.00  90.0000
-3-4  100.00  180.0000
-4-1  150.00  270.0000'''
-
-# ================================ GUI =======================================
+RUN:      python projectdesk.py
+BUILD:    pip install pyinstaller fpdf2
+          pyinstaller --onefile --noconsole --name ProjectDesk projectdesk.py
+FLAGS:    --data-dir PATH  --lang en|es  --version  [file.pdesk|.json|.xml|.csv]
+DATA:     ProjectDesk_data beside the exe/script (portable), else %APPDATA%.
+NETWORK:  holidays (date.nager.at), FX (er-api / jsDelivr), import from URL,
+          POST project to webhook. All cached, threaded, offline-safe.
+INTEROP:  MS Project XML (MSPDI), CSV, QTO Honduras project JSON, PDF.
+"""
+import os, sys, io, re, csv, json, math, time, uuid, gzip, zlib, ssl, queue, copy
+import zipfile, logging, argparse, threading, traceback
+import urllib.request, urllib.parse, urllib.error
+from datetime import datetime, date, timedelta
+from bisect import bisect_left, bisect_right
+from collections import deque
+import xml.etree.ElementTree as ET
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
-import threading, queue, logging, traceback
+from tkinter import ttk, messagebox, simpledialog, filedialog
+from tkinter import font as tkfont
 
-LANG = {"en": {
-    "app_title": "Cadastral Converter — Municipal Land Descriptions",
-    "m_file": "File", "m_edit": "Edit", "m_examples": "Examples", "m_tools": "Tools",
-    "m_language": "Language", "m_help": "Help",
-    "mi_new": "New project", "mi_open": "Open project…", "mi_save": "Save project",
-    "mi_saveas": "Save project as…", "mi_import": "Import data file…", "mi_export": "Export",
-    "mi_pdf_narr": "PDF — Narrative description", "mi_pdf_plan": "PDF — Plan sheet (table + sketch)",
-    "mi_pdf_full": "PDF — Complete (plan + narrative)", "mi_txt": "TXT — Document text",
-    "mi_csv": "CSV — Traverse data", "mi_json": "JSON — Project", "mi_dxf": "DXF — CAD polygon (R12)",
-    "mi_exit": "Exit", "mi_paste": "Paste input from clipboard", "mi_copy": "Copy document to clipboard",
-    "mi_clear": "Clear all", "mi_ex27": "Load Lote 27 La Cortina (narrative)",
-    "mi_ex26": "Load Lote 26 Copantillo (plan table)", "mi_excoords": "Load coordinate demo",
-    "mi_exaz": "Load azimuth demo", "mi_parse": "Detect && parse input", "mi_validate": "Validate project",
-    "mi_bowditch": "Adjust closure (Bowditch)", "mi_netdate": "Fetch network date",
-    "mi_check": "Check connection", "mi_en": "English", "mi_es": "Español",
-    "mi_about": "About", "mi_guide": "Quick guide", "mi_build": "Build .exe instructions",
-    "tb_lang": "Language:", "tb_parse": "Parse input", "tb_validate": "Validate", "tb_pdf": "Export PDF",
-    "tab_input": "1. Input && Details", "tab_traverse": "2. Traverse && Results", "tab_sketch": "3. Sketch",
-    "tab_preview": "4. Document preview", "tab_network": "5. Network", "tab_settings": "6. Settings",
-    "in_hint": "Paste ANY data: traverse table, narrative description, bearings, azimuths, coordinates (N E) or a JSON project. Detection is automatic.",
-    "in_parse": "Detect && parse", "in_file": "Load file…", "in_paste": "Paste", "in_clear": "Clear",
-    "in_mode": "Input mode:", "mode_auto": "Auto-detect", "mode_table": "Traverse table",
-    "mode_narr": "Narrative text", "mode_az": "Distance + azimuth", "mode_ne": "Coordinates N,E",
-    "mode_en": "Coordinates E,N", "mode_json": "JSON project", "in_detected": "Detected: {kind}",
-    "f_prop": "Property", "p_num": "Lot number:", "p_name": "Lot name:", "p_owner": "Owner:",
-    "p_muni": "Municipality:", "p_depto": "Department:", "p_country": "Country:",
-    "p_ref": "Reference landmark:", "p_streets": "Streets / roads:", "p_lots": "Total lots:",
-    "p_m2": "Area m² (override):", "p_v2": "Area v² (override):",
-    "p_hint": "Leave areas empty to use the computed polygon area.",
-    "f_surv": "Surveyor && plan", "s_title": "Title:", "s_name": "Surveyor:", "s_body": "License body:",
-    "s_no": "License No.:", "s_equip": "Equipment:", "s_scale": "Scale 1:", "s_sheet": "Cartographic sheet:",
-    "s_date": "Date (YYYY-MM-DD):", "s_today": "Today", "s_net": "Network", "s_doclang": "Document language:",
-    "s_style": "Document style:", "dl_auto": "Follow interface", "dl_es": "Español", "dl_en": "English",
-    "st_narr": "Narrative description", "st_plan": "Plan sheet (table + sketch)", "st_full": "Complete (both)",
-    "f_sides": "Traverse sides (select a row to edit)", "c_side": "Side", "c_brg": "Bearing",
-    "c_dist": "Dist (m)", "c_dn": "ΔN", "c_de": "ΔE", "c_n": "N", "c_e": "E", "c_nb": "Adjoining",
-    "f_edit": "Edit side", "e_brg": "Bearing:", "e_dist": "Distance (m):", "e_nb": "Adjoining:",
-    "b_add": "Add", "b_upd": "Update", "b_del": "Delete", "b_up": "Up", "b_down": "Down",
-    "b_reverse": "Reverse order", "b_clearsides": "Clear sides", "f_metrics": "Computed verification",
-    "m_sides": "Sides:", "m_per": "Perimeter:", "m_area": "Computed area:", "m_v2": "Area in v²:",
-    "m_close": "Closure ΔN / ΔE:", "m_prec": "Linear closure / precision:", "m_tol": "Tolerance 1:{tol}:",
-    "m_inter": "Self-intersections:", "v_pass": "PASS", "v_fail": "FAIL", "v_none": "—",
-    "b_bowditch": "Adjust closure (Bowditch)", "k_fit": "Fit", "k_zin": "Zoom +", "k_zout": "Zoom −",
-    "k_labels": "Distances", "k_nb": "Adjoining names", "k_grid": "Grid",
-    "k_hint": "Drag to pan · mouse wheel to zoom · north is up",
-    "pv_regen": "Regenerate", "pv_copy": "Copy", "pv_save": "Save TXT…", "pv_pdf": "Export PDF…",
-    "pv_hint": "Live preview of the generated document.",
-    "n_conn": "Connection", "n_status": "Status:", "n_check": "Check now",
-    "n_geo": "Geocoding (OpenStreetMap Nominatim)", "n_query": "Place:", "n_search": "Search",
-    "n_apply": "Apply selected to fields", "n_lat": "Latitude:", "n_lon": "Longitude:",
-    "n_rev": "Reverse geocode", "n_time": "Official date", "n_fetch": "Fetch network date (Tegucigalpa)",
-    "n_lib": "PDF engine", "n_libbtn": "Check fpdf2 version online", "n_hook": "Webhook delivery",
-    "n_url": "Endpoint URL:", "n_token": "Bearer token (optional):", "n_test": "Send test ping",
-    "n_upload": "Upload last exported PDF",
-    "n_note": "Privacy: only the place text you search is sent to Nominatim; PDF upload goes only to the URL you configure. Everything else works fully offline.",
-    "st_online": "Online", "st_offline": "Offline", "st_unknown": "Unknown", "st_checking": "Checking…",
-    "f_opts": "Options", "o_tol": "Closure tolerance 1:", "o_vara": "Vara length (m):",
-    "o_n0": "Start North:", "o_e0": "Start East:", "o_dec": "Decimals:",
-    "o_autoparse": "Auto-parse after paste / file load", "o_autopreview": "Live document preview",
-    "o_openafter": "Open file after export", "o_autosave": "Restore session on startup",
-    "o_save": "Save settings", "o_reset": "Reset defaults", "o_folder": "Open data folder",
-    "o_datafolder": "Data folder: {path}", "ready": "Ready.",
-    "msg_parsed": "Parsed {n} sides ({kind}). Metadata auto-filled where found.",
-    "msg_parsed_skip": "Parsed {n} sides. Some invalid bearings skipped; labels renumbered sequentially.",
-    "msg_none": "No usable survey data found. Check the quick guide for supported formats.",
-    "msg_exported": "Exported: {path}", "msg_exporterr": "Export failed: {e}",
-    "msg_needsides": "At least 3 sides are required to compute an area and export.",
-    "msg_needfpdf": "The fpdf2 library is required for PDF export.\nInstall it with:\n\npip install fpdf2\n\n(Install it before running PyInstaller so it is bundled into the .exe.)",
-    "msg_missing": "Missing fields: {fields}",
-    "msg_closure": "Closure precision 1:{prec} is below the tolerance 1:{tol}.",
-    "msg_inter": "The polygon self-intersects ({n} crossing(s)).",
-    "msg_areadiff": "Manual area differs from computed area by {d}%.",
-    "msg_validok": "Validation passed. Closure 1:{prec}, area {area} m².",
-    "msg_askcontinue": "Issues were found:\n\n{issues}\n\nContinue anyway?",
-    "msg_saved": "Project saved: {path}", "msg_loaded": "Project loaded: {path}",
-    "msg_new": "New project created.", "msg_cleared": "Cleared.", "msg_copied": "Document copied to clipboard.",
-    "msg_netok": "Connection OK ({host}).", "msg_netfail": "Network error: {e}",
-    "msg_geonone": "No results for that place.",
-    "msg_geoapplied": "Location applied: {place} (lat {lat}, lon {lon}). UTM zone {zone}{hem}.",
-    "msg_timeok": "Network date applied: {date}", "msg_timefail": "Could not fetch network time: {e}",
-    "msg_libok": "fpdf2 installed: {cur} · latest on PyPI: {latest}", "msg_libfail": "Version check failed: {e}",
-    "msg_hookok": "Webhook test OK — HTTP {code}. {body}", "msg_hookfail": "Webhook test failed: {e}",
-    "msg_nopdf": "Export a PDF first, then upload it.", "msg_uploadok": "PDF uploaded — HTTP {code}. {body}",
-    "msg_uploadfail": "Upload failed: {e}", "msg_settsaved": "Settings saved.",
-    "msg_setreset": "Settings reset to defaults.",
-    "msg_adj": "Bowditch adjustment applied. Closure {before} m → {after} m.",
-    "msg_adjnone": "Closure is already within numerical precision; nothing to adjust.",
-    "msg_confirmnew": "Discard the current project and start a new one?",
-    "msg_confirmclear": "Remove all traverse sides?",
-    "msg_err": "Error", "msg_info": "Information", "msg_warn": "Warning", "msg_ok": "Done",
-    "msg_badbearing": "Invalid bearing. Use N/S d°m's\" E/W or an azimuth 0–360.",
-    "msg_baddist": "Invalid distance. Use a positive number.", "msg_selectside": "Select a side in the table first.",
-    "about_title": "About", "guide_title": "Quick guide", "build_title": "Build a standalone .exe",
-    "about_text": "Cadastral Converter {ver}\n\nConverts any survey input into the municipal cadastral\ndocument format: narrative description with numbers spelled\nout, Datos de Poligonal table, closure and area verification,\nplan sketch and exports.\n\nPDF engine: fpdf2 (pure Python, PyInstaller-friendly).\nNetwork: connection check, OSM Nominatim geocoding,\nnetwork date, PyPI version check, webhook upload.\n\nSettings and session are stored in your user data folder,\nso the packaged .exe works from any location.",
-    "guide_text": "SUPPORTED INPUTS (auto-detected)\n\n1) Traverse table — one row per side, any separators:\n   1-2  78.38  N89°50'28.93\"E  Jose Flores\n   Bearing styles: N89°50'28.93\"E · N89-50-28.93E ·\n   N 89 50 28.93 E · 89°50'28.93\"NE · azimuth 89.8414\n   Degree marks °, º or * and comma decimals accepted.\n   Trailing text after the bearing becomes the adjoining owner.\n\n2) Narrative description — paste a full document like the\n   Lote 27 example; sides, owners, areas and metadata are\n   extracted automatically (Spanish or English).\n\n3) Distance + azimuth — one side per line:\n   1-2  100.00  90.0\n\n4) Vertex coordinates — one point per line (N E or E N):\n   1  1000.00  1000.00\n   Sides, bearings and distances are derived and auto-closed.\n\n5) JSON project saved by this app.\n\nWORKFLOW\nPaste → Parse → review Traverse & Results → edit sides or\nmetadata → Preview → Export PDF / TXT / CSV / JSON / DXF.\nBowditch adjusts closure proportionally to side length.\n1 vara = configurable (default 0.835 m).",
-    "build_text": "Build a single-file Windows executable:\n\n1) Install dependencies:\n   pip install fpdf2 pyinstaller\n\n2) Build:\n   pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py\n\n3) Find the .exe in the dist folder.\n\nNotes:\n· fpdf2 is pure Python and is bundled automatically.\n· Settings, session and log live in %APPDATA%/CadastralConverter,\n  so the .exe needs no writable install folder and no assets.\n· Network features use only the Python standard library.\n· DPI awareness is enabled automatically on Windows.",
-    "lang_en": "English", "lang_es": "Español",
-    "kind_table": "traverse table", "kind_narrative": "narrative", "kind_coords_ne": "coordinates N,E",
-    "kind_coords_en": "coordinates E,N", "kind_azimuth": "distance + azimuth", "kind_json": "JSON project",
-    "kind_unknown": "unknown"},
-"es": {
-    "app_title": "Conversor Catastral — Descripciones Municipales",
-    "m_file": "Archivo", "m_edit": "Editar", "m_examples": "Ejemplos", "m_tools": "Herramientas",
-    "m_language": "Idioma", "m_help": "Ayuda",
-    "mi_new": "Nuevo proyecto", "mi_open": "Abrir proyecto…", "mi_save": "Guardar proyecto",
-    "mi_saveas": "Guardar proyecto como…", "mi_import": "Importar archivo de datos…", "mi_export": "Exportar",
-    "mi_pdf_narr": "PDF — Descripción narrativa", "mi_pdf_plan": "PDF — Plano (tabla + croquis)",
-    "mi_pdf_full": "PDF — Completo (plano + narrativa)", "mi_txt": "TXT — Texto del documento",
-    "mi_csv": "CSV — Datos de poligonal", "mi_json": "JSON — Proyecto", "mi_dxf": "DXF — Polígono CAD (R12)",
-    "mi_exit": "Salir", "mi_paste": "Pegar entrada del portapapeles", "mi_copy": "Copiar documento al portapapeles",
-    "mi_clear": "Limpiar todo", "mi_ex27": "Cargar Lote 27 La Cortina (narrativa)",
-    "mi_ex26": "Cargar Lote 26 Copantillo (tabla de plano)", "mi_excoords": "Cargar demo de coordenadas",
-    "mi_exaz": "Cargar demo de azimuts", "mi_parse": "Detectar y analizar entrada", "mi_validate": "Validar proyecto",
-    "mi_bowditch": "Ajustar cierre (Bowditch)", "mi_netdate": "Obtener fecha de red",
-    "mi_check": "Verificar conexión", "mi_en": "English", "mi_es": "Español",
-    "mi_about": "Acerca de", "mi_guide": "Guía rápida", "mi_build": "Instrucciones para crear .exe",
-    "tb_lang": "Idioma:", "tb_parse": "Analizar entrada", "tb_validate": "Validar", "tb_pdf": "Exportar PDF",
-    "tab_input": "1. Entrada y Detalles", "tab_traverse": "2. Poligonal y Resultados", "tab_sketch": "3. Croquis",
-    "tab_preview": "4. Vista del documento", "tab_network": "5. Red", "tab_settings": "6. Ajustes",
-    "in_hint": "Pegue CUALQUIER dato: tabla de poligonal, descripción narrativa, rumbos, azimuts, coordenadas (N E) o un proyecto JSON. La detección es automática.",
-    "in_parse": "Detectar y analizar", "in_file": "Cargar archivo…", "in_paste": "Pegar", "in_clear": "Limpiar",
-    "in_mode": "Modo de entrada:", "mode_auto": "Detección automática", "mode_table": "Tabla de poligonal",
-    "mode_narr": "Texto narrativo", "mode_az": "Distancia + azimut", "mode_ne": "Coordenadas N,E",
-    "mode_en": "Coordenadas E,N", "mode_json": "Proyecto JSON", "in_detected": "Detectado: {kind}",
-    "f_prop": "Propiedad", "p_num": "Número de lote:", "p_name": "Nombre del lote:", "p_owner": "Propietario:",
-    "p_muni": "Municipio:", "p_depto": "Departamento:", "p_country": "País:",
-    "p_ref": "Referencia:", "p_streets": "Calles / caminos:", "p_lots": "Total de lotes:",
-    "p_m2": "Área m² (manual):", "p_v2": "Área v² (manual):",
-    "p_hint": "Deje las áreas vacías para usar el área calculada del polígono.",
-    "f_surv": "Topógrafo y plano", "s_title": "Título:", "s_name": "Topógrafo:", "s_body": "Colegiación:",
-    "s_no": "No. de colegiación:", "s_equip": "Equipo:", "s_scale": "Escala 1:", "s_sheet": "Hoja cartográfica:",
-    "s_date": "Fecha (AAAA-MM-DD):", "s_today": "Hoy", "s_net": "Red", "s_doclang": "Idioma del documento:",
-    "s_style": "Estilo del documento:", "dl_auto": "Seguir interfaz", "dl_es": "Español", "dl_en": "English",
-    "st_narr": "Descripción narrativa", "st_plan": "Plano (tabla + croquis)", "st_full": "Completo (ambos)",
-    "f_sides": "Lados de la poligonal (seleccione una fila para editar)", "c_side": "Lado", "c_brg": "Rumbo",
-    "c_dist": "Dist (m)", "c_dn": "ΔN", "c_de": "ΔE", "c_n": "N", "c_e": "E", "c_nb": "Colindante",
-    "f_edit": "Editar lado", "e_brg": "Rumbo:", "e_dist": "Distancia (m):", "e_nb": "Colindante:",
-    "b_add": "Agregar", "b_upd": "Actualizar", "b_del": "Eliminar", "b_up": "Subir", "b_down": "Bajar",
-    "b_reverse": "Invertir orden", "b_clearsides": "Limpiar lados", "f_metrics": "Verificación calculada",
-    "m_sides": "Lados:", "m_per": "Perímetro:", "m_area": "Área calculada:", "m_v2": "Área en v²:",
-    "m_close": "Cierre ΔN / ΔE:", "m_prec": "Cierre lineal / precisión:", "m_tol": "Tolerancia 1:{tol}:",
-    "m_inter": "Auto-intersecciones:", "v_pass": "CUMPLE", "v_fail": "NO CUMPLE", "v_none": "—",
-    "b_bowditch": "Ajustar cierre (Bowditch)", "k_fit": "Encuadrar", "k_zin": "Acercar", "k_zout": "Alejar",
-    "k_labels": "Distancias", "k_nb": "Colindantes", "k_grid": "Cuadrícula",
-    "k_hint": "Arrastre para mover · rueda para zoom · el norte es arriba",
-    "pv_regen": "Regenerar", "pv_copy": "Copiar", "pv_save": "Guardar TXT…", "pv_pdf": "Exportar PDF…",
-    "pv_hint": "Vista en vivo del documento generado.",
-    "n_conn": "Conexión", "n_status": "Estado:", "n_check": "Verificar ahora",
-    "n_geo": "Geocodificación (OpenStreetMap Nominatim)", "n_query": "Lugar:", "n_search": "Buscar",
-    "n_apply": "Aplicar selección a los campos", "n_lat": "Latitud:", "n_lon": "Longitud:",
-    "n_rev": "Geocodificación inversa", "n_time": "Fecha oficial", "n_fetch": "Obtener fecha de red (Tegucigalpa)",
-    "n_lib": "Motor PDF", "n_libbtn": "Verificar versión de fpdf2 en línea", "n_hook": "Entrega por webhook",
-    "n_url": "URL del endpoint:", "n_token": "Token Bearer (opcional):", "n_test": "Enviar ping de prueba",
-    "n_upload": "Subir el último PDF exportado",
-    "n_note": "Privacidad: solo el texto del lugar buscado se envía a Nominatim; el PDF se sube únicamente a la URL que usted configure. Todo lo demás funciona sin conexión.",
-    "st_online": "En línea", "st_offline": "Sin conexión", "st_unknown": "Desconocido", "st_checking": "Verificando…",
-    "f_opts": "Opciones", "o_tol": "Tolerancia de cierre 1:", "o_vara": "Longitud de vara (m):",
-    "o_n0": "Norte inicial:", "o_e0": "Este inicial:", "o_dec": "Decimales:",
-    "o_autoparse": "Analizar automáticamente tras pegar / cargar", "o_autopreview": "Vista previa en vivo",
-    "o_openafter": "Abrir archivo tras exportar", "o_autosave": "Restaurar sesión al iniciar",
-    "o_save": "Guardar ajustes", "o_reset": "Restaurar predeterminados", "o_folder": "Abrir carpeta de datos",
-    "o_datafolder": "Carpeta de datos: {path}", "ready": "Listo.",
-    "msg_parsed": "Se analizaron {n} lados ({kind}). Metadatos completados donde se encontraron.",
-    "msg_parsed_skip": "Se analizaron {n} lados. Algunos rumbos inválidos omitidos; lados renumerados.",
-    "msg_none": "No se encontraron datos topográficos utilizables. Consulte la guía rápida.",
-    "msg_exported": "Exportado: {path}", "msg_exporterr": "Error al exportar: {e}",
-    "msg_needsides": "Se requieren al menos 3 lados para calcular el área y exportar.",
-    "msg_needfpdf": "La biblioteca fpdf2 es necesaria para exportar PDF.\nInstálela con:\n\npip install fpdf2\n\n(Instálela antes de ejecutar PyInstaller para incluirla en el .exe.)",
-    "msg_missing": "Campos faltantes: {fields}",
-    "msg_closure": "La precisión de cierre 1:{prec} es inferior a la tolerancia 1:{tol}.",
-    "msg_inter": "El polígono se auto-interseca ({n} cruce(s)).",
-    "msg_areadiff": "El área manual difiere del área calculada en {d}%.",
-    "msg_validok": "Validación aprobada. Cierre 1:{prec}, área {area} m².",
-    "msg_askcontinue": "Se encontraron problemas:\n\n{issues}\n\n¿Continuar de todos modos?",
-    "msg_saved": "Proyecto guardado: {path}", "msg_loaded": "Proyecto cargado: {path}",
-    "msg_new": "Nuevo proyecto creado.", "msg_cleared": "Limpio.", "msg_copied": "Documento copiado al portapapeles.",
-    "msg_netok": "Conexión OK ({host}).", "msg_netfail": "Error de red: {e}",
-    "msg_geonone": "Sin resultados para ese lugar.",
-    "msg_geoapplied": "Ubicación aplicada: {place} (lat {lat}, lon {lon}). Zona UTM {zone}{hem}.",
-    "msg_timeok": "Fecha de red aplicada: {date}", "msg_timefail": "No se pudo obtener la hora de red: {e}",
-    "msg_libok": "fpdf2 instalado: {cur} · último en PyPI: {latest}", "msg_libfail": "Falló la verificación de versión: {e}",
-    "msg_hookok": "Prueba de webhook OK — HTTP {code}. {body}", "msg_hookfail": "Falló la prueba de webhook: {e}",
-    "msg_nopdf": "Exporte primero un PDF y luego súbalo.", "msg_uploadok": "PDF subido — HTTP {code}. {body}",
-    "msg_uploadfail": "Falló la subida: {e}", "msg_settsaved": "Ajustes guardados.",
-    "msg_setreset": "Ajustes restaurados.",
-    "msg_adj": "Ajuste Bowditch aplicado. Cierre {before} m → {after} m.",
-    "msg_adjnone": "El cierre ya está dentro de la precisión numérica; nada que ajustar.",
-    "msg_confirmnew": "¿Descartar el proyecto actual y crear uno nuevo?",
-    "msg_confirmclear": "¿Eliminar todos los lados de la poligonal?",
-    "msg_err": "Error", "msg_info": "Información", "msg_warn": "Advertencia", "msg_ok": "Listo",
-    "msg_badbearing": "Rumbo inválido. Use N/S d°m's\" E/W o un azimut 0–360.",
-    "msg_baddist": "Distancia inválida. Use un número positivo.", "msg_selectside": "Seleccione primero un lado de la tabla.",
-    "about_title": "Acerca de", "guide_title": "Guía rápida", "build_title": "Crear un .exe independiente",
-    "about_text": "Conversor Catastral {ver}\n\nConvierte cualquier dato topográfico al formato de\ndocumento catastral municipal: descripción narrativa con\nnúmeros en palabras, tabla de Datos de Poligonal,\nverificación de cierre y área, croquis y exportaciones.\n\nMotor PDF: fpdf2 (Python puro, compatible con PyInstaller).\nRed: verificación de conexión, geocodificación Nominatim,\nfecha de red, verificación de versión, subida por webhook.\n\nLos ajustes y la sesión se guardan en su carpeta de datos,\npor lo que el .exe funciona desde cualquier ubicación.",
-    "guide_text": "ENTRADAS SOPORTADAS (detección automática)\n\n1) Tabla de poligonal — una fila por lado, cualquier separador:\n   1-2  78.38  N89°50'28.93\"E  Jose Flores\n   Estilos de rumbo: N89°50'28.93\"E · N89-50-28.93E ·\n   N 89 50 28.93 E · 89°50'28.93\"NE · azimut 89.8414\n   Se aceptan grados °, º o * y decimales con coma.\n   El texto tras el rumbo se toma como colindante.\n\n2) Descripción narrativa — pegue un documento completo como\n   el ejemplo del Lote 27; lados, colindantes, áreas y\n   metadatos se extraen automáticamente (español o inglés).\n\n3) Distancia + azimut — un lado por línea:\n   1-2  100.00  90.0\n\n4) Coordenadas de vértices — un punto por línea (N E o E N):\n   1  1000.00  1000.00\n   Los lados, rumbos y distancias se derivan y cierran solos.\n\n5) Proyecto JSON guardado por esta app.\n\nFLUJO\nPegar → Analizar → revisar Poligonal y Resultados → editar\nlados o metadatos → Vista previa → Exportar PDF/TXT/CSV/JSON/DXF.\nBowditch ajusta el cierre proporcionalmente a la longitud.\n1 vara = configurable (predeterminado 0.835 m).",
-    "build_text": "Crear un ejecutable de Windows de un solo archivo:\n\n1) Instalar dependencias:\n   pip install fpdf2 pyinstaller\n\n2) Compilar:\n   pyinstaller --onefile --noconsole --name CadastralConverter cadastral_converter.py\n\n3) El .exe queda en la carpeta dist.\n\nNotas:\n· fpdf2 es Python puro y se incluye automáticamente.\n· Ajustes, sesión y registro viven en %APPDATA%/CadastralConverter,\n  por lo que el .exe no necesita carpeta de instalación escribible.\n· Las funciones de red usan solo la biblioteca estándar.\n· La conciencia DPI se activa automáticamente en Windows.",
-    "lang_en": "English", "lang_es": "Español",
-    "kind_table": "tabla de poligonal", "kind_narrative": "narrativa", "kind_coords_ne": "coordenadas N,E",
-    "kind_coords_en": "coordenadas E,N", "kind_azimuth": "distancia + azimut", "kind_json": "proyecto JSON",
-    "kind_unknown": "desconocido"}}
+APP_NAME = "ProjectDesk"; VERSION = "1.2.1"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ProjectDesk/1.2"
+SSL_CTX = ssl.create_default_context()
+TODAY = lambda: date.today().isoformat()
+NOW_ISO = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
+BAR_N = "#3f6fb5"; BAR_C = "#c93b3b"; BAR_S = "#2b2b2b"; BAR_B = "#9a9a9a"
+BAR_P = "#1d3f6e"; BAR_M = "#6b5b95"; LNK = "#7a7a7a"; LNKC = "#c93b3b"
+WEND = "#efefef"; HOLB = "#fdf3d0"; GRID = "#dcdcdc"; TODAY_L = "#d0342c"
+STAT_L = "#1e7d32"; SEL = "#dbe7f5"; C_PV = "#3f6fb5"; C_EV = "#1e7d32"; C_AC = "#c93b3b"
+LINK_TYPES = ("FS", "SS", "FF", "SF")
+CONSTRAINTS = ("ASAP", "SNET", "SNLT", "FNET", "FNLT", "MSO", "MFO")
 
-META_KEYS = ["lot_num", "lot_name", "owner", "muni", "depto", "country", "reference",
-             "streets", "total_lots", "area_m2", "area_v2", "title", "surveyor",
-             "lic_body", "lic_no", "equip", "scale", "sheet", "date"]
-MODE_KEYS = ["auto", "table", "narrative", "azimuth", "coords_ne", "coords_en", "json"]
-MODE_TR = ["mode_auto", "mode_table", "mode_narr", "mode_az", "mode_ne", "mode_en", "mode_json"]
-STYLE_KEYS = ["narrative", "plan", "complete"]
-STYLE_TR = ["st_narr", "st_plan", "st_full"]
-DL_KEYS = ["auto", "es", "en"]
-DL_TR = ["dl_auto", "dl_es", "dl_en"]
+# ------------------------------------------------------------------ i18n
+LANG = "en"
+ES = {
+ "File": "Archivo", "Edit": "Editar", "Task": "Tarea", "Project": "Proyecto", "View": "Vista",
+ "Help": "Ayuda", "Language": "Idioma", "English": "Inglés", "Spanish": "Español",
+ "New from template": "Nuevo desde plantilla", "Open…": "Abrir…", "Open recent": "Abrir reciente",
+ "Save": "Guardar", "Save as…": "Guardar como…", "Import": "Importar", "Export": "Exportar",
+ "CSV…": "CSV…", "MS Project XML…": "XML de MS Project…", "From URL…": "Desde URL…",
+ "QTO Honduras project…": "Proyecto QTO Honduras…", "PDF report…": "Reporte PDF…",
+ "POST JSON to webhook…": "Enviar JSON a webhook…", "Backup .zip…": "Respaldo .zip…",
+ "Restore backup…": "Restaurar respaldo…", "Exit": "Salir", "Undo": "Deshacer", "Redo": "Rehacer",
+ "Copy tasks": "Copiar tareas", "Paste tasks": "Pegar tareas", "Delete": "Eliminar",
+ "Select all": "Seleccionar todo", "New task": "Nueva tarea", "New milestone": "Nuevo hito",
+ "Duplicate": "Duplicar", "Indent": "Sangrar", "Outdent": "Quitar sangría", "Move up": "Subir",
+ "Move down": "Bajar", "Link selected": "Vincular selección", "Unlink": "Desvincular",
+ "Task information…": "Información de tarea…", "Update progress…": "Actualizar avance…",
+ "Set baseline…": "Fijar línea base…", "Clear baseline": "Borrar línea base",
+ "Level resources…": "Nivelar recursos…", "Clear leveling": "Quitar nivelación",
+ "Project information…": "Información del proyecto…", "Status date…": "Fecha de estado…",
+ "Working time & holidays": "Jornada y feriados", "Fetch exchange rates": "Obtener tipo de cambio",
+ "Zoom: ": "Zoom: ", "Days": "Días", "Weeks": "Semanas", "Months": "Meses", "Quarter": "Trimestre",
+ "Scroll to today": "Ir a hoy", "Expand all": "Expandir todo", "Collapse all": "Contraer todo",
+ "Sort siblings by": "Ordenar hermanos por", "Name": "Nombre", "Start date": "Fecha de inicio",
+ "Duration": "Duración", "Cost": "Costo", "% complete": "% avance",
+ "Quick-add syntax": "Sintaxis de agregado rápido", "Shortcuts & calculation notes": "Atajos y notas de cálculo",
+ "About": "Acerca de", "(empty)": "(vacío)", " table": "", "Blank project": "Proyecto en blanco",
+ "New": "Nuevo", "Open": "Abrir", "+ Task": "+ Tarea", "+ Milestone": "+ Hito", "Up": "Subir",
+ "Down": "Bajar", "Link": "Vincular", "Info": "Info", "Progress": "Avance", "Baseline": "Línea base",
+ "Level": "Nivelar", "Filter": "Filtro", "Search": "Buscar", "Zoom −": "Zoom −", "Zoom +": "Zoom +",
+ "Today": "Hoy", "Quick add": "Agregar rápido", "Add": "Agregar", "Ready": "Listo",
+ "{} tasks · finish {} · {} critical · {} · {}% complete · {} overallocated · {} warnings":
+ "{} tareas · fin {} · {} críticas · {} · {}% avance · {} sobreasignados · {} avisos",
+ "Saved ": "Guardado ", "Autosaved ": "Autoguardado ", "Network: {}…": "Red: {}…",
+ "Demo project loaded. File → New from template to start your own.":
+ "Proyecto demo cargado. Archivo → Nuevo desde plantilla para crear el suyo.",
+ "New project: {}": "Nuevo proyecto: {}", "Opened {} — {} tasks": "Abierto {} — {} tareas",
+ "Nothing to undo.": "Nada que deshacer.", "Nothing to redo.": "Nada que rehacer.",
+ "Undo.": "Deshecho.", "Redo.": "Rehecho.", "Select a task first.": "Seleccione una tarea primero.",
+ "Select tasks to update.": "Seleccione tareas a actualizar.",
+ "Select two or more tasks to link (Ctrl+L).": "Seleccione dos o más tareas para vincular (Ctrl+L).",
+ "Linked {} tasks ({}).": "{} tareas vinculadas ({}).", "Links removed.": "Vínculos eliminados.",
+ "Link already exists.": "El vínculo ya existe.", "Linked {} → {}": "Vinculado {} → {}",
+ "Baseline set for the entire project.": "Línea base fijada para todo el proyecto.",
+ "Leveling cleared on {} task(s).": "Nivelación quitada en {} tarea(s).",
+ "Sorted by {} (within outline).": "Ordenado por {} (dentro del esquema).",
+ "Copied {} task(s).": "{} tarea(s) copiada(s).", "Pasted {} task(s).": "{} tarea(s) pegada(s).",
+ "Pasted {} tasks from text.": "{} tareas pegadas desde texto.", "Clipboard has no tasks.": "El portapapeles no tiene tareas.",
+ "Clipboard data invalid.": "Datos del portapapeles inválidos.",
+ "Cannot drop into its own subtasks.": "No se puede soltar dentro de sus propias subtareas.",
+ "Move within sibling tasks.": "Mueva entre tareas del mismo nivel.",
+ "Moved '{}' to level {}.": "«{}» movida al nivel {}.",
+ "Release to move after: {} (level {})": "Suelte para mover después de: {} (nivel {})",
+ "Added: {} ({}, {} links, {} resources)": "Agregada: {} ({}, {} vínculos, {} recursos)",
+ "CSV exported: ": "CSV exportado: ", "MS Project XML exported: ": "XML de MS Project exportado: ",
+ "PDF exported ({}): {}": "PDF exportado ({}): {}", "Backup created: ": "Respaldo creado: ",
+ "Backup restored.": "Respaldo restaurado.", "Imported {} tasks from CSV.": "{} tareas importadas de CSV.",
+ "Imported {} tasks from MS Project XML.": "{} tareas importadas de XML de MS Project.",
+ "Imported {} tasks from QTO ({} chapters).": "{} tareas importadas de QTO ({} capítulos).",
+ "{} holidays added to the calendar.": "{} feriados agregados al calendario.",
+ "Project POSTed (HTTP {}).": "Proyecto enviado (HTTP {}).",
+ "Gantt": "Gantt", "Resources": "Recursos", "Reports": "Reportes", "Calendar": "Calendario",
+ "Settings": "Ajustes", "Entry": "Entrada", "Schedule": "Cronograma", "Tracking": "Seguimiento",
+ "Task name": "Nombre de tarea", "ID": "ID", "WBS": "EDT", "Dur": "Dur", "Start": "Inicio",
+ "Finish": "Fin", "Pred": "Predec", "%": "%", "Work h": "Horas", "Float": "Holgura", "FF": "HL",
+ "Constraint": "Restricción", "Deadline": "Fecha límite", "Act. start": "Inicio real",
+ "Act. finish": "Fin real", "Base start": "Inicio LB", "Base finish": "Fin LB", "Base cost": "Costo LB",
+ "Fin var d": "Var fin d", "Cost var": "Var costo",
+ "All tasks": "Todas", "Critical": "Críticas", "Milestones": "Hitos", "Summary tasks": "Resumen",
+ "Incomplete": "Incompletas", "Completed": "Completas", "Overdue": "Atrasadas",
+ "Due in 7 days": "Vencen en 7 días", "Overallocated": "Sobreasignado", "Manual": "Manual",
+ "Has notes": "Con notas", "Has deadline": "Con fecha límite",
+ "No tasks. Use + Task or the quick-add box.": "Sin tareas. Use + Tarea o el agregado rápido.",
+ "Add resource": "Agregar recurso", "Resource": "Recurso", "Type": "Tipo", "Group": "Grupo",
+ "Std rate": "Tarifa", "Max units": "Unid. máx", "work": "trabajo", "material": "material", "cost": "costo",
+ "{} resources · {} overallocated": "{} recursos · {} sobreasignados",
+ "Daily allocation (selected work resource) — red = over capacity":
+ "Asignación diaria (recurso de trabajo seleccionado) — rojo = exceso",
+ "capacity {}%": "capacidad {}%", "{} — peak {}%": "{} — pico {}%",
+ "Delete resource": "Eliminar recurso", "Delete resource and its {} assignment(s)?":
+ "¿Eliminar el recurso y sus {} asignaciones?",
+ "Tasks": "Tareas", "Complete": "Avance", "Baseline cost": "Costo LB", "PV": "VP", "EV": "VG",
+ "AC": "CR", "SV": "VC", "CV": "VC$", "SPI": "IDC", "CPI": "IDC$", "EAC": "EAC",
+ "S-curve — cumulative PV (blue) · EV (green) · AC (red)":
+ "Curva S — VP (azul) · VG (verde) · CR (rojo) acumulados",
+ "Warnings": "Avisos", "Critical path": "Ruta crítica", "Overallocations": "Sobreasignaciones",
+ "Costs": "Costos", "No warnings.": "Sin avisos.", "Float d": "Holgura d", "Days over": "Días exced.",
+ "Peak": "Pico", "Capacity": "Capacidad", "Task fixed costs": "Costos fijos de tareas",
+ "Set a baseline and record progress to see the S-curve.":
+ "Fije una línea base y registre avance para ver la curva S.",
+ "Working week": "Semana laboral", "Mon": "Lun", "Tue": "Mar", "Wed": "Mié", "Thu": "Jue",
+ "Fri": "Vie", "Sat": "Sáb", "Sun": "Dom", "Hours per day": "Horas por día", "Apply": "Aplicar",
+ "Holidays from the internet (date.nager.at)": "Feriados desde internet (date.nager.at)",
+ "Country": "País", "Year": "Año", "Fetch year": "Traer año", "Fetch project years": "Traer años del proyecto",
+ "Refresh countries": "Actualizar países",
+ "Cached 30 days. Offline: built-in country list and HN holidays keep working.":
+ "Caché 30 días. Sin conexión: lista de países y feriados HN incorporados.",
+ "Project holidays": "Feriados del proyecto", "Date": "Fecha", "Source": "Fuente",
+ "Add…": "Agregar…", "Remove": "Quitar", "Clear all": "Borrar todos", "Network log": "Bitácora de red",
+ "Holiday": "Feriado", "Date (YYYY-MM-DD or DD/MM/YYYY):": "Fecha (AAAA-MM-DD o DD/MM/AAAA):",
+ "Name:": "Nombre:", "Cannot parse date.": "No se reconoce la fecha.",
+ "Select at least one working day.": "Seleccione al menos un día laboral.",
+ "Hours/day must be 1–24.": "Horas/día debe ser 1–24.",
+ "Clear holidays": "Borrar feriados", "Remove all holidays from the project calendar?":
+ "¿Quitar todos los feriados del calendario del proyecto?",
+ "Display & scheduling": "Visualización y cálculo", "Display currency": "Moneda de pantalla",
+ "Date format": "Formato de fecha", "Autosave interval (s)": "Autoguardado (s)",
+ "Critical if float ≤ (days)": "Crítica si holgura ≤ (días)", "Default duration (days)": "Duración por defecto (días)",
+ "Default link type": "Tipo de vínculo por defecto", "Leveling: only delay tasks with float":
+ "Nivelación: retrasar solo tareas con holgura", "Save settings": "Guardar ajustes",
+ "Settings saved.": "Ajustes guardados.", "Exchange rates (network)": "Tipo de cambio (red)",
+ "Fetch live rates": "Obtener en línea", "Manual USD→HNL:": "Manual USD→HNL:", "Set": "Fijar",
+ "Data": "Datos", "Data folder: {}": "Carpeta de datos: {}", "Open folder": "Abrir carpeta",
+ "Reset settings": "Restablecer ajustes", "Reset": "Restablecer",
+ "Restore default settings?": "¿Restablecer los ajustes por defecto?",
+ "Interface language": "Idioma de la interfaz",
+ "General": "General", "Predecessors": "Predecesoras", "Advanced": "Avanzado", "Notes": "Notas",
+ "Milestone": "Hito", "Priority": "Prioridad", "Manually scheduled": "Programación manual",
+ "Manual start": "Inicio manual", "Fixed cost": "Costo fijo",
+ "Dates: YYYY-MM-DD or DD/MM/YYYY. Durations: 4d, 2w, 0.5":
+ "Fechas: AAAA-MM-DD o DD/MM/AAAA. Duraciones: 4d, 2sem, 0.5",
+ "Assign": "Asignar", "Units / Qty": "Unid. / Cant.", "% / qty / cost": "% / cant. / costo",
+ "Work: units %. Material: total quantity. Cost: amount.":
+ "Trabajo: unidades %. Material: cantidad total. Costo: monto.",
+ "Constraint date": "Fecha de restricción", "Actual start": "Inicio real", "Actual finish": "Fin real",
+ "Actual cost (blank = auto)": "Costo real (vacío = auto)", "Leveling delay until: {}":
+ "Retraso de nivelación hasta: {}", "Clear leveling delay": "Quitar retraso de nivelación",
+ "OK": "Aceptar", "Cancel": "Cancelar", "Close": "Cerrar", "Export…": "Exportar…",
+ "Name is required.": "El nombre es obligatorio.", "Name required.": "Nombre obligatorio.",
+ "Duration invalid.": "Duración inválida.", "% must be 0–100.": "% debe ser 0–100.",
+ "{}: cannot parse date.": "{}: fecha no reconocida.", "Constraint needs a date.":
+ "La restricción necesita una fecha.", "Check dates and hours/day (1–24).":
+ "Revise fechas y horas/día (1–24).",
+ "Standard rate (per h / per unit)": "Tarifa estándar (por h / por unidad)", "Overtime rate": "Tarifa extra",
+ "Cost per use": "Costo por uso", "Max units %": "Unidades máx %", "Material label (m³, kg, u…)":
+ "Etiqueta de material (m³, kg, u…)", "Project name": "Nombre del proyecto", "Manager": "Responsable",
+ "Currency": "Moneda", "Description": "Descripción", "Update progress — {} task(s)":
+ "Actualizar avance — {} tarea(s)", "Actual start (blank = scheduled)": "Inicio real (vacío = programado)",
+ "Actual finish (at 100%)": "Fin real (al 100%)", "Actual start date.": "Fecha de inicio real.",
+ "Actual finish date.": "Fecha de fin real.", "Export PDF": "Exportar PDF", "Task table": "Tabla de tareas",
+ "Gantt chart pages": "Páginas de Gantt", "Resource table": "Tabla de recursos",
+ "Earned value & summary": "Valor ganado y resumen", "Warnings & diagnostics": "Avisos y diagnóstico",
+ "Paper": "Papel", "Engine: fpdf2": "Motor: fpdf2",
+ "Engine: built-in writer (pip install fpdf2 for typographic metrics)":
+ "Motor: writer incorporado (pip install fpdf2 para métricas tipográficas)",
+ "PDF written with {} engine:\n{}": "PDF generado con motor {}:\n{}",
+ "New project": "Nuevo proyecto", "Discard unsaved changes?": "¿Descartar cambios sin guardar?",
+ "Delete {} task(s)? Undo is available.": "¿Eliminar {} tarea(s)? Puede deshacer.",
+ "Set baseline": "Fijar línea base",
+ "A baseline exists. Overwrite it with the current schedule?":
+ "Ya existe una línea base. ¿Sobrescribirla con el cronograma actual?",
+ "Remove the saved baseline?": "¿Borrar la línea base guardada?",
+ "Level resources": "Nivelar recursos",
+ "Delay lower-priority tasks to resolve overallocations.\nOnly tasks with float: {}.\n\nProceed? (Undo available)":
+ "Retrasar tareas de menor prioridad para resolver sobreasignaciones.\nSolo tareas con holgura: {}.\n\n¿Continuar? (Puede deshacer)",
+ "yes": "sí", "no": "no", "Leveling finished: {} task(s) delayed.":
+ "Nivelación terminada: {} tarea(s) retrasada(s).",
+ "\nUnresolved: {} (all conflicting tasks are critical/manual).":
+ "\nSin resolver: {} (todas las tareas en conflicto son críticas/manuales).",
+ "Import from URL": "Importar desde URL",
+ "URL of a project file (JSON, MS Project XML or CSV):":
+ "URL de un archivo de proyecto (JSON, XML de MS Project o CSV):",
+ "POST to webhook": "Enviar a webhook", "The full project JSON will be POSTed to this URL:":
+ "El JSON completo del proyecto se enviará a esta URL:",
+ "Replace current project with '{}' ({} tasks)?": "¿Reemplazar el proyecto actual por «{}» ({} tareas)?",
+ "Not a recognized project file:\n{}": "Archivo de proyecto no reconocido:\n{}",
+ "Restore": "Restaurar", "Replace settings and projects from this backup?":
+ "¿Reemplazar ajustes y proyectos con este respaldo?",
+ "Network": "Red", "A network job is already running.": "Ya hay una tarea de red en curso.",
+ "{} failed:\n{}\nCached/built-in data remains in use.":
+ "{} falló:\n{}\nSe siguen usando datos en caché/incorporados.",
+ "Unexpected error": "Error inesperado",
+ "{}: {}\n\nThe event was logged to projectdesk.log. Your work has been autosaved.":
+ "{}: {}\n\nEl evento quedó en projectdesk.log. Su trabajo fue autoguardado.",
+ "Cannot open {}:\n{}": "No se puede abrir {}:\n{}",
+ "QTO import": "Importar QTO", "Chapter sequencing": "Secuencia de capítulos",
+ "Sequential (each chapter after the previous)": "Secuencial (cada capítulo tras el anterior)",
+ "Parallel (all chapters start together)": "Paralelo (todos los capítulos inician juntos)",
+ "QTO file has no chapters/items.": "El archivo QTO no tiene capítulos/ítems.",
+ "Invalid": "Inválido", "PDF": "PDF", "Backup": "Respaldo",
+ "Import CSV": "Importar CSV", "Import XML": "Importar XML", "Export CSV": "Exportar CSV",
+ "Export XML": "Exportar XML", "Data folder": "Carpeta de datos",
+ "Generated": "Generado", "Earned value": "Valor ganado", "Gantt — {} to {}": "Gantt — {} a {}",
+ "Blue: normal   Red: critical   Black band: summary   Diamond: milestone   Dark inner bar: progress   Green line: status date":
+ "Azul: normal   Rojo: crítica   Banda negra: resumen   Rombo: hito   Barra interna: avance   Línea verde: fecha de estado",
+ "Work (h)": "Trabajo (h)", "Page {}": "Página {}",
+ "Construction": "Construcción", "Engineering": "Ingeniería", "Software": "Software",
+ "Business": "Negocios", "Personal": "Personal",
+ "Links on summary tasks are ignored.": "Se ignoran los vínculos en tareas de resumen.",
+ "Invalid predecessor ignored.": "Predecesora inválida ignorada.",
+ "Dependency cycle: link {}→{} removed.": "Ciclo de dependencias: se quitó el vínculo {}→{}.",
+ "Must-Start-On conflicts with dependencies.": "Debe-Iniciar-En entra en conflicto con las dependencias.",
+ "Must-Finish-On conflicts with dependencies.": "Debe-Finalizar-En entra en conflicto con las dependencias.",
+ "Manually scheduled: predecessors do not move it.": "Programación manual: las predecesoras no la mueven.",
+ "Start-No-Later-Than violated.": "Se violó la restricción Inicio-No-Más-Tarde-Que.",
+ "Finish-No-Later-Than violated.": "Se violó la restricción Fin-No-Más-Tarde-Que.",
+ "Scheduled before project start.": "Programada antes del inicio del proyecto.",
+ "Negative float: constraint/deadline conflict.": "Holgura negativa: conflicto de restricción/fecha límite.",
+ "Deadline missed ({}).": "Fecha límite incumplida ({}).",
+ "House construction (demo)": "Construcción de vivienda (demo)",
+ "Perimeter wall": "Muro perimetral", "Concrete slab & floor": "Losa y piso de concreto",
+ "Roofing & structure": "Cubierta y estructura", "Bathroom remodel": "Remodelación de baño",
+ "Kitchen remodel": "Remodelación de cocina", "Water tank & septic": "Tanque de agua y fosa séptica",
+ "Earthworks & paving": "Movimiento de tierras y pavimento", "Solar PV 10 kW": "Solar FV 10 kW",
+ "Warehouse build": "Construcción de bodega", "Water supply line": "Línea de agua potable",
+ "Survey & design package": "Paquete de topografía y diseño", "Software release": "Lanzamiento de software",
+ "Agile sprint (2 weeks)": "Sprint ágil (2 semanas)", "ERP migration": "Migración de ERP",
+ "Mobile app MVP": "MVP de app móvil", "Corporate event": "Evento corporativo",
+ "Marketing campaign": "Campaña de marketing", "Office relocation": "Mudanza de oficina",
+ "Hiring & onboarding": "Contratación e inducción", "ISO 9001 audit prep": "Preparación auditoría ISO 9001",
+ "Wedding": "Boda", "Thesis / research": "Tesis / investigación", "Home move": "Mudanza de casa",
+}
+def tr(s): return ES.get(s, s) if LANG == "es" else s
+def bi(s):
+    s = str(s)
+    return s.split("|")[1] if (LANG == "es" and "|" in s) else s.split("|")[0]
 
-def default_settings():
-    return {"lang": "en", "doc_lang": "es", "style": "complete", "tol": 5000,
-            "vara": VARA_DEFAULT, "n0": 1000.0, "e0": 1000.0, "dec": 2,
-            "autoparse": True, "autopreview": True, "openafter": True,
-            "autosave": True, "hook_url": "", "hook_token": "", "geo": ""}
+# ------------------------------------------------------------------ persistence
+def base_dir():
+    if getattr(sys, "frozen", False): return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
 
-def data_dir():
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", os.path.expanduser("~"))
-        d = os.path.join(base, APP_NAME)
-    else:
-        d = os.path.join(os.path.expanduser("~"), ".cadastral_converter")
-    try: os.makedirs(d, exist_ok=True)
-    except Exception: pass
+def resolve_data_dir(cli=None):
+    d = os.path.abspath(cli) if cli else os.path.join(base_dir(), "ProjectDesk_data")
+    try:
+        os.makedirs(d, exist_ok=True); t = os.path.join(d, ".w")
+        with open(t, "w", encoding="utf-8") as f: f.write("ok")
+        os.remove(t)
+    except Exception:
+        d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ProjectDesk")
+    for s in ("projects", "cache", "reports", "backups"): os.makedirs(os.path.join(d, s), exist_ok=True)
     return d
 
-def _http(url, data=None, headers=None, timeout=8):
-    import urllib.request
-    h = {"User-Agent": "CadastralConverter/1.0 (tkinter desktop app)"}
-    if headers: h.update(headers)
-    req = urllib.request.Request(url, data=data, headers=h)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.read()
+DATA_DIR = None; LOG = None
+def log(*a):
+    try:
+        if LOG: LOG.info(" ".join(str(x) for x in a))
+    except Exception: pass
+
+def load_json(p, d):
+    try:
+        with open(p, "r", encoding="utf-8") as f: return json.load(f)
+    except Exception: return d
+
+def save_json(p, o):
+    with open(p + ".tmp", "w", encoding="utf-8") as f: json.dump(o, f, ensure_ascii=False, indent=1)
+    os.replace(p + ".tmp", p)
+
+DEFAULT_SETTINGS = {
+    "lang": "en", "display_currency": "HNL", "date_fmt": "%d/%m/%Y", "autosave_sec": 45,
+    "critical_slack": 0.0, "default_link": "FS", "default_duration": 1.0, "level_within_float": True,
+    "country": "HN", "view": "Entry", "recent": [], "last_project": None,
+    "fx": {"rates": {"USD": 1.0, "HNL": 26.30, "EUR": 0.92}, "date": "2026-12-01", "source": "Built-in reference"},
+    "pdf": {"table": True, "gantt": True, "resources": True, "ev": True, "warns": True, "paper": "A4"},
+}
+SETTINGS = {}
+def load_settings():
+    global SETTINGS, LANG
+    SETTINGS = copy.deepcopy(DEFAULT_SETTINGS)
+    SETTINGS.update(load_json(os.path.join(DATA_DIR, "settings.json"), {}))
+    LANG = SETTINGS.get("lang", "en")
+def persist_settings(): save_json(os.path.join(DATA_DIR, "settings.json"), SETTINGS)
+
+# ------------------------------------------------------------------ utils
+def dparse(s):
+    if not s: return None
+    if isinstance(s, date): return s
+    s = str(s).strip()[:10]
+    for f in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try: return datetime.strptime(s, f).date()
+        except Exception: pass
+    return None
+
+def dstr(d):
+    if not d: return ""
+    if isinstance(d, str): d = dparse(d)
+    if not d: return ""
+    try: return d.strftime(SETTINGS.get("date_fmt", "%d/%m/%Y"))
+    except Exception: return d.isoformat()
+
+def pnum(s, default=None):
+    try:
+        t = str(s).strip().replace(" ", "")
+        if "," in t and "." in t:
+            t = t.replace(".", "").replace(",", ".") if t.rfind(",") > t.rfind(".") else t.replace(",", "")
+        elif "," in t:
+            p = t.split(",")
+            t = t.replace(",", ".") if len(p) == 2 and len(p[-1]) != 3 else t.replace(",", "")
+        return float(t)
+    except Exception: return default
+
+def dur_parse(s, week=5):
+    if s is None: return None
+    t = str(s).strip().lower().replace(",", ".")
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(w|weeks?|sem)?", t)
+    if not m: return None
+    return float(m.group(1)) * (max(1, week) if m.group(2) else 1)
+
+def dur_str(d): return f"{float(d):g}d"
+def lag_str(l): return "" if float(l) == 0 else f"{float(l):+g}d"
+
+def pred_str(pr, im):
+    s = str(im.get(pr["uid"], "?"))
+    if pr.get("type", "FS") != "FS": s += pr["type"]
+    if pr.get("lag", 0): s += lag_str(pr["lag"])
+    return s
+
+def parse_pred_token(tok, idu):
+    m = re.match(r"^\s*(\d+)\s*(FS|SS|FF|SF)?\s*([+-]?\d+(?:\.\d+)?)?\s*d?\s*$", tok, re.I)
+    if not m: return None
+    u = idu.get(int(m.group(1)))
+    return None if u is None else {"uid": u, "type": (m.group(2) or "FS").upper(), "lag": float(m.group(3) or 0)}
+
+def easter(y):
+    a=y%19; b=y//100; c=y%100; d=b//4; e=b%4; f=(b+8)//25; g=(b-f+1)//3
+    h=(19*a+b-d-g+15)%30; i=c//4; k=c%4; l=(32+2*e+2*i-h-k)%7
+    m=(a+11*h+22*l)//451; mo=(h+l-7*m+114)//31; da=((h+l-7*m+114)%31)+1
+    return date(y, mo, da)
+
+def hn_holidays(y):
+    o = [(date(y,1,1),"Año Nuevo"), (date(y,4,14),"Día de las Américas"), (date(y,5,1),"Día del Trabajo"),
+         (date(y,9,15),"Independencia"), (date(y,10,3),"Día del Soldado"), (date(y,10,21),"Fuerzas Armadas"),
+         (date(y,12,25),"Navidad")]
+    e = easter(y)
+    return o + [(e-timedelta(days=3),"Jueves Santo"), (e-timedelta(days=2),"Viernes Santo"),
+                (e-timedelta(days=1),"Sábado de Gloria")]
+
+COUNTRIES = [("HN","Honduras"),("US","United States"),("MX","Mexico"),("GT","Guatemala"),("SV","El Salvador"),
+    ("NI","Nicaragua"),("CR","Costa Rica"),("PA","Panama"),("CO","Colombia"),("ES","Spain"),("CA","Canada"),
+    ("GB","United Kingdom"),("DE","Germany"),("FR","France"),("IT","Italy"),("PT","Portugal"),("BR","Brazil"),
+    ("AR","Argentina"),("CL","Chile"),("PE","Peru"),("EC","Ecuador"),("DO","Dominican Republic"),("NL","Netherlands")]
+
+def new_uid(P):
+    P["seq"] = int(P.get("seq", 0)) + 1; return P["seq"]
+
+def mk_task(P, name, dur=1.0, level=1, preds=None, pct=0.0):
+    return {"uid": new_uid(P), "name": name, "level": int(level), "duration": float(dur), "manual": False,
+            "manual_start": None, "constraint": {"type": "ASAP", "date": None}, "deadline": None,
+            "preds": list(preds or []), "pct": float(pct), "actual_start": None, "actual_finish": None,
+            "actual_cost": None, "fixed_cost": 0.0, "notes": "", "priority": 500, "level_floor": None}
+
+def mk_res(P, name, t="work", rate=0.0, mx=100.0, grp="", lab="", cu=0.0):
+    return {"uid": new_uid(P), "name": name, "type": t, "std_rate": float(rate), "ovt_rate": 0.0,
+            "cost_use": float(cu), "max_units": float(mx), "group": grp, "label": lab}
+
+def mk_asg(P, tu, ru, units=100.0, work=None, cost=None):
+    return {"uid": new_uid(P), "task": tu, "res": ru, "units": float(units), "work": work, "cost": cost}
+
+def blank_project():
+    return {"id": uuid.uuid4().hex[:10], "name": "Untitled project", "manager": "", "description": "",
+            "start": TODAY(), "status_date": TODAY(), "hours_per_day": 8.0, "workweek": [0,1,2,3,4],
+            "holidays": [], "currency": "HNL", "tasks": [], "resources": [], "assignments": [],
+            "baseline": None, "seq": 0}
+
+def normalize_project(P):
+    if not isinstance(P, dict): P = {}
+    for k, v in blank_project().items(): P.setdefault(k, v)
+    for k in ("tasks", "resources", "assignments"):
+        if not isinstance(P.get(k), list): P[k] = []
+    seq = int(pnum(P.get("seq"), 0) or 0); seen = set(); clean = []
+    for t in P["tasks"]:
+        if not isinstance(t, dict): continue
+        try: u = int(t.get("uid") or 0)
+        except Exception: u = 0
+        if u <= 0 or u in seen: seq += 1; u = seq
+        seen.add(u); t["uid"] = u; seq = max(seq, u)
+        t["name"] = str(t.get("name") or "Task"); t["level"] = max(1, int(pnum(t.get("level"), 1) or 1))
+        t["duration"] = max(0.0, pnum(t.get("duration"), 1.0) or 0.0)
+        t["pct"] = min(100.0, max(0.0, pnum(t.get("pct"), 0.0) or 0.0)); t["manual"] = bool(t.get("manual"))
+        for k in ("manual_start","deadline","actual_start","actual_finish","level_floor"):
+            d = dparse(t.get(k)); t[k] = d.isoformat() if d else None
+        t["actual_cost"] = pnum(t.get("actual_cost"), None)
+        t["fixed_cost"] = pnum(t.get("fixed_cost"), 0.0) or 0.0
+        t["notes"] = str(t.get("notes") or ""); t["priority"] = int(pnum(t.get("priority"), 500) or 500)
+        c = t.get("constraint") or {}; ct = str(c.get("type", "ASAP")).upper()
+        if ct not in CONSTRAINTS: ct = "ASAP"
+        cd = dparse(c.get("date"))
+        if ct != "ASAP" and not cd: ct = "ASAP"
+        t["constraint"] = {"type": ct, "date": cd.isoformat() if cd else None}
+        pr = []
+        for p in (t.get("preds") or []):
+            if not isinstance(p, dict): continue
+            try: pu = int(p.get("uid"))
+            except Exception: continue
+            ty = str(p.get("type", "FS")).upper()
+            pr.append({"uid": pu, "type": ty if ty in LINK_TYPES else "FS", "lag": pnum(p.get("lag"), 0.0) or 0.0})
+        t["preds"] = pr; clean.append(t)
+    P["tasks"] = clean; tu = {t["uid"] for t in clean}
+    for t in clean: t["preds"] = [p for p in t["preds"] if p["uid"] in tu and p["uid"] != t["uid"]]
+    rs = set(); rc = []
+    for r in P["resources"]:
+        if not isinstance(r, dict): continue
+        try: u = int(r.get("uid") or 0)
+        except Exception: u = 0
+        if u <= 0 or u in rs: seq += 1; u = seq
+        rs.add(u); r["uid"] = u; seq = max(seq, u)
+        r["name"] = str(r.get("name") or "Resource")
+        if r.get("type") not in ("work","material","cost"): r["type"] = "work"
+        for k, d in (("std_rate",0.0),("ovt_rate",0.0),("cost_use",0.0),("max_units",100.0)):
+            r[k] = pnum(r.get(k), d) or (0.0 if k != "max_units" else 100.0)
+        r["group"] = str(r.get("group") or ""); r["label"] = str(r.get("label") or ""); rc.append(r)
+    P["resources"] = rc; ru = {r["uid"] for r in rc}; ac = []
+    for a in P["assignments"]:
+        if not isinstance(a, dict): continue
+        try: t_, r_ = int(a.get("task")), int(a.get("res"))
+        except Exception: continue
+        if t_ not in tu or r_ not in ru: continue
+        try: u = int(a.get("uid") or 0)
+        except Exception: u = 0
+        if u <= 0: seq += 1; u = seq
+        a.update(uid=u, task=t_, res=r_); seq = max(seq, u)
+        a["units"] = pnum(a.get("units"), 100.0) or 0.0
+        a["work"] = pnum(a.get("work"), None); a["cost"] = pnum(a.get("cost"), None); ac.append(a)
+    P["assignments"] = ac
+    ww = sorted({int(x) for x in (P.get("workweek") or [0,1,2,3,4]) if str(x).lstrip("-").isdigit() and 0 <= int(x) <= 6})
+    P["workweek"] = ww or [0]
+    P["hours_per_day"] = min(24.0, max(1.0, pnum(P.get("hours_per_day"), 8.0) or 8.0))
+    P["holidays"] = [{"date": dparse(h["date"]).isoformat(), "name": str(h.get("name") or "Holiday"),
+                      "src": str(h.get("src") or "Manual")} for h in (P.get("holidays") or [])
+                     if isinstance(h, dict) and dparse(h.get("date"))]
+    bl = P.get("baseline")
+    P["baseline"] = ({"set": bl.get("set") or NOW_ISO(),
+                      "tasks": {str(k): v for k, v in bl["tasks"].items() if isinstance(v, dict)}}
+                     if isinstance(bl, dict) and isinstance(bl.get("tasks"), dict) else None)
+    P["start"] = (dparse(P.get("start")) or date.today()).isoformat()
+    P["status_date"] = (dparse(P.get("status_date")) or date.today()).isoformat()
+    for k, d in (("currency","HNL"),("name","Untitled project"),("manager",""),("description","")):
+        P[k] = str(P.get(k) or d)
+    P["id"] = re.sub(r"[^\w-]", "", str(P.get("id") or "")) or uuid.uuid4().hex[:10]
+    P["seq"] = seq
+    return P
+
+# ------------------------------------------------------------------ resource pool + templates
+POOL = {
+ "pm":("Project Manager","Jefe de proyecto","work",90,100,"Management",""),
+ "mae":("Foreman","Maestro de obra","work",78,100,"Labor",""),
+ "mas":("Mason","Albañil","work",60,300,"Labor",""),
+ "hel":("Helper","Ayudante","work",42,600,"Labor",""),
+ "car":("Carpenter","Carpintero","work",65,200,"Labor",""),
+ "fie":("Ironworker","Fierrero","work",63,200,"Labor",""),
+ "ele":("Electrician","Electricista","work",70,100,"Trades",""),
+ "plo":("Plumber","Plomero","work",66,100,"Trades",""),
+ "pai":("Painter","Pintor","work",55,200,"Trades",""),
+ "tec":("Technician","Técnico","work",55,200,"Trades",""),
+ "sol":("Solar installer","Instalador solar","work",75,200,"Trades",""),
+ "dri":("Driver","Conductor","work",50,200,"Equipment",""),
+ "exc":("Excavator","Retroexcavadora","work",1500,100,"Equipment",""),
+ "mix":("Mixer rental","Mezcladora (alquiler)","work",56,100,"Equipment",""),
+ "cmp":("Compactor rental","Compactadora (alquiler)","work",81,100,"Equipment",""),
+ "sur":("Surveyor","Topógrafo","work",85,100,"Technical",""),
+ "arc":("Architect","Arquitecto","work",110,100,"Technical",""),
+ "eng":("Engineer","Ingeniero","work",100,100,"Technical",""),
+ "con":("Concrete 210 kg/cm²","Concreto 210 kg/cm²","material",2600,0,"Materials","m³"),
+ "blk":("Block 15 cm","Bloque 15 cm","material",26,0,"Materials","u"),
+ "bl10":("Block 10 cm","Bloque 10 cm","material",21,0,"Materials","u"),
+ "reb":("Rebar G40","Acero G40","material",47.5,0,"Materials","kg"),
+ "cem":("Cement 42.5 kg","Cemento 42.5 kg","material",228,0,"Materials","saco"),
+ "snd":("River sand","Arena de río","material",500,0,"Materials","m³"),
+ "grv":("Gravel 3/4","Grava 3/4","material",620,0,"Materials","m³"),
+ "sel":("Select fill","Material selecto","material",450,0,"Materials","m³"),
+ "wod":("Pine lumber","Madera de pino","material",24,0,"Materials","pt"),
+ "rof":("Roofing sheet 12'","Lámina 12 pies","material",352,0,"Materials","u"),
+ "til":("Floor tile","Cerámica de piso","material",197,0,"Materials","m²"),
+ "mor":("Tile adhesive","Pega cerámica","material",150,0,"Materials","saco"),
+ "pnt":("Latex paint","Pintura látex","material",465,0,"Materials","gal"),
+ "dor":("Wood door","Puerta de madera","material",2350,0,"Materials","u"),
+ "win":("Aluminium window","Ventana de aluminio","material",1650,0,"Materials","m²"),
+ "pvc":("PVC pipe","Tubería PVC","material",135,0,"Materials","u"),
+ "cab":("THW #12 cable","Cable THW #12","material",14,0,"Materials","m"),
+ "dev":("Developer","Desarrollador","work",70,400,"Team",""),
+ "qa":("QA engineer","Ingeniero QA","work",55,200,"Team",""),
+ "des":("Designer","Diseñador","work",60,100,"Team",""),
+ "po":("Product owner","Dueño de producto","work",85,100,"Team",""),
+ "ops":("DevOps","DevOps","work",80,100,"Team",""),
+ "ana":("Analyst","Analista","work",65,200,"Team",""),
+ "mkt":("Marketer","Mercadólogo","work",65,200,"Staff",""),
+ "coo":("Coordinator","Coordinador","work",60,100,"Staff",""),
+ "acc":("Accountant","Contador","work",80,100,"Staff",""),
+ "law":("Lawyer","Abogado","work",120,100,"Staff",""),
+ "hr":("HR specialist","Especialista RRHH","work",70,100,"Staff",""),
+ "cat":("Catering","Catering","cost",0,0,"Vendors",""),
+ "ven":("Venue","Salón","cost",0,0,"Vendors",""),
+ "adv":("Ad budget","Presupuesto publicitario","cost",0,0,"Vendors",""),
+}
+TEMPLATES = {
+ "House construction (demo)": ("Construction", 35, [
+  (1,"1. Preliminaries|1. Preliminares",0,"",0,""),
+  (2,"Design & permits|Diseño y permisos",10,"",100,"pm:100,arc:50"),
+  (2,"Site clearing|Limpieza y chapeo",3,"2",100,"hel:200"),
+  (2,"Layout & levels|Trazo y niveles",2,"3",100,"mas:100,hel:100,sur:50"),
+  (1,"2. Foundation|2. Cimentación",0,"",0,""),
+  (2,"Excavation|Excavación",4,"4",80,"exc:100,hel:200"),
+  (2,"Footing concrete|Concreto de zapatas",3,"6",40,"mas:200,hel:400,con:12,reb:800"),
+  (2,"Foundation walls|Muro de cimiento",5,"7",0,"mas:200,hel:200,blk:600"),
+  (2,"Backfill & compact|Relleno y compactación",2,"8",0,"hel:200,cmp:100,sel:20"),
+  (2,"Slab on grade|Firme de concreto",4,"9",0,"mas:200,hel:300,con:18,reb:1200"),
+  (1,"3. Structure & roof|3. Estructura y techo",0,"",0,""),
+  (2,"Tie columns|Columnas de amarre",4,"10",0,"car:100,fie:100,reb:450,con:6"),
+  (2,"Masonry walls|Muros de bloque",10,"12",0,"mas:300,hel:300,blk:2200"),
+  (2,"Boundary wall|Muro perimetral",6,"12",0,"mas:200,hel:100,blk:800"),
+  (2,"Ring beam|Solera de amarre",3,"13",0,"car:100,fie:100,reb:350,con:5"),
+  (2,"Roof structure|Estructura de techo",5,"15",0,"car:200,wod:180"),
+  (2,"Roofing sheets|Instalación de lámina",4,"16",0,"car:100,hel:100,rof:80"),
+  (1,"4. MEP rough-in|4. Instalaciones",0,"",0,""),
+  (2,"Electrical rough-in|Instalación eléctrica",6,"13SS+3",0,"ele:100,cab:220"),
+  (2,"Plumbing rough-in|Instalación sanitaria",5,"13SS+4",0,"plo:100,pvc:24"),
+  (1,"5. Finishes|5. Acabados",0,"",0,""),
+  (2,"Plaster walls|Repello de muros",8,"15,19,20",0,"mas:200,hel:200,cem:30,snd:6"),
+  (2,"Floor tile|Piso cerámico",6,"22",0,"mas:100,hel:100,til:120,mor:30"),
+  (2,"Paint|Pintura",5,"22SS+5",0,"pai:200,pnt:14"),
+  (2,"Doors & windows|Puertas y ventanas",3,"24",0,"car:100,dor:5,win:14"),
+  (2,"Fixtures & devices|Aparatos y salidas",2,"25",0,"ele:100,plo:100"),
+  (1,"6. Closeout|6. Cierre",0,"",0,""),
+  (2,"Final cleaning|Limpieza final",2,"26",0,"hel:200"),
+  (2,"Handover|Entrega",0,"27",0,"pm:100")]),
+ "Perimeter wall": ("Construction", 0, [
+  (1,"Layout & clearing|Trazo y limpieza",2,"",0,"hel:200,mas:50"),
+  (1,"Trench excavation|Zanja de cimiento",3,"1",0,"hel:300"),
+  (1,"Footing concrete|Cimiento corrido",3,"2",0,"mas:200,hel:300,con:9,reb:360"),
+  (1,"Tie columns|Columnas 15x15",4,"3",0,"car:100,fie:100,con:5,reb:800"),
+  (1,"Block masonry|Mampostería de bloque",8,"4",0,"mas:300,hel:300,blk:1100"),
+  (1,"Top beam|Solera superior",3,"5",0,"mas:100,fie:100,con:4,reb:420"),
+  (1,"Plaster (2 faces)|Repello dos caras",6,"6",0,"mas:200,hel:200,cem:26,snd:5"),
+  (1,"Barbed wire|Alambre de púas",2,"7",0,"hel:100"),
+  (1,"Paint & handover|Pintura y entrega",3,"8",0,"pai:100,pnt:8")]),
+ "Concrete slab & floor": ("Construction", 0, [
+  (1,"Layout & levels|Trazo y niveles",1,"",0,"mas:100,hel:100"),
+  (1,"Excavation & haul|Excavación y acarreo",3,"1",0,"exc:100,dri:100"),
+  (1,"Compacted fill|Relleno compactado",3,"2",0,"hel:300,cmp:100,sel:35"),
+  (1,"Vapor barrier|Barrera de vapor",1,"3",0,"hel:200"),
+  (1,"Mesh & dowels|Malla y dovelas",2,"4",0,"fie:200,reb:900"),
+  (1,"Concrete pour|Fundición de concreto",2,"5",0,"mas:200,hel:400,con:22,mix:100"),
+  (1,"Curing|Curado",7,"6",0,"hel:50"),
+  (1,"Saw-cut joints|Corte de juntas",1,"7",0,"hel:100"),
+  (1,"Floor tile|Colocación de cerámica",5,"8",0,"mas:200,til:100,mor:26"),
+  (1,"Sealing & cleaning|Sellado y limpieza",2,"9",0,"hel:200")]),
+ "Roofing & structure": ("Construction", 0, [
+  (1,"Survey existing roof|Levantamiento de techo",1,"",0,"car:100,sur:50"),
+  (1,"Remove old roofing|Desmontaje de lámina",2,"1",0,"hel:300"),
+  (1,"Timber trusses|Tijerales de madera",4,"2",0,"car:200,wod:220"),
+  (1,"Purlins 2x4|Costaneras 2x4",3,"3",0,"car:200,wod:160"),
+  (1,"Roofing sheets|Lámina galvanizada",4,"4",0,"car:100,hel:200,rof:95"),
+  (1,"Ridge caps|Cumalate",1,"5",0,"car:100"),
+  (1,"Gutters & flashings|Canales y remates",2,"6",0,"car:100,hel:100"),
+  (1,"Waterproofing|Impermeabilización",2,"7",0,"pai:100"),
+  (1,"Inspection|Inspección",0,"8",0,"pm:100")]),
+ "Bathroom remodel": ("Construction", 0, [
+  (1,"Demolition|Demolición",2,"",0,"hel:300"),
+  (1,"Debris haul|Acarreo de escombro",1,"1",0,"dri:100"),
+  (1,"Plumbing rough-in|Plomería",3,"2",0,"plo:100,pvc:10"),
+  (1,"Electrical & lighting|Eléctrico e iluminación",2,"2",0,"ele:100,cab:40"),
+  (1,"Waterproofing|Impermeabilización",2,"3,4",0,"mas:100"),
+  (1,"Wall & floor tile|Enchape de pared y piso",5,"5",0,"mas:200,til:26,mor:12"),
+  (1,"Fixtures install|Instalación de aparatos",2,"6",0,"plo:100"),
+  (1,"Vanity & mirror|Mueble y espejo",1,"7",0,"car:100"),
+  (1,"Paint & sealant|Pintura y sellador",2,"8",0,"pai:100,pnt:3"),
+  (1,"Final cleaning|Limpieza final",1,"9",0,"hel:100")]),
+ "Kitchen remodel": ("Construction", 0, [
+  (1,"Design & measure|Diseño y medidas",2,"",0,"arc:100"),
+  (1,"Demolition|Demolición",2,"1",0,"hel:300"),
+  (1,"Plumbing relocation|Reubicación de plomería",2,"2",0,"plo:100,pvc:8"),
+  (1,"Electrical circuits|Circuitos eléctricos",2,"2",0,"ele:100,cab:60"),
+  (1,"Wall repair & plaster|Resane y repello",3,"3,4",0,"mas:100,cem:10"),
+  (1,"Cabinet build|Fabricación de gabinetes",6,"1",0,"car:200,wod:180"),
+  (1,"Cabinet install|Instalación de gabinetes",3,"5,6",0,"car:200"),
+  (1,"Countertop|Cubierta de trabajo",2,"7",0,"mas:100,con:3"),
+  (1,"Backsplash tile|Enchape de respaldo",2,"8",0,"mas:100,til:8,mor:4"),
+  (1,"Sink & appliances|Fregadero y equipos",2,"9",0,"plo:100,ele:50"),
+  (1,"Paint & handover|Pintura y entrega",2,"10",0,"pai:100,pnt:4")]),
+ "Water tank & septic": ("Construction", 0, [
+  (1,"Site layout|Trazo",1,"",0,"mas:100,hel:100"),
+  (1,"Septic excavation|Excavación de fosa",3,"1",0,"exc:100,hel:200"),
+  (1,"Septic concrete|Concreto de fosa",4,"2",0,"mas:200,hel:300,con:12,reb:700"),
+  (1,"Septic curing|Curado de fosa",7,"3",0,"hel:50"),
+  (1,"Tank base slab|Losa de base del tanque",2,"1",0,"mas:100,con:4,reb:200"),
+  (1,"Tank erection|Montaje de tanque",1,"5",0,"plo:100,hel:200"),
+  (1,"Supply line|Línea de alimentación",3,"6",0,"plo:100,pvc:16"),
+  (1,"Distribution & valves|Distribución y llaves",2,"7",0,"plo:100,pvc:12"),
+  (1,"Backfill & testing|Relleno y pruebas",2,"4,8",0,"hel:200,plo:50"),
+  (1,"Commissioning|Puesta en marcha",0,"9",0,"pm:100")]),
+ "Earthworks & paving": ("Construction", 0, [
+  (1,"Topographic survey|Levantamiento topográfico",2,"",0,"sur:100"),
+  (1,"Clearing & grubbing|Limpieza y descapote",3,"1",0,"exc:100,hel:200"),
+  (1,"Cut & fill|Corte y relleno",5,"2",0,"exc:100,dri:200,sel:120"),
+  (1,"Subgrade compaction|Compactación de subrasante",3,"3",0,"cmp:100,hel:200"),
+  (1,"Base course|Base granular",4,"4",0,"dri:200,grv:90,cmp:100"),
+  (1,"Edge forms|Encofrado de bordes",2,"5",0,"car:100,wod:60"),
+  (1,"Concrete paving|Pavimento de concreto",5,"6",0,"mas:300,hel:400,con:60,mix:100"),
+  (1,"Curing & joints|Curado y juntas",7,"7",0,"hel:100"),
+  (1,"Drainage works|Obras de drenaje",4,"5",0,"mas:100,hel:200,pvc:20"),
+  (1,"Signage & handover|Señalización y entrega",2,"8,9",0,"hel:100,pm:50")]),
+ "Solar PV 10 kW": ("Engineering", 0, [
+  (1,"Site & load assessment|Evaluación de sitio y carga",2,"",0,"eng:100,sol:100"),
+  (1,"System design|Diseño del sistema",3,"1",0,"eng:100"),
+  (1,"Utility permit|Permiso de la eléctrica",10,"2",0,"pm:50"),
+  (1,"Procurement|Compra de equipos",12,"2",0,"pm:100"),
+  (1,"Roof reinforcement|Refuerzo de techo",3,"4",0,"car:200,wod:80"),
+  (1,"Mounting structure|Estructura de montaje",3,"5,4",0,"sol:200"),
+  (1,"Panel installation|Instalación de paneles",3,"6",0,"sol:200,ele:100"),
+  (1,"Inverter & DC wiring|Inversor y cableado DC",3,"7",0,"ele:200,cab:180"),
+  (1,"AC connection & grounding|Conexión AC y tierra",2,"8",0,"ele:200"),
+  (1,"Testing & commissioning|Pruebas y puesta en marcha",2,"9,3",0,"eng:100,sol:100"),
+  (1,"Monitoring & handover|Monitoreo y entrega",1,"10",0,"tec:100,pm:50")]),
+ "Warehouse build": ("Engineering", 0, [
+  (1,"Design & permits|Diseño y permisos",15,"",0,"arc:100,eng:100,pm:50"),
+  (1,"Earthworks|Movimiento de tierras",8,"1",0,"exc:100,dri:200,cmp:100"),
+  (1,"Foundations|Cimentaciones",12,"2",0,"mas:300,fie:200,con:70,reb:5200"),
+  (1,"Steel fabrication|Fabricación de estructura",15,"1",0,"eng:50"),
+  (1,"Steel erection|Montaje de estructura",10,"3,4",0,"fie:300,car:100"),
+  (1,"Floor slab|Losa de piso",10,"5",0,"mas:300,hel:400,con:120"),
+  (1,"Roofing & cladding|Cubierta y cerramiento",10,"5",0,"car:200,hel:200,rof:420"),
+  (1,"Electrical & lighting|Eléctrico e iluminación",8,"7",0,"ele:200,cab:600"),
+  (1,"Fire & sanitary|Contra incendio y sanitario",6,"7",0,"plo:200,pvc:40"),
+  (1,"Dock & doors|Andenes y portones",5,"6",0,"car:200"),
+  (1,"Paving & yard|Pavimento y patio",6,"6",0,"mas:200,con:40,cmp:100"),
+  (1,"Commissioning|Puesta en marcha",3,"8,9,10,11",0,"eng:100,pm:100")]),
+ "Water supply line": ("Engineering", 0, [
+  (1,"Route survey|Trazo de ruta",3,"",0,"sur:100"),
+  (1,"Permits & easements|Permisos y servidumbres",12,"1",0,"pm:50,law:50"),
+  (1,"Material delivery|Entrega de material",5,"2",0,"dri:100,pvc:120"),
+  (1,"Trenching|Apertura de zanja",8,"3",0,"exc:100,hel:300"),
+  (1,"Pipe laying|Tendido de tubería",10,"4",0,"plo:200,hel:300"),
+  (1,"Valves & chambers|Válvulas y cajas",4,"5SS+4",0,"plo:200,mas:100"),
+  (1,"Pressure test|Prueba de presión",2,"6",0,"plo:100,tec:100"),
+  (1,"Backfill & compaction|Relleno y compactación",6,"7",0,"hel:300,cmp:100"),
+  (1,"Surface restoration|Restitución de superficie",5,"8",0,"mas:200,con:12"),
+  (1,"Disinfection & handover|Desinfección y entrega",2,"9",0,"tec:100,pm:50")]),
+ "Survey & design package": ("Engineering", 0, [
+  (1,"Client brief|Requerimientos del cliente",2,"",0,"arc:100,pm:50"),
+  (1,"Topographic survey|Levantamiento topográfico",4,"1",0,"sur:200"),
+  (1,"Soil investigation|Estudio de suelos",6,"1",0,"eng:100"),
+  (1,"Architectural concept|Anteproyecto arquitectónico",8,"2",0,"arc:100,des:50"),
+  (1,"Client review|Revisión del cliente",3,"4",0,"pm:50"),
+  (1,"Structural design|Diseño estructural",8,"5,3",0,"eng:100"),
+  (1,"MEP design|Diseño de instalaciones",6,"5",0,"eng:100,ele:50,plo:50"),
+  (1,"Quantity take-off|Cuantificación de obra",5,"6,7",0,"ana:100"),
+  (1,"Budget & schedule|Presupuesto y cronograma",4,"8",0,"pm:100,ana:50"),
+  (1,"Permit submission|Entrega a permisos",3,"9",0,"pm:50"),
+  (1,"Design handover|Entrega de diseño",0,"10",0,"arc:50")]),
+ "Software release": ("Software", 0, [
+  (1,"Discovery|Descubrimiento",5,"",0,"po:100,des:50"),
+  (1,"Architecture|Arquitectura",4,"1",0,"dev:100"),
+  (1,"UI design|Diseño de interfaz",6,"1SS+2",0,"des:100"),
+  (1,"Sprint 1 — core|Sprint 1 — núcleo",10,"2",0,"dev:200"),
+  (1,"Sprint 2 — features|Sprint 2 — funciones",10,"4",0,"dev:200"),
+  (1,"Sprint 3 — polish|Sprint 3 — pulido",5,"5",0,"dev:100,des:50"),
+  (1,"QA & hardening|QA y estabilización",8,"5SS+5",0,"qa:100"),
+  (1,"Beta|Beta",0,"6,7",0,""),
+  (1,"Bug fixing|Corrección de defectos",5,"8",0,"dev:100,qa:50"),
+  (1,"Release candidate|Versión candidata",2,"9",0,"ops:100,qa:50"),
+  (1,"Launch|Lanzamiento",0,"10",0,"po:100")]),
+ "Agile sprint (2 weeks)": ("Software", 0, [
+  (1,"Backlog refinement|Refinamiento del backlog",1,"",0,"po:100,dev:50"),
+  (1,"Sprint planning|Planificación del sprint",1,"1",0,"po:100,dev:100,qa:50"),
+  (1,"Development|Desarrollo",6,"2",0,"dev:300"),
+  (1,"Code review|Revisión de código",6,"3SS+1",0,"dev:100"),
+  (1,"Test automation|Automatización de pruebas",4,"3SS+2",0,"qa:100"),
+  (1,"Functional testing|Pruebas funcionales",3,"4,5",0,"qa:200"),
+  (1,"Bug fixing|Corrección de defectos",2,"6",0,"dev:200"),
+  (1,"Demo preparation|Preparación de demo",1,"7",0,"po:50,des:50"),
+  (1,"Sprint review & demo|Revisión y demo",1,"8",0,"po:100"),
+  (1,"Retrospective|Retrospectiva",1,"9",0,"dev:100,qa:50,po:50"),
+  (1,"Deploy to production|Despliegue a producción",0,"9",0,"ops:100")]),
+ "ERP migration": ("Software", 0, [
+  (1,"Assessment & scope|Evaluación y alcance",8,"",0,"ana:100,pm:100"),
+  (1,"Vendor selection|Selección de proveedor",10,"1",0,"pm:100,acc:50"),
+  (1,"Process mapping|Mapeo de procesos",12,"2",0,"ana:200,acc:100"),
+  (1,"Data cleansing|Depuración de datos",15,"3SS+5",0,"ana:200"),
+  (1,"Configuration|Configuración",20,"3",0,"dev:200,ops:100"),
+  (1,"Integrations|Integraciones",15,"5SS+5",0,"dev:200"),
+  (1,"Data migration scripts|Scripts de migración",10,"4,5",0,"dev:100"),
+  (1,"User acceptance tests|Pruebas de aceptación",12,"6,7",0,"qa:200,acc:100"),
+  (1,"Training|Capacitación",8,"8SS+4",0,"po:100,ana:100"),
+  (1,"Dry-run cutover|Ensayo de corte",3,"8,9",0,"ops:200,dev:100"),
+  (1,"Go-live|Puesta en marcha",2,"10",0,"ops:200,pm:100"),
+  (1,"Hypercare|Soporte post-arranque",15,"11",0,"ops:100,dev:100")]),
+ "Mobile app MVP": ("Software", 0, [
+  (1,"User research|Investigación de usuarios",5,"",0,"des:100,po:100"),
+  (1,"Wireframes|Wireframes",4,"1",0,"des:100"),
+  (1,"API contract|Contrato de API",3,"1",0,"dev:100"),
+  (1,"Backend build|Desarrollo de backend",12,"3",0,"dev:200"),
+  (1,"App UI build|Desarrollo de interfaz",12,"2,3",0,"dev:200,des:50"),
+  (1,"Auth & payments|Autenticación y pagos",6,"4SS+6",0,"dev:100"),
+  (1,"Integration|Integración",5,"4,5",0,"dev:200"),
+  (1,"QA & device matrix|QA y matriz de dispositivos",6,"7",0,"qa:200"),
+  (1,"Store assets|Recursos para tiendas",3,"2",0,"des:100,mkt:50"),
+  (1,"Beta testing|Pruebas beta",8,"8,9",0,"qa:100,po:50"),
+  (1,"Store submission|Envío a tiendas",2,"10",0,"dev:50,po:100"),
+  (1,"Public launch|Lanzamiento público",0,"11",0,"mkt:100")]),
+ "Corporate event": ("Business", 0, [
+  (1,"Objective & budget|Objetivo y presupuesto",2,"",0,"pm:100,acc:50"),
+  (1,"Venue booking|Reserva de salón",3,"1",0,"coo:100,ven:1"),
+  (1,"Catering contract|Contrato de catering",3,"2",0,"coo:100,cat:1"),
+  (1,"Invitations & RSVP|Invitaciones y confirmaciones",6,"2",0,"mkt:100,coo:50"),
+  (1,"Program & speakers|Programa y conferencistas",8,"1",0,"pm:100,coo:100"),
+  (1,"AV & staging|Audio, video y escenario",4,"2",0,"tec:200"),
+  (1,"Branding & signage|Marca y señalización",5,"4SS+2",0,"des:100"),
+  (1,"Registration setup|Registro de asistentes",3,"4",0,"coo:100"),
+  (1,"Rehearsal|Ensayo",1,"5,6,7,8",0,"coo:100,tec:100"),
+  (1,"Event day|Día del evento",1,"9",0,"coo:200,tec:200,cat:1"),
+  (1,"Wrap-up & report|Cierre e informe",3,"10",0,"coo:100,acc:50")]),
+ "Marketing campaign": ("Business", 0, [
+  (1,"Market research|Investigación de mercado",5,"",0,"mkt:100,ana:100"),
+  (1,"Positioning & messaging|Posicionamiento y mensaje",4,"1",0,"mkt:100,po:50"),
+  (1,"Creative concept|Concepto creativo",6,"2",0,"des:200,mkt:100"),
+  (1,"Landing page|Página de aterrizaje",5,"3SS+3",0,"dev:100,des:50"),
+  (1,"Content production|Producción de contenido",8,"3",0,"des:100,mkt:100"),
+  (1,"Media plan & buying|Plan y compra de medios",4,"4,5",0,"mkt:100,adv:1"),
+  (1,"Email & CRM setup|Correo y CRM",3,"4",0,"mkt:100,ops:50"),
+  (1,"Launch|Lanzamiento",1,"6,7",0,"mkt:200"),
+  (1,"Monitoring & optimization|Monitoreo y optimización",15,"8",0,"mkt:100,ana:100"),
+  (1,"Results report|Informe de resultados",3,"9",0,"ana:100,pm:50")]),
+ "Office relocation": ("Business", 0, [
+  (1,"Requirements & budget|Requerimientos y presupuesto",3,"",0,"pm:100,acc:50"),
+  (1,"Site search|Búsqueda de local",10,"1",0,"coo:100"),
+  (1,"Lease negotiation|Negociación de contrato",6,"2",0,"law:100,pm:50"),
+  (1,"Layout & fit-out design|Diseño de distribución",6,"3",0,"arc:100"),
+  (1,"Fit-out works|Adecuación del local",15,"4",0,"mas:200,car:200,ele:100"),
+  (1,"IT & network install|Instalación de TI y red",6,"5SS+9",0,"ops:200,tec:100"),
+  (1,"Furniture procurement|Compra de mobiliario",12,"3",0,"coo:100"),
+  (1,"Furniture install|Instalación de mobiliario",4,"5,7",0,"car:200,hel:200"),
+  (1,"Packing & labeling|Empaque y etiquetado",4,"6,8",0,"hel:400,coo:100"),
+  (1,"Move weekend|Fin de semana de mudanza",2,"9",0,"dri:200,hel:400"),
+  (1,"Setup & handover|Montaje y entrega",3,"10",0,"tec:200,coo:100")]),
+ "Hiring & onboarding": ("Business", 0, [
+  (1,"Job description|Descripción del puesto",2,"",0,"hr:100,pm:50"),
+  (1,"Posting & sourcing|Publicación y búsqueda",7,"1",0,"hr:100"),
+  (1,"Screening|Filtrado de candidatos",5,"2",0,"hr:100"),
+  (1,"Technical interviews|Entrevistas técnicas",5,"3",0,"pm:100,hr:50"),
+  (1,"Final interview & offer|Entrevista final y oferta",3,"4",0,"pm:100,hr:100"),
+  (1,"Contract & background|Contrato y verificación",5,"5",0,"hr:100,law:50"),
+  (1,"Equipment & accounts|Equipo y cuentas",3,"6",0,"ops:100,tec:100"),
+  (1,"Start date|Fecha de ingreso",0,"7",0,"hr:50"),
+  (1,"Onboarding week|Semana de inducción",5,"8",0,"hr:100,pm:50"),
+  (1,"30-60-90 plan|Plan 30-60-90",3,"9",0,"pm:100"),
+  (1,"Probation review|Evaluación de prueba",1,"10",0,"pm:100,hr:100")]),
+ "ISO 9001 audit prep": ("Business", 0, [
+  (1,"Gap analysis|Análisis de brechas",8,"",0,"ana:100,pm:100"),
+  (1,"Quality manual|Manual de calidad",10,"1",0,"ana:100"),
+  (1,"Process documentation|Documentación de procesos",15,"2SS+5",0,"ana:200"),
+  (1,"Records & forms|Registros y formatos",8,"3",0,"ana:100"),
+  (1,"Staff training|Capacitación del personal",6,"4",0,"pm:100,hr:100"),
+  (1,"Internal audit|Auditoría interna",5,"5",0,"ana:100,acc:50"),
+  (1,"Corrective actions|Acciones correctivas",12,"6",0,"ana:100,pm:50"),
+  (1,"Management review|Revisión por la dirección",2,"7",0,"pm:100"),
+  (1,"Certification audit|Auditoría de certificación",3,"8",0,"pm:100,ana:100"),
+  (1,"Certificate|Certificación",0,"9",0,"pm:50")]),
+ "Wedding": ("Personal", 0, [
+  (1,"Budget & guest list|Presupuesto y lista de invitados",3,"",0,"coo:100"),
+  (1,"Venue & date|Salón y fecha",5,"1",0,"coo:100,ven:1"),
+  (1,"Catering & cake|Catering y pastel",4,"2",0,"coo:100,cat:1"),
+  (1,"Photography & video|Fotografía y video",3,"2",0,"coo:50"),
+  (1,"Attire|Vestimenta",12,"1",0,"coo:50"),
+  (1,"Invitations|Invitaciones",4,"2",0,"des:100"),
+  (1,"Music & DJ|Música y DJ",3,"2",0,"coo:50"),
+  (1,"Flowers & decor|Flores y decoración",5,"2",0,"des:100"),
+  (1,"Legal paperwork|Trámites legales",6,"1",0,"law:50"),
+  (1,"Rehearsal dinner|Cena de ensayo",1,"3,4,5,6,7,8,9",0,"coo:100"),
+  (1,"Wedding day|Día de la boda",1,"10",0,"coo:200,cat:1")]),
+ "Thesis / research": ("Personal", 0, [
+  (1,"Topic & advisor approval|Tema y aprobación del asesor",5,"",0,"pm:50"),
+  (1,"Literature review|Revisión de literatura",15,"1",0,"ana:100"),
+  (1,"Research proposal|Propuesta de investigación",8,"2",0,"ana:100"),
+  (1,"Methodology design|Diseño metodológico",6,"3",0,"ana:100,pm:50"),
+  (1,"Data collection|Recolección de datos",20,"4",0,"ana:200"),
+  (1,"Data analysis|Análisis de datos",12,"5",0,"ana:200"),
+  (1,"Draft writing|Redacción del borrador",20,"6SS+6",0,"ana:100"),
+  (1,"Advisor revisions|Revisiones del asesor",10,"7",0,"pm:50,ana:100"),
+  (1,"Final formatting|Formato final",4,"8",0,"des:50,ana:100"),
+  (1,"Submission|Entrega",1,"9",0,"ana:50"),
+  (1,"Defense|Defensa",0,"10",0,"pm:100")]),
+ "Home move": ("Personal", 0, [
+  (1,"Declutter|Depuración",4,"",0,"hel:100"),
+  (1,"Find new place|Buscar nueva vivienda",12,"",0,"coo:100"),
+  (1,"Lease & deposit|Contrato y depósito",3,"2",0,"coo:100,law:50"),
+  (1,"Utilities transfer|Traspaso de servicios",4,"3",0,"coo:100"),
+  (1,"Packing|Empaque",6,"1,3",0,"hel:200"),
+  (1,"Moving company|Mudanza",1,"5,4",0,"dri:200,hel:300"),
+  (1,"Unpacking|Desempaque",5,"6",0,"hel:200"),
+  (1,"Repairs & painting|Reparaciones y pintura",4,"6",0,"pai:100,mas:50,pnt:4"),
+  (1,"Address updates|Actualización de direcciones",2,"6",0,"coo:50"),
+  (1,"Old place handover|Entrega del inmueble anterior",1,"7,8",0,"coo:100")]),
+}
+
+def build_template(key):
+    cat, back, rows = TEMPLATES[key]
+    P = blank_project(); P["name"] = tr(key)
+    st = date.today() - timedelta(days=back) if back else date.today()
+    st -= timedelta(days=st.weekday()); P["start"] = st.isoformat()
+    for y in sorted({st.year, date.today().year, (st + timedelta(days=250)).year}):
+        for d, n in hn_holidays(y): P["holidays"].append({"date": d.isoformat(), "name": n, "src": "Built-in (HN)"})
+    idu = {}; rmap = {}
+    def res(k):
+        if k in rmap: return rmap[k]
+        e = POOL.get(k)
+        if not e: return None
+        r = mk_res(P, bi(e[0] + "|" + e[1]), e[2], e[3], e[4], tr(e[5]), e[6])
+        P["resources"].append(r); rmap[k] = r; return r
+    for i, (lv, name, dur, preds, pct, asg) in enumerate(rows, 1):
+        pl = []
+        for tok in str(preds).split(","):
+            m = re.match(r"\s*(\d+)\s*(FS|SS|FF|SF)?\s*([+-]?\d+(?:\.\d+)?)?", tok)
+            if m and int(m.group(1)) in idu:
+                pl.append({"uid": idu[int(m.group(1))], "type": m.group(2) or "FS", "lag": float(m.group(3) or 0)})
+        t = mk_task(P, bi(name), dur, lv, pl, pct); idu[i] = t["uid"]; P["tasks"].append(t)
+        for a in str(asg).split(","):
+            if ":" not in a: continue
+            k, v = a.split(":"); r = res(k.strip())
+            if not r: continue
+            u = pnum(v, 100)
+            as_ = mk_asg(P, t["uid"], r["uid"], u)
+            if r["type"] == "cost": as_["cost"] = 0; as_["units"] = 0
+            P["assignments"].append(as_)
+    return normalize_project(P)
+
+def seed_demo():
+    P = build_template("House construction (demo)")
+    P["name"] = bi("House construction — Tegucigalpa|Casa en Tegucigalpa")
+    P["manager"] = bi("Site engineer|Ingeniero residente")
+    P["description"] = bi(
+        "120 m² block house. Demo with progress, baseline and a deliberate mason overallocation.|"
+        "Casa de bloque de 120 m². Demo con avance, línea base y una sobreasignación de albañiles.")
+    s0 = schedule(P)
+    for t in P["tasks"]:
+        r = s0["tasks"].get(t["uid"])
+        if r and t["pct"] > 0:
+            t["actual_start"] = r["es"].isoformat()
+            if t["pct"] >= 100: t["actual_finish"] = r["ef"].isoformat()
+    set_baseline(P, s0)
+    if len(P["tasks"]) > 22:
+        P["tasks"][12]["duration"] = 12.0; P["tasks"][21]["duration"] = 9.0
+        P["tasks"][12]["notes"] = bi("Re-estimated after soil report.|Reestimado tras el estudio de suelos.")
+        P["tasks"][21]["deadline"] = (date.today() + timedelta(days=45)).isoformat()
+    return P
+
+QTO_MAP = {
+ "mo_ayudante":("Helper|Ayudante","jornal",330,"w"), "mo_albanil":("Mason|Albañil","jornal",460,"w"),
+ "mo_maestro":("Foreman|Maestro de obra","jornal",620,"w"), "mo_fierrero":("Ironworker|Fierrero","jornal",500,"w"),
+ "mo_carpintero":("Carpenter|Carpintero","jornal",500,"w"), "mo_electricista":("Electrician|Electricista","jornal",540,"w"),
+ "mo_plomero":("Plumber|Plomero","jornal",520,"w"), "mo_pintor":("Painter|Pintor","jornal",430,"w"),
+ "eq_mezcladora":("Mixer|Mezcladora","día",450,"w"), "eq_vibrador":("Vibrator|Vibrador","día",400,"w"),
+ "eq_compactadora":("Compactor|Compactadora","día",650,"w"), "eq_andamio":("Scaffold|Andamio","día",120,"w"),
+ "eq_retro":("Excavator|Retroexcavadora","hora",1500,"w"),
+ "cem_gris_425":("Cement 42.5 kg|Cemento 42.5 kg","saco",228,"m"), "arena":("River sand|Arena de río","m³",500,"m"),
+ "grava_34":("Gravel 3/4|Grava 3/4","m³",620,"m"), "rafaga":("Select fill|Ráfaga","m³",450,"m"),
+ "agua":("Water|Agua","m³",60,"m"), "acero_kg":("Rebar|Acero de refuerzo","kg",47.5,"m"),
+ "alambre_amarre":("Tie wire|Alambre de amarre","lb",38,"m"), "bloque15":("Block 15 cm|Bloque 15 cm","u",26,"m"),
+ "bloque10":("Block 10 cm|Bloque 10 cm","u",21,"m"), "madera_pino":("Pine lumber|Madera de pino","pt",24,"m"),
+ "clavos_25":("Nails 2.5|Clavos 2.5","lb",32,"m"), "clavos_3":("Nails 3|Clavos 3","lb",30,"m"),
+ "lamina_g26_12":("Roofing sheet 12'|Lámina 12 pies","pieza",352,"m"),
+ "tornillo_lamina":("Roofing screw|Tornillo de lámina","u",4,"m"),
+ "ceramica_piso":("Floor tile box|Caja de cerámica","caja",295,"m"),
+ "pega_ceramica":("Tile adhesive|Pega cerámica","saco",150,"m"), "grout":("Grout|Boquilla","kg",45,"m"),
+ "pintura_latex":("Latex paint|Pintura látex","gal",465,"m"), "lija":("Sandpaper|Lija","u",12,"m"),
+ "puerta_madera":("Wood door|Puerta de madera","u",2350,"m"), "bisagra":("Hinge|Bisagra","u",45,"m"),
+ "cerradura":("Lock|Cerradura","u",385,"m"), "ventana_alum":("Aluminium window|Ventana de aluminio","m²",1650,"m"),
+ "cable_thw12":("THW #12 cable|Cable THW #12","m",14,"m"), "conduit_pvc12":("Conduit 1/2|Conduit 1/2","tubo",28,"m"),
+ "caja_rect":("Rectangular box|Caja rectangular","u",12,"m"), "tomacorriente":("Outlet|Tomacorriente","u",68,"m"),
+ "interruptor":("Switch|Interruptor","u",55,"m"), "breaker_1x20":("Breaker 1x20|Breaker 1x20","u",145,"m"),
+ "centro_carga":("Load center|Centro de carga","u",520,"m"), "foco_led":("LED bulb|Foco LED","u",65,"m"),
+ "pvc_san2":("PVC sanitary 2|PVC sanitario 2","tubo",135,"m"), "pvc_san4":("PVC sanitary 4|PVC sanitario 4","tubo",295,"m"),
+ "pvc_pres12":("PVC pressure 1/2|PVC presión 1/2","tubo",92,"m"), "codo_pvc2":("Elbow 2|Codo 2","u",18,"m"),
+ "codo_pvc12":("Elbow 1/2|Codo 1/2","u",8,"m"), "tee_pvc12":("Tee 1/2|Tee 1/2","u",12,"m"),
+ "pega_pvc":("PVC glue|Pegamento PVC","u",185,"m"), "inodoro":("Toilet|Inodoro","u",1450,"m"),
+ "lavamanos":("Sink|Lavamanos","u",1250,"m"), "lavatrastos":("Kitchen sink|Lavatrastos","u",1850,"m"),
+ "llave_lav":("Faucet|Llave de lavamanos","u",450,"m"), "mezcl_ducha":("Shower mixer|Mezcladora de ducha","u",850,"m"),
+ "registro":("Inspection box|Caja de registro","u",185,"m"), "tanque_1100":("Water tank 1100 L|Tanque 1100 L","u",1650,"m"),
+ "plastico_negro":("Polyethylene|Polietileno negro","m²",12,"m"), "malla_electro":("Welded mesh|Malla electrosoldada","m²",88,"m"),
+ "vigueta":("Prestressed joist|Vigueta","m",98,"m"), "bovedilla":("Vault block|Bovedilla","u",36,"m"),
+ "viaje_acarreo":("Haul trip 6 m³|Viaje de acarreo 6 m³","viaje",1500,"m"),
+}
+
+def import_qto(text, sequential=True):
+    d = json.loads(text)
+    chs = d.get("chapters") or []
+    if not chs: raise ValueError(tr("QTO file has no chapters/items."))
+    P = blank_project(); P["name"] = str(d.get("nombre") or "QTO project")
+    P["description"] = bi("Imported from QTO Honduras. Durations = quantity ÷ crew daily output.|"
+                          "Importado de QTO Honduras. Duraciones = cantidad ÷ rendimiento diario.")
+    rmap = {}
+    def res(rid):
+        if rid in rmap: return rmap[rid]
+        e = QTO_MAP.get(rid)
+        if not e: return None
+        if e[3] == "w":
+            per_h = e[2] / 8.0 if e[1] != "hora" else e[2]
+            r = mk_res(P, bi(e[0]), "work", round(per_h, 2), 400, tr("Labor"))
+        else:
+            r = mk_res(P, bi(e[0]), "material", e[2], 0, tr("Materials"), e[1])
+        P["resources"].append(r); rmap[rid] = r; return r
+    prev_last = None
+    for ch in chs:
+        items = ch.get("items") or []
+        if not items: continue
+        head = mk_task(P, str(ch.get("nombre") or "Chapter"), 0, 1)
+        P["tasks"].append(head); last = None
+        for it in items:
+            apu = it.get("apu") or {}
+            qty = float(pnum(it.get("cantidad"), 1) or 1)
+            rend = float(pnum(apu.get("rend"), 0) or 0)
+            days = max(1, math.ceil(qty / rend)) if rend > 0 else 1
+            preds = []
+            if last is not None: preds.append({"uid": last, "type": "FS", "lag": 0})
+            elif sequential and prev_last is not None: preds.append({"uid": prev_last, "type": "FS", "lag": 0})
+            t = mk_task(P, str(it.get("desc") or "Item"), days, 2, preds)
+            t["notes"] = f"{qty:g} {it.get('unidad','u')}" + (f" · rend {rend:g}/d" if rend else "")
+            P["tasks"].append(t); last = t["uid"]
+            desp = 1 + float(pnum(it.get("desp"), 0) or 0) / 100.0
+            for mid, c in (apu.get("mats") or []):
+                r = res(mid)
+                if r: P["assignments"].append(mk_asg(P, t["uid"], r["uid"], round(float(c) * qty * desp, 3)))
+            for rid, n in (apu.get("crew") or []):
+                r = res(rid)
+                if r: P["assignments"].append(mk_asg(P, t["uid"], r["uid"], float(n) * 100))
+            for eid, c in (apu.get("eq") or []):
+                r = res(eid)
+                if r: P["assignments"].append(mk_asg(P, t["uid"], r["uid"], round(float(c) * qty * 100 / max(days, 1), 1)))
+            if it.get("override") is not None:
+                t["fixed_cost"] = round(float(pnum(it["override"], 0) or 0) * qty, 2)
+        prev_last = last or prev_last
+    return normalize_project(P), len(chs)
+
+# ------------------------------------------------------------------ calendar + scheduler
+class Calendar:
+    def __init__(self, days): self.days = days
+    def idx_next(self, d): return bisect_left(self.days, d)
+    def idx_prev(self, d): return bisect_right(self.days, d) - 1
+    def date(self, i): return self.days[min(max(i, 0), len(self.days) - 1)]
+    def count(self, a, b): return 0 if b < a else max(0, self.idx_prev(b) - self.idx_next(a) + 1)
+
+def build_calendar(P):
+    ww = set(P.get("workweek", [0,1,2,3,4])); hol = {h["date"] for h in P.get("holidays", [])}
+    ps = dparse(P["start"]) or date.today(); extra = [ps, date.today()]
+    for t in P["tasks"]:
+        for k in ("manual_start","deadline","actual_start","actual_finish","level_floor"):
+            d = dparse(t.get(k))
+            if d: extra.append(d)
+        d = dparse((t.get("constraint") or {}).get("date"))
+        if d: extra.append(d)
+    for v in ((P.get("baseline") or {}).get("tasks") or {}).values():
+        for k in ("start","finish"):
+            d = dparse(v.get(k))
+            if d: extra.append(d)
+    a = min(extra); end = max(extra + [a + timedelta(days=365 * 15)]) + timedelta(days=730)
+    days = []; d = a - timedelta(days=370)
+    while d <= end:
+        if d.weekday() in ww and d.isoformat() not in hol: days.append(d)
+        d += timedelta(days=1)
+    return Calendar(days), ww, hol, ps
+
+def hierarchy(P):
+    by = {t["uid"]: t for t in P["tasks"]}; ch = {}; par = {}; st = []
+    for t in P["tasks"]:
+        while st and by[st[-1]]["level"] >= t["level"]: st.pop()
+        p = st[-1] if st else None; par[t["uid"]] = p
+        if p is not None: ch.setdefault(p, []).append(t["uid"])
+        st.append(t["uid"])
+    return by, ch, par
+
+def descendants(P, uid):
+    _, ch, _ = hierarchy(P); out = []; st = list(ch.get(uid, []))
+    while st:
+        u = st.pop(); out.append(u); st.extend(ch.get(u, []))
+    return out
+
+def wbs_map(P):
+    c = {}; out = {}
+    for t in P["tasks"]:
+        lv = t["level"]; c[lv] = c.get(lv, 0) + 1
+        for k in list(c):
+            if k > lv: del c[k]
+        out[t["uid"]] = ".".join(str(c.get(i, 1)) for i in range(1, lv + 1))
+    return out
+
+def schedule(P):
+    tasks = P["tasks"]; by, children, parent = hierarchy(P); summary = set(children)
+    cal, ww, hol, pstart = build_calendar(P)
+    hpd = float(P["hours_per_day"]); thr = float(SETTINGS.get("critical_slack", 0))
+    warns = []; im = {t["uid"]: i + 1 for i, t in enumerate(tasks)}; wbs = wbs_map(P)
+    pi = cal.idx_next(pstart); vp = {}; edges = set()
+    for u, p in parent.items():
+        if p is not None: edges.add((u, p))
+    for t in tasks:
+        u = t["uid"]; v = []
+        if u in summary and t["preds"]: warns.append((u, tr("Links on summary tasks are ignored.")))
+        for pr in t["preds"]:
+            pu = pr["uid"]
+            if pu not in by or pu == u: warns.append((u, tr("Invalid predecessor ignored."))); continue
+            if u in summary: continue
+            v.append(pr); edges.add((pu, u))
+        vp[u] = v
+    order = []
+    for _ in range(12):
+        indeg = {t["uid"]: 0 for t in tasks}; adj = {}
+        for a, b in edges: adj.setdefault(a, []).append(b); indeg[b] = indeg.get(b, 0) + 1
+        q = deque(u for u in (t["uid"] for t in tasks) if indeg.get(u, 0) == 0); order = []
+        while q:
+            u = q.popleft(); order.append(u)
+            for v in adj.get(u, []):
+                indeg[v] -= 1
+                if indeg[v] == 0: q.append(v)
+        done = set(order); left = [u for u in (t["uid"] for t in tasks) if u not in done]
+        if not left: break
+        broke = False
+        for u in left:
+            for pr in list(vp[u]):
+                if pr["uid"] in left:
+                    warns.append((u, tr("Dependency cycle: link {}→{} removed.").format(im.get(pr['uid'],'?'), im[u])))
+                    by[u]["preds"] = [p for p in by[u]["preds"] if p is not pr]
+                    vp[u].remove(pr); edges.discard((pr["uid"], u)); broke = True; break
+            if broke: break
+        if not broke: order.extend(left); break
+    res = {}
+    for u in order:
+        t = by[u]
+        if u in summary:
+            ch = [res[c] for c in children[u] if c in res]
+            if ch:
+                es = min(c["es_i"] for c in ch); ef = max(c["ef_i"] for c in ch); span = ef - es + 1; df = float(span)
+            else: es = ef = pi; span = 1; df = 1.0
+        else:
+            df = float(t["duration"]); span = max(1, math.ceil(df)) if df > 0 else 0; es = pi
+            back = (span - 1) if span else 0
+            for pr in vp[u]:
+                r = res.get(pr["uid"])
+                if not r: continue
+                lag = int(round(pr["lag"])); ty = pr["type"]
+                if ty == "FS": c = r["ef_i"] + (1 if r["span"] > 0 else 0) + lag
+                elif ty == "SS": c = r["es_i"] + lag
+                elif ty == "FF": c = r["ef_i"] + lag - back
+                else: c = r["es_i"] + lag - back
+                es = max(es, c)
+            ct = (t.get("constraint") or {}).get("type", "ASAP"); cd = dparse((t.get("constraint") or {}).get("date"))
+            if cd and ct != "ASAP":
+                cn = cal.idx_next(cd); cp = cal.idx_prev(cd)
+                if ct == "SNET": es = max(es, cn)
+                elif ct == "MSO":
+                    if es > cn: warns.append((u, tr("Must-Start-On conflicts with dependencies.")))
+                    es = cn
+                elif ct == "FNET": es = max(es, cp - back)
+                elif ct == "MFO":
+                    rq = cp - back
+                    if es > rq: warns.append((u, tr("Must-Finish-On conflicts with dependencies.")))
+                    es = rq
+            if t.get("manual"):
+                es = cal.idx_next(dparse(t.get("manual_start")) or pstart)
+                if vp[u]: warns.append((u, tr("Manually scheduled: predecessors do not move it.")))
+            if t["pct"] > 0 and dparse(t.get("actual_start")): es = cal.idx_next(dparse(t["actual_start"]))
+            if dparse(t.get("level_floor")) and not t.get("manual"):
+                es = max(es, cal.idx_next(dparse(t["level_floor"])))
+            ef = es + span - 1 if span else es
+            if t["pct"] >= 100 and dparse(t.get("actual_finish")): ef = cal.idx_prev(dparse(t["actual_finish"]))
+            if cd and ct == "SNLT" and es > cal.idx_prev(cd): warns.append((u, tr("Start-No-Later-Than violated.")))
+            if cd and ct == "FNLT" and ef > cal.idx_prev(cd): warns.append((u, tr("Finish-No-Later-Than violated.")))
+            if es < pi: warns.append((u, tr("Scheduled before project start.")))
+        res[u] = {"es_i": es, "ef_i": ef, "span": span, "dur_f": df, "summary": u in summary,
+                  "manual": bool(t.get("manual"))}
+    pend = max((r["ef_i"] for r in res.values()), default=pi)
+    succ = {}
+    for t in tasks:
+        for pr in vp[t["uid"]]: succ.setdefault(pr["uid"], []).append((t["uid"], pr["type"], int(round(pr["lag"]))))
+    sd = dparse(P.get("status_date")) or date.today(); si = cal.idx_prev(sd)
+    for u in reversed(order):
+        t = by[u]; r = res[u]; span = r["span"]; back = (span - 1) if span else 0; lf = pend
+        for s, ty, lag in succ.get(u, []):
+            sr = res[s]
+            if ty == "FS": c = sr["ls_i"] - (1 if span > 0 else 0) - lag
+            elif ty == "SS": c = sr["ls_i"] - lag + back
+            elif ty == "FF": c = sr["lf_i"] - lag
+            else: c = sr["lf_i"] - lag + back
+            lf = min(lf, c)
+        dl = dparse(t.get("deadline"))
+        if dl:
+            li = cal.idx_prev(dl)
+            if r["ef_i"] > li and not r["summary"]: warns.append((u, tr("Deadline missed ({}).").format(dstr(dl))))
+            lf = min(lf, li)
+        ct = (t.get("constraint") or {}).get("type", "ASAP"); cd = dparse((t.get("constraint") or {}).get("date"))
+        if cd and ct == "FNLT": lf = min(lf, cal.idx_prev(cd))
+        if cd and ct == "SNLT": lf = min(lf, cal.idx_prev(cd) + back)
+        if ct in ("MSO","MFO") or r["manual"] or (t["pct"] > 0 and t.get("actual_start")): lf = r["ef_i"]
+        p = parent.get(u)
+        if p is not None and p in res and "lf_i" in res[p]: lf = min(lf, res[p]["lf_i"])
+        ls = lf - back; r["ls_i"] = ls; r["lf_i"] = lf; r["float"] = ls - r["es_i"]
+        if not r["summary"]:
+            ff = r["float"]
+            for s, ty, lag in succ.get(u, []):
+                sr = res[s]
+                if ty == "FS": v = sr["es_i"] - r["ef_i"] - (1 if span > 0 else 0) - lag
+                elif ty == "SS": v = sr["es_i"] - r["es_i"] - lag
+                elif ty == "FF": v = sr["ef_i"] - r["ef_i"] - lag
+                else: v = sr["ef_i"] - r["es_i"] - lag
+                ff = min(ff, v)
+            r["free_float"] = ff
+            if r["float"] < 0: warns.append((u, tr("Negative float: constraint/deadline conflict.")))
+        r["crit"] = r["float"] <= thr
+    for u in order:
+        if u in summary:
+            res[u]["crit"] = any(res[c]["crit"] for c in children[u])
+            res[u]["float"] = min((res[c]["float"] for c in children[u]), default=0)
+    for u, r in res.items():
+        for k, i in (("es","es_i"),("ef","ef_i"),("ls","ls_i"),("lf","lf_i")): r[k] = cal.date(r[i])
+    byres = {r["uid"]: r for r in P["resources"]}; ab = {}
+    for a in P["assignments"]: ab.setdefault(a["task"], []).append(a)
+    def own(u):
+        t = by[u]; r = res[u]; cost = float(t.get("fixed_cost") or 0); work = 0.0
+        for a in ab.get(u, []):
+            rr = byres.get(a["res"])
+            if not rr: continue
+            if rr["type"] == "work":
+                un = a["units"] / 100.0
+                h = float(a["work"]) if a.get("work") is not None else r["dur_f"] * hpd * un
+                work += h; cost += h * rr["std_rate"] + (rr["cost_use"] if h > 0 else 0)
+            elif rr["type"] == "material": cost += a["units"] * rr["std_rate"] + rr["cost_use"]
+            else: cost += float(a["cost"] if a.get("cost") is not None else rr["cost_use"])
+        return cost, work
+    for u in order:
+        c, w = own(u)
+        if u in summary:
+            c += sum(res[k]["cost"] for k in children[u]); w += sum(res[k]["work"] for k in children[u])
+        res[u]["cost"] = c; res[u]["work"] = w
+    for u in order:
+        t = by[u]
+        if u in summary:
+            ch = children[u]; tot = sum(res[k]["span"] for k in ch)
+            res[u]["pct"] = (sum(res[k]["span"] * by[k]["pct"] for k in ch) / tot) if tot else \
+                            (sum(by[k]["pct"] for k in ch) / len(ch) if ch else 0)
+        else: res[u]["pct"] = t["pct"]
+    base = (P.get("baseline") or {}).get("tasks") or {}; pv = ev = ac = 0.0; cd = {}
+    def addc(i, k, v):
+        d = cd.setdefault(i, [0.0, 0.0, 0.0]); d[k] += v
+    for t in tasks:
+        u = t["uid"]
+        if u in summary: continue
+        r = res[u]; b = base.get(str(u)); bc = float(b.get("cost", 0)) if b else 0.0
+        r["base_cost"] = bc; r["ev"] = bc * t["pct"] / 100.0
+        r["ac"] = float(t["actual_cost"]) if t.get("actual_cost") is not None else r["cost"] * t["pct"] / 100.0
+        r["pv"] = 0.0
+        if b:
+            bs, bf = dparse(b.get("start")), dparse(b.get("finish"))
+            if bs and bf:
+                i0 = cal.idx_next(bs); i1 = max(i0, cal.idx_prev(bf)); n = i1 - i0 + 1; per = bc / n
+                r["pv"] = per * max(0, min(i1, si) - i0 + 1)
+                for i in range(i0, i1 + 1): addc(i, 0, per)
+        if t["pct"] > 0:
+            ae = min(r["ef_i"], si)
+            if ae >= r["es_i"]:
+                n = ae - r["es_i"] + 1
+                for i in range(r["es_i"], ae + 1): addc(i, 1, r["ev"] / n); addc(i, 2, r["ac"] / n)
+        pv += r["pv"]; ev += r["ev"]; ac += r["ac"]
+    leaves = [t["uid"] for t in tasks if t["uid"] not in summary]
+    cost = sum(res[u]["cost"] for u in leaves); work = sum(res[u]["work"] for u in leaves)
+    bcost = sum(res[u]["base_cost"] for u in leaves); ts = sum(res[u]["span"] for u in leaves)
+    pct = (sum(res[u]["span"] * by[u]["pct"] for u in leaves) / ts) if ts else \
+          (sum(by[u]["pct"] for u in leaves) / len(leaves) if leaves else 0)
+    sv = ev - pv; cv = ev - ac
+    spi = ev / pv if pv else None; cpi = ev / ac if ac else None
+    eac = bcost / cpi if cpi and cpi > 0 else cost
+    over = {}; ot = {}
+    for u in leaves:
+        r = res[u]
+        if r["span"] <= 0: continue
+        for a in ab.get(u, []):
+            rr = byres.get(a["res"])
+            if not rr or rr["type"] != "work": continue
+            un = a["units"] / 100.0; od = over.setdefault(a["res"], {})
+            for i in range(r["es_i"], r["ef_i"] + 1):
+                od[i] = od.get(i, 0.0) + un; ot.setdefault(a["res"], set()).add(u)
+    oi = {}
+    for ru, od in over.items():
+        mx = float(byres[ru]["max_units"]) / 100.0
+        dd = [i for i, v in od.items() if v > mx + 1e-9]
+        if dd: oi[ru] = {"days": sorted(dd), "peak": max(od[i] for i in dd), "max": mx, "tasks": sorted(ot.get(ru, []))}
+    curve = []
+    if cd:
+        i0 = min(cd); i1 = max(cd); cp = ce = ca = 0.0; step = max(1, (i1 - i0) // 500)
+        for i in range(i0, i1 + 1):
+            d = cd.get(i, [0, 0, 0]); cp += d[0]; ce += d[1]; ca += d[2]
+            if (i - i0) % step == 0 or i == i1: curve.append((i, cp, ce, ca))
+    return {"tasks": res, "order": order, "children": children, "parent": parent, "summary": summary,
+            "by": by, "byres": byres, "asg_by": ab, "id_map": im, "wbs": wbs, "cal": cal, "ww": ww,
+            "hol": hol, "pstart": pstart, "pi": pi, "finish": cal.date(pend), "pend": pend, "status_i": si,
+            "status_d": sd, "cost": cost, "work": work, "base_cost": bcost, "pv": pv, "ev": ev, "ac": ac,
+            "sv": sv, "cv": cv, "spi": spi, "cpi": cpi, "eac": eac, "pct": pct, "curve": curve,
+            "over": over, "over_info": oi, "warns": warns,
+            "crit_count": sum(1 for u in leaves if res[u]["crit"]), "valid_preds": vp, "succ_links": succ}
+
+def set_baseline(P, s):
+    P["baseline"] = {"set": NOW_ISO(), "tasks": {str(u): {"start": r["es"].isoformat(),
+        "finish": r["ef"].isoformat(), "duration": r["dur_f"], "cost": r["cost"]} for u, r in s["tasks"].items()}}
+
+def level_resources(P, within=True):
+    moved = {}; unres = []; skip = set()
+    for _ in range(400):
+        s = schedule(P); conf = None
+        for ru, info in s["over_info"].items():
+            if ru not in skip: conf = (ru, info["days"][0]); break
+        if not conf: break
+        ru, day = conf; act = []
+        for u in s["order"]:
+            if u in s["summary"]: continue
+            r = s["tasks"][u]
+            if r["span"] > 0 and r["es_i"] <= day <= r["ef_i"] and any(a["res"] == ru for a in s["asg_by"].get(u, [])):
+                act.append(u)
+        if len(act) < 2: skip.add(ru); continue
+        by = s["by"]
+        cands = sorted(act, key=lambda u: (1 if (within and s["tasks"][u]["crit"]) else 0,
+                                           by[u].get("priority", 500), -s["tasks"][u]["es_i"]))
+        victim = next((u for u in cands if not (within and s["tasks"][u]["crit"]) and not by[u].get("manual")), None)
+        if victim is None: skip.add(ru); unres.append(ru); continue
+        keep = max((u for u in act if u != victim), key=lambda u: (by[u].get("priority", 500), s["tasks"][u]["ef_i"]))
+        fi = s["tasks"][keep]["ef_i"] + 1
+        cur = by[victim].get("level_floor")
+        ci = s["cal"].idx_next(dparse(cur)) if cur else -10**9
+        if fi <= max(ci, s["tasks"][victim]["es_i"]): skip.add(ru); unres.append(ru); continue
+        by[victim]["level_floor"] = s["cal"].date(fi).isoformat(); moved[victim] = by[victim]["level_floor"]
+    return moved, unres
+
+# ------------------------------------------------------------------ XML / CSV
+def _pt(days, hpd):
+    h = float(days) * hpd
+    return f"PT{int(h)}H{int(round((h - int(h)) * 60))}M0S"
+
+def _ppt(s, hpd):
+    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?", s or "")
+    if not m: return 0.0
+    return (float(m.group(1) or 0) + float(m.group(2) or 0) / 60 + float(m.group(3) or 0) / 3600) / hpd
+
+def export_xml(P, path):
+    s = schedule(P); hpd = P["hours_per_day"]
+    root = ET.Element("Project", xmlns="http://schemas.microsoft.com/project")
+    def sub(p, t, v=None):
+        e = ET.SubElement(p, t)
+        if v is not None: e.text = str(v)
+        return e
+    sub(root,"Name",P["name"]); sub(root,"Title",P["name"]); sub(root,"Manager",P.get("manager",""))
+    sub(root,"StartDate",P["start"]+"T08:00:00"); sub(root,"FinishDate",s["finish"].isoformat()+"T17:00:00")
+    sub(root,"ScheduleFromStart",1); sub(root,"MinutesPerDay",int(hpd*60))
+    sub(root,"MinutesPerWeek",int(hpd*60*len(P["workweek"])))
+    c = sub(sub(root,"Calendars"),"Calendar"); sub(c,"UID",1); sub(c,"Name","Standard"); sub(c,"IsBaseCalendar",1)
+    wds = sub(c,"WeekDays")
+    for i in range(7):
+        w = sub(wds,"WeekDay"); sub(w,"DayType",i+1); sub(w,"DayWorking",1 if i in P["workweek"] else 0)
+    sub(root,"CalendarUID",1); ts = sub(root,"Tasks")
+    ctm = {"ASAP":0,"MSO":2,"MFO":3,"SNET":4,"SNLT":5,"FNET":6,"FNLT":7}; ltm = {"FF":0,"FS":1,"SF":2,"SS":3}
+    for i, t in enumerate(P["tasks"], 1):
+        r = s["tasks"][t["uid"]]; e = sub(ts,"Task")
+        sub(e,"UID",t["uid"]); sub(e,"ID",i); sub(e,"Name",t["name"]); sub(e,"OutlineLevel",t["level"])
+        sub(e,"OutlineNumber",s["wbs"][t["uid"]]); sub(e,"Summary",1 if t["uid"] in s["summary"] else 0)
+        sub(e,"Milestone",1 if r["span"]==0 else 0); sub(e,"Manual",1 if t.get("manual") else 0)
+        sub(e,"Start",r["es"].isoformat()+"T08:00:00"); sub(e,"Finish",r["ef"].isoformat()+"T17:00:00")
+        sub(e,"Duration",_pt(r["dur_f"],hpd)); sub(e,"PercentComplete",int(round(t["pct"])))
+        sub(e,"Priority",t.get("priority",500)); sub(e,"Critical",1 if r["crit"] else 0)
+        sub(e,"TotalSlack",int(r["float"]*hpd*60)); sub(e,"FixedCost",t.get("fixed_cost",0))
+        if t.get("notes"): sub(e,"Notes",t["notes"])
+        if t.get("deadline"): sub(e,"Deadline",t["deadline"]+"T17:00:00")
+        ct = (t.get("constraint") or {}).get("type","ASAP"); sub(e,"ConstraintType",ctm.get(ct,0))
+        if ct != "ASAP" and (t.get("constraint") or {}).get("date"):
+            sub(e,"ConstraintDate",t["constraint"]["date"]+"T08:00:00")
+        if t.get("actual_start"): sub(e,"ActualStart",t["actual_start"]+"T08:00:00")
+        if t.get("actual_finish"): sub(e,"ActualFinish",t["actual_finish"]+"T17:00:00")
+        for pr in t["preds"]:
+            pl = sub(e,"PredecessorLink"); sub(pl,"PredecessorUID",pr["uid"]); sub(pl,"Type",ltm[pr["type"]])
+            sub(pl,"LinkLag",int(round(pr["lag"]*hpd*60*10)))
+        b = (P.get("baseline") or {}).get("tasks",{}).get(str(t["uid"]))
+        if b:
+            bl = sub(e,"Baseline"); sub(bl,"Number",0); sub(bl,"Start",b["start"]+"T08:00:00")
+            sub(bl,"Finish",b["finish"]+"T17:00:00"); sub(bl,"Duration",_pt(b.get("duration",0),hpd))
+            sub(bl,"Cost",b.get("cost",0))
+    rs = sub(root,"Resources"); rtm = {"material":0,"work":1,"cost":2}
+    for i, r in enumerate(P["resources"], 1):
+        e = sub(rs,"Resource"); sub(e,"UID",r["uid"]); sub(e,"ID",i); sub(e,"Name",r["name"])
+        sub(e,"Type",rtm.get(r["type"],1)); sub(e,"Group",r.get("group","")); sub(e,"StandardRate",r["std_rate"])
+        sub(e,"OvertimeRate",r.get("ovt_rate",0)); sub(e,"CostPerUse",r.get("cost_use",0))
+        sub(e,"MaxUnits",r["max_units"]/100.0)
+        if r["type"]=="material": sub(e,"MaterialLabel",r.get("label",""))
+    as_ = sub(root,"Assignments")
+    for a in P["assignments"]:
+        e = sub(as_,"Assignment"); sub(e,"UID",a["uid"]); sub(e,"TaskUID",a["task"]); sub(e,"ResourceUID",a["res"])
+        sub(e,"Units",a["units"]/100.0 if s["byres"][a["res"]]["type"]=="work" else a["units"])
+        if a.get("work") is not None: sub(e,"Work",_pt(a["work"]/hpd,hpd))
+        if a.get("cost") is not None: sub(e,"Cost",a["cost"])
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+def import_xml(text):
+    root = ET.fromstring(text); ns = root.tag.split("}")[0]+"}" if root.tag.startswith("{") else ""
+    def g(e, t, d=""):
+        x = e.find(ns+t); return x.text if x is not None and x.text is not None else d
+    P = blank_project(); P["name"] = g(root,"Name",g(root,"Title","Imported")); P["manager"] = g(root,"Manager")
+    if dparse(g(root,"StartDate")[:10]): P["start"] = g(root,"StartDate")[:10]
+    hpd = P["hours_per_day"] = max(1.0, pnum(g(root,"MinutesPerDay"),480)/60.0)
+    for c in root.iter(ns+"Calendar"):
+        if g(c,"IsBaseCalendar")=="1":
+            ww = [int(g(w,"DayType","1"))-1 for w in c.iter(ns+"WeekDay")
+                  if g(w,"DayWorking")=="1" and 1 <= int(g(w,"DayType","1")) <= 7]
+            if ww: P["workweek"] = sorted(set(ww))
+            break
+    ctm = {0:"ASAP",2:"MSO",3:"MFO",4:"SNET",5:"SNLT",6:"FNET",7:"FNLT"}; ltm = {0:"FF",1:"FS",2:"SF",3:"SS"}
+    for e in root.iter(ns+"Task"):
+        uid = int(g(e,"UID","0") or 0)
+        if not uid: continue
+        t = mk_task(P, g(e,"Name","Task"), _ppt(g(e,"Duration"),hpd), int(g(e,"OutlineLevel","1") or 1),
+                    [], pnum(g(e,"PercentComplete"),0))
+        t["uid"] = uid; P["seq"] = max(P["seq"],uid); t["manual"] = g(e,"Manual")=="1"
+        if t["manual"]: t["manual_start"] = g(e,"Start")[:10] or None
+        t["priority"] = int(pnum(g(e,"Priority"),500)); t["fixed_cost"] = pnum(g(e,"FixedCost"),0)
+        t["notes"] = g(e,"Notes")
+        if dparse(g(e,"Deadline")[:10]): t["deadline"] = g(e,"Deadline")[:10]
+        ct = ctm.get(int(g(e,"ConstraintType","0") or 0),"ASAP"); cd = g(e,"ConstraintDate")[:10]
+        t["constraint"] = {"type":ct,"date":cd if dparse(cd) else None}
+        if dparse(g(e,"ActualStart")[:10]): t["actual_start"] = g(e,"ActualStart")[:10]
+        if dparse(g(e,"ActualFinish")[:10]): t["actual_finish"] = g(e,"ActualFinish")[:10]
+        for pl in e.findall(ns+"PredecessorLink"):
+            pu = int(g(pl,"PredecessorUID","0") or 0)
+            if pu: t["preds"].append({"uid":pu,"type":ltm.get(int(g(pl,"Type","1") or 1),"FS"),
+                                      "lag":pnum(g(pl,"LinkLag"),0)/(10*60*hpd)})
+        P["tasks"].append(t)
+    rtm = {0:"material",1:"work",2:"cost"}
+    for e in root.iter(ns+"Resource"):
+        uid = int(g(e,"UID","0") or 0)
+        if not uid or not g(e,"Name"): continue
+        r = mk_res(P, g(e,"Name"), rtm.get(int(g(e,"Type","1") or 1),"work"), pnum(g(e,"StandardRate"),0),
+                   pnum(g(e,"MaxUnits"),1)*100, g(e,"Group"), g(e,"MaterialLabel"), pnum(g(e,"CostPerUse"),0))
+        r["uid"] = uid; r["ovt_rate"] = pnum(g(e,"OvertimeRate"),0)
+        P["seq"] = max(P["seq"],uid); P["resources"].append(r)
+    for e in root.iter(ns+"Assignment"):
+        tu = int(g(e,"TaskUID","0") or 0); ru = int(g(e,"ResourceUID","0") or 0)
+        if not tu or ru <= 0: continue
+        rt = next((r["type"] for r in P["resources"] if r["uid"]==ru),"work"); un = pnum(g(e,"Units"),1)
+        a = mk_asg(P, tu, ru, un*100 if rt=="work" else un)
+        if g(e,"Work"): a["work"] = _ppt(g(e,"Work"),hpd)*hpd
+        if g(e,"Cost"): a["cost"] = pnum(g(e,"Cost"),0)
+        P["assignments"].append(a)
+    bl = {}
+    for e in root.iter(ns+"Task"):
+        uid = int(g(e,"UID","0") or 0)
+        for b in e.findall(ns+"Baseline"):
+            if g(b,"Number","0")=="0" and dparse(g(b,"Start")[:10]) and dparse(g(b,"Finish")[:10]):
+                bl[str(uid)] = {"start":g(b,"Start")[:10],"finish":g(b,"Finish")[:10],
+                                "duration":_ppt(g(b,"Duration"),hpd),"cost":pnum(g(b,"Cost"),0)}
+    if bl: P["baseline"] = {"set":NOW_ISO(),"tasks":bl}
+    return normalize_project(P)
+
+CSV_COLS = ["ID","WBS","Name","Level","Duration","Start","Finish","Predecessors","PercentComplete",
+            "Resources","Cost","Float","Critical","Deadline","Notes"]
+
+def export_csv(P, path):
+    s = schedule(P)
+    with open(path,"w",encoding="utf-8-sig",newline="") as f:
+        w = csv.writer(f, delimiter=";"); w.writerow(CSV_COLS)
+        for i, t in enumerate(P["tasks"], 1):
+            r = s["tasks"][t["uid"]]; nm = []
+            for a in s["asg_by"].get(t["uid"], []):
+                rr = s["byres"].get(a["res"])
+                if not rr: continue
+                if rr["type"]=="work" and a["units"]!=100: nm.append(f"{rr['name']} [{a['units']:g}%]")
+                elif rr["type"]=="material": nm.append(f"{rr['name']} [{a['units']:g} {rr.get('label','')}]")
+                else: nm.append(rr["name"])
+            w.writerow([i,s["wbs"][t["uid"]],t["name"],t["level"],dur_str(r["dur_f"]),r["es"].isoformat(),
+                        r["ef"].isoformat(),";".join(pred_str(p,s["id_map"]) for p in t["preds"]),
+                        f"{t['pct']:g}",";".join(nm),f"{r['cost']:.2f}",r["float"],
+                        "yes" if r["crit"] else "no",t.get("deadline") or "",t.get("notes","")])
+
+def import_csv(text):
+    lines = [l for l in text.lstrip("\ufeff").splitlines() if l.strip()]
+    if not lines: raise ValueError("Empty file")
+    dl = ";" if lines[0].count(";") >= lines[0].count(",") else ","
+    rows = list(csv.reader(lines, delimiter=dl)); hdr = [h.strip().lower() for h in rows[0]]
+    def col(*ns):
+        for n in ns:
+            for i, h in enumerate(hdr):
+                if h == n: return i
+        for n in ns:
+            for i, h in enumerate(hdr):
+                if n in h: return i
+        return None
+    cn = col("name","task","task name","descripcion","description","concepto")
+    cd = col("duration","dur","duracion"); cl = col("level","outline level","nivel")
+    cw = col("wbs","outline number","edt"); cp = col("predecessors","pred","predecesoras")
+    cc = col("percentcomplete","percent complete","% complete","percent","avance")
+    cdz = col("deadline","fecha limite"); cno = col("notes","notas"); cfc = col("fixed cost","costo fijo")
+    start = 1 if cn is not None else 0; cn = cn if cn is not None else 0
+    P = blank_project(); P["name"] = "Imported CSV"; week = len(P["workweek"]); raw = []
+    for r in rows[start:]:
+        if not r or not r[cn].strip(): continue
+        cell = lambda i: r[i].strip() if i is not None and i < len(r) else ""
+        lv = int(pnum(cell(cl),1) or 1); w = cell(cw)
+        if w and "." in w: lv = len(w.split("."))
+        d = dur_parse(cell(cd), week); d = 1.0 if d is None else d
+        t = mk_task(P, cell(cn), d, lv, [], pnum(cell(cc),0) or 0)
+        dd = dparse(cell(cdz))
+        if dd: t["deadline"] = dd.isoformat()
+        t["notes"] = cell(cno); t["fixed_cost"] = pnum(cell(cfc),0) or 0
+        raw.append((t, cell(cp))); P["tasks"].append(t)
+    idu = {i+1: t["uid"] for i, (t, _) in enumerate(raw)}
+    for t, ps in raw:
+        for tok in re.split(r"[;,]", ps):
+            pr = parse_pred_token(tok, idu)
+            if pr: t["preds"].append(pr)
+    return normalize_project(P)
+
+# ------------------------------------------------------------------ PDF
+_LAT_MAP = str.maketrans({"€":"EUR","—":"-","–":"-","→":"->","≤":"<=","≥":">=","…":"...",
+                          "«":'"',"»":'"',"“":'"',"”":'"',"‘":"'","’":"'","•":"-"})
+def _lat(s): return str(s).translate(_LAT_MAP).encode("latin-1","replace").decode("latin-1")
+
+class MiniPDF:
+    def __init__(self, w=842, h=595):
+        self.W, self.H = w, h; self.pages = []; self.cur = None; self.add_page()
+    def add_page(self): self.cur = []; self.pages.append(self.cur)
+    def page_no(self): return len(self.pages)
+    def page_size(self): return self.W, self.H
+    def _e(self, s): return _lat(s).replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+    def text(self, x, y, s, size=9, bold=False, color=(0,0,0)):
+        r,g,b = [c/255 for c in color]
+        self.cur.append(f"BT /F{'2' if bold else '1'} {size} Tf {r:.3f} {g:.3f} {b:.3f} rg "
+                        f"{x:.2f} {self.H-y-size*0.82:.2f} Td ({self._e(s)}) Tj ET")
+    def rect(self, x, y, w, h, fill=None, draw=None, width=0.5):
+        o = []
+        if fill: o.append("%.3f %.3f %.3f rg" % tuple(c/255 for c in fill))
+        if draw: o.append("%.3f %.3f %.3f RG" % tuple(c/255 for c in draw))
+        o.append(f"{width} w {x:.2f} {self.H-y-h:.2f} {w:.2f} {h:.2f} re " +
+                 ("B" if fill and draw else "f" if fill else "S"))
+        self.cur.append(" ".join(o))
+    def line(self, x1, y1, x2, y2, color=(0,0,0), width=0.5):
+        r,g,b = [c/255 for c in color]
+        self.cur.append(f"{r:.3f} {g:.3f} {b:.3f} RG {width} w {x1:.2f} {self.H-y1:.2f} m {x2:.2f} {self.H-y2:.2f} l S")
+    def poly(self, pts, fill=None, draw=None):
+        o = []
+        if fill: o.append("%.3f %.3f %.3f rg" % tuple(c/255 for c in fill))
+        if draw: o.append("%.3f %.3f %.3f RG" % tuple(c/255 for c in draw))
+        for i,(x,y) in enumerate(pts): o.append(f"{x:.2f} {self.H-y:.2f} " + ("m" if i==0 else "l"))
+        o.append("B" if fill and draw else "f" if fill else "s"); self.cur.append(" ".join(o))
+    def width(self, s, size=9, bold=False): return len(_lat(s))*size*(0.55 if bold else 0.5)
+    def save(self, path):
+        objs = []; n = len(self.pages)
+        objs.append("<< /Type /Catalog /Pages 2 0 R >>")
+        objs.append("<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join(f"{5+i*2} 0 R" for i in range(n)), n))
+        objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+        for i, c in enumerate(self.pages):
+            st = "\n".join(c).encode("latin-1","replace")
+            objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self.W} {self.H}] "
+                        f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {6+i*2} 0 R >>")
+            objs.append(b"<< /Length " + str(len(st)).encode() + b" >>\nstream\n" + st + b"\nendstream")
+        out = io.BytesIO(); out.write(b"%PDF-1.4\n"); off = []
+        for i, b in enumerate(objs, 1):
+            off.append(out.tell())
+            if isinstance(b, str): b = b.encode("latin-1","replace")
+            out.write(f"{i} 0 obj\n".encode() + b + b"\nendobj\n")
+        x = out.tell(); out.write(f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode())
+        for o in off: out.write(f"{o:010d} 00000 n \n".encode())
+        out.write(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF".encode())
+        with open(path,"wb") as f: f.write(out.getvalue())
+
+class FpdfAdapter:
+    def __init__(self, paper="A4"):
+        from fpdf import FPDF
+        self.pdf = FPDF(orientation="L", unit="pt", format=paper)
+        self.pdf.set_auto_page_break(False); self.pdf.set_margins(0,0); self.add_page()
+    def add_page(self): self.pdf.add_page()
+    def page_no(self): return self.pdf.page_no()
+    def page_size(self): return self.pdf.w, self.pdf.h
+    def text(self, x, y, s, size=9, bold=False, color=(0,0,0)):
+        self.pdf.set_font("Helvetica","B" if bold else "",size); self.pdf.set_text_color(*color)
+        self.pdf.text(x, y+size*0.82, _lat(s))
+    def rect(self, x, y, w, h, fill=None, draw=None, width=0.5):
+        self.pdf.set_line_width(width)
+        if fill: self.pdf.set_fill_color(*fill)
+        if draw: self.pdf.set_draw_color(*draw)
+        self.pdf.rect(x,y,w,h,"DF" if fill and draw else "F" if fill else "D")
+    def line(self, x1,y1,x2,y2,color=(0,0,0),width=0.5):
+        self.pdf.set_draw_color(*color); self.pdf.set_line_width(width); self.pdf.line(x1,y1,x2,y2)
+    def poly(self, pts, fill=None, draw=None):
+        if fill: self.pdf.set_fill_color(*fill)
+        if draw: self.pdf.set_draw_color(*draw)
+        self.pdf.polygon(pts,"DF" if fill and draw else "F" if fill else "D")
+    def width(self, s, size=9, bold=False):
+        self.pdf.set_font("Helvetica","B" if bold else "",size); return self.pdf.get_string_width(_lat(s))
+    def save(self, path): self.pdf.output(path)
+
+def make_pdf(paper):
+    try: return FpdfAdapter(paper), "fpdf2"
+    except Exception: return MiniPDF(*((1191,842) if paper=="A3" else (842,595))), "built-in"
+
+def _tr(pdf, s, mw, size, bold=False):
+    s = str(s)
+    if pdf.width(s,size,bold) <= mw: return s
+    while s and pdf.width(s+"..",size,bold) > mw: s = s[:-1]
+    return s+".."
+
+def build_pdf(P, path, o, money):
+    s = schedule(P); pdf, eng = make_pdf(o.get("paper","A4"))
+    W,H = pdf.page_size(); M = 36; UW = W-2*M; y = M
+    def foot():
+        pdf.text(W-M-90,H-20,tr("Page {}").format(pdf.page_no()),8,color=(120,120,120))
+        pdf.text(M,H-20,f"{APP_NAME} {VERSION} — {P['name']}",8,color=(120,120,120))
+    def np():
+        foot(); pdf.add_page(); return M
+    def ens(h):
+        nonlocal y
+        if y+h > H-34: y = np()
+    pdf.text(M,y,P["name"],16,True); y += 22
+    pdf.text(M,y,f"{tr('Manager')}: {P.get('manager') or '—'}   {tr('Start')}: {dstr(s['pstart'])}   "
+                 f"{tr('Finish')}: {dstr(s['finish'])}   {tr('Status date…').rstrip('…')}: {dstr(s['status_d'])}   "
+                 f"{tr('Currency')}: {P['currency']}   {tr('Generated')}: {NOW_ISO()}",9); y += 14
+    pdf.text(M,y,f"{tr('Tasks')}: {len(P['tasks'])}   {tr('Critical')}: {s['crit_count']}   "
+                 f"{tr('Complete')}: {s['pct']:.1f}%   {tr('Cost')}: {money(s['cost'])}   "
+                 f"{tr('Baseline cost')}: {money(s['base_cost']) if P.get('baseline') else '—'}",9); y += 18
+    if o.get("ev") and P.get("baseline"):
+        pdf.text(M,y,tr("Earned value"),11,True); y += 14
+        f2 = lambda v: f"{v:.2f}" if v is not None else "—"
+        pdf.text(M,y,f"PV {money(s['pv'])}   EV {money(s['ev'])}   AC {money(s['ac'])}   SV {money(s['sv'])}   "
+                     f"CV {money(s['cv'])}   SPI {f2(s['spi'])}   CPI {f2(s['cpi'])}   EAC {money(s['eac'])}",9); y += 16
+    if o.get("table"):
+        cols = [("ID",26),("WBS",42),(tr("Task"),236),(tr("Dur"),36),(tr("Start"),60),(tr("Finish"),60),
+                ("%",30),(tr("Cost"),76),(tr("Resources"),UW-566)]
+        def th():
+            nonlocal y
+            ens(16); pdf.rect(M,y,UW,13,fill=(230,230,230)); x = M
+            for n,w in cols: pdf.text(x+3,y+2.5,n,8,True); x += w
+            y += 14
+        th()
+        for i,t in enumerate(P["tasks"],1):
+            if y+12 > H-34: y = np(); th()
+            r = s["tasks"][t["uid"]]; sm = t["uid"] in s["summary"]
+            nm = ", ".join(s["byres"][a["res"]]["name"] for a in s["asg_by"].get(t["uid"],[]) if a["res"] in s["byres"])
+            vals = [str(i),s["wbs"][t["uid"]],"  "*(t["level"]-1)+t["name"],dur_str(r["dur_f"]),
+                    dstr(r["es"]),dstr(r["ef"]),f"{r['pct']:.0f}",money(r["cost"]),nm]
+            x = M
+            for (n,w),v in zip(cols,vals):
+                b = sm and n in (tr("Task"),"WBS")
+                cl = (180,40,40) if (n==tr("Task") and r["crit"] and not sm) else (0,0,0)
+                pdf.text(x+3,y+1.5,_tr(pdf,v,w-6,8,b),8,b,cl); x += w
+            pdf.line(M,y+11.5,M+UW,y+11.5,(225,225,225),0.4); y += 12
+        y += 8
+    if o.get("gantt") and P["tasks"]:
+        org = min(s["pstart"], min(r["es"] for r in s["tasks"].values())) - timedelta(days=2)
+        end = max(s["finish"], s["status_d"]) + timedelta(days=4); span = (end-org).days+1
+        pp = 84 if W < 1000 else 120; rh = 13; hh = 40
+        rp = max(5,int((H-M-hh-40)/rh))
+        chunks = [(org+timedelta(days=i), min(pp,span-i)) for i in range(0,span,pp)]
+        vis = list(P["tasks"])
+        for d0,nd in chunks:
+            for r0 in range(0,len(vis),rp):
+                y = np()
+                pdf.text(M,y,tr("Gantt — {} to {}").format(dstr(d0),dstr(d0+timedelta(days=nd-1))),11,True); y += 16
+                px = UW/nd; top = y; d = d0.replace(day=1)
+                while d <= d0+timedelta(days=nd):
+                    nx = (d.replace(day=28)+timedelta(days=4)).replace(day=1)
+                    x0 = max(0,(d-d0).days)*px; x1 = min(nd,(nx-d0).days)*px
+                    if x1 > x0:
+                        pdf.rect(M+x0,top,x1-x0,12,draw=(200,200,200)); pdf.text(M+x0+3,top+1.5,d.strftime("%b %Y"),8,True)
+                    d = nx
+                for k in range(0,nd,7):
+                    pdf.text(M+k*px+1,top+14,(d0+timedelta(days=k)).strftime("%d"),7,color=(110,110,110))
+                y = top+hh-12; blk = vis[r0:r0+rp]
+                for j,t in enumerate(blk):
+                    ry = y+j*rh
+                    pdf.line(M,ry+rh-1,M+UW,ry+rh-1,(235,235,235),0.3)
+                    pdf.text(M+2,ry+2,_tr(pdf,f"{r0+j+1}. {t['name']}",150,7),7)
+                gx = M+160; gw = UW-160; px = gw/nd
+                for j,t in enumerate(blk):
+                    r = s["tasks"][t["uid"]]; ry = y+j*rh+3
+                    b0 = (r["es"]-d0).days*px; b1 = ((r["ef"]-d0).days+1)*px
+                    if b1 < 0 or b0 > gw: continue
+                    b0 = max(0,b0); b1 = min(gw,b1)
+                    if t["uid"] in s["summary"]: pdf.rect(gx+b0,ry+2,max(2,b1-b0),3,fill=(43,43,43))
+                    elif r["span"]==0:
+                        cx = gx+b0+px/2; cy = ry+4
+                        pdf.poly([(cx,cy-4),(cx+4,cy),(cx,cy+4),(cx-4,cy)],fill=(201,59,59) if r["crit"] else (43,43,43))
+                    else:
+                        pdf.rect(gx+b0,ry,max(2,b1-b0),7,fill=(201,59,59) if r["crit"] else (63,111,181))
+                        if r["pct"]>0: pdf.rect(gx+b0,ry+2,max(1,(b1-b0)*r["pct"]/100),3,fill=(29,63,110))
+                ti = (s["status_d"]-d0).days
+                if 0 <= ti < nd:
+                    pdf.line(gx+ti*px+px/2,y-4,gx+ti*px+px/2,y+len(blk)*rh,(30,125,50),0.8)
+                y += len(blk)*rh+6
+                pdf.text(M,y,tr("Blue: normal   Red: critical   Black band: summary   Diamond: milestone   "
+                                "Dark inner bar: progress   Green line: status date"),7,color=(110,110,110))
+    if o.get("resources") and P["resources"]:
+        y = np(); pdf.text(M,y,tr("Resources"),12,True); y += 18
+        cols = [(tr("Name"),200),(tr("Type"),60),(tr("Group"),90),(tr("Std rate"),70),(tr("Max units"),64),
+                (tr("Work (h)"),70),(tr("Cost"),90),(tr("Overallocated"),UW-644)]
+        pdf.rect(M,y,UW,13,fill=(230,230,230)); x = M
+        for n,w in cols: pdf.text(x+3,y+2.5,n,8,True); x += w
+        y += 14; rw = {}; rc = {}
+        for a in P["assignments"]:
+            rr = s["byres"].get(a["res"]); r = s["tasks"].get(a["task"])
+            if not rr or not r: continue
+            if rr["type"]=="work":
+                h = float(a["work"]) if a.get("work") is not None else r["dur_f"]*P["hours_per_day"]*a["units"]/100
+                rw[a["res"]] = rw.get(a["res"],0)+h; rc[a["res"]] = rc.get(a["res"],0)+h*rr["std_rate"]
+            elif rr["type"]=="material": rc[a["res"]] = rc.get(a["res"],0)+a["units"]*rr["std_rate"]
+            else: rc[a["res"]] = rc.get(a["res"],0)+float(a.get("cost") if a.get("cost") is not None else rr["cost_use"])
+        for r in P["resources"]:
+            if y+12 > H-34: y = np()
+            ov = tr("yes").upper() if r["uid"] in s["over_info"] else ""
+            vals = [r["name"],tr(r["type"]),r.get("group",""),money(r["std_rate"]),
+                    f"{r['max_units']:g}%" if r["type"]=="work" else "—",
+                    f"{rw.get(r['uid'],0):.1f}" if r["type"]=="work" else "—",money(rc.get(r["uid"],0)),ov]
+            x = M
+            for (n,w),v in zip(cols,vals):
+                cl = (180,40,40) if n==tr("Overallocated") and v else (0,0,0)
+                pdf.text(x+3,y+1.5,_tr(pdf,v,w-6,8),8,False,cl); x += w
+            pdf.line(M,y+11.5,M+UW,y+11.5,(225,225,225),0.4); y += 12
+    if o.get("warns") and s["warns"]:
+        y = np() if y > H-120 else y+10
+        pdf.text(M,y,tr("Warnings & diagnostics"),12,True); y += 16
+        for u,m in s["warns"][:120]:
+            if y+11 > H-34: y = np()
+            pdf.text(M,y,_tr(pdf,f"[{s['id_map'].get(u,'?')}] {s['by'].get(u,{}).get('name','?')}: {m}",UW,8),8)
+            y += 11
+    foot(); pdf.save(path); return eng
+
+# ------------------------------------------------------------------ network
+def http_get(url, timeout=10, max_bytes=2_000_000, data=None, ctype=None):
+    h = {"User-Agent":UA,"Accept":"application/json, text/html, */*","Accept-Encoding":"gzip"}
+    if ctype: h["Content-Type"] = ctype
+    with urllib.request.urlopen(urllib.request.Request(url, headers=h, data=data), timeout=timeout, context=SSL_CTX) as r:
+        raw = r.read(max_bytes)
+        if "gzip" in (r.headers.get("Content-Encoding") or "").lower():
+            try: raw = gzip.decompress(raw)
+            except Exception:
+                try: raw = zlib.decompressobj(16+zlib.MAX_WBITS).decompress(raw)
+                except Exception: pass
+        return raw.decode("utf-8", errors="replace"), r.getcode()
+
+def cache_get(k, ttl):
+    d = load_json(os.path.join(DATA_DIR,"cache",k+".json"), None)
+    return d.get("data") if d and time.time()-d.get("ts",0) < ttl else None
+
+def cache_set(k, d): save_json(os.path.join(DATA_DIR,"cache",k+".json"), {"ts":time.time(),"data":d})
+
+def sniff_project(text):
+    t = text.lstrip("\ufeff \t\r\n")
+    if t.startswith("{"):
+        P = json.loads(t)
+        if "tasks" in P: return normalize_project(P)
+        if "chapters" in P: return import_qto(t)[0]
+        raise ValueError("JSON is not a project file")
+    if t.startswith("<"): return import_xml(t)
+    return import_csv(t)
+
+# ------------------------------------------------------------------ widget helpers
+def L(f, t, r, c, cs=1, **kw):
+    w = ttk.Label(f, text=tr(t)); w.grid(row=r, column=c, columnspan=cs, sticky="w", **kw); return w
+
+def E(f, r, c, width=12, val="", cs=1):
+    w = ttk.Entry(f, width=width); w.grid(row=r, column=c, columnspan=cs, sticky="w"); w.insert(0,str(val)); return w
+
+def B(f, t, cmd, side="left", width=None, **kw):
+    w = ttk.Button(f, text=tr(t), command=cmd)
+    if width is not None: w.configure(width=width)
+    w.pack(side=side, **kw); return w
+
+def CB(f, vals, r, c, width=10, val=""):
+    w = ttk.Combobox(f, state="readonly", width=width, values=vals); w.grid(row=r,column=c,sticky="w")
+    if val: w.set(val)
+    return w
+
+def info(t, m, parent=None): messagebox.showinfo(tr(t), tr(m), parent=parent)
+def err(t, m, parent=None): messagebox.showerror(tr(t), tr(m), parent=parent)
+def ask(t, m, parent=None): return messagebox.askyesno(tr(t), tr(m), parent=parent)
+
+# ------------------------------------------------------------------ dialogs
+class TaskDialog(tk.Toplevel):
+    def __init__(self, app, t):
+        super().__init__(app.root); self.app = app; self.task = t; self.result = None
+        self.title(tr("Task")+" — "+t["name"]); self.transient(app.root); self.grab_set(); self.geometry("700x540")
+        nb = ttk.Notebook(self); nb.pack(fill="both", expand=True, padx=8, pady=8)
+        g = ttk.Frame(nb, padding=10); nb.add(g, text=tr("General"))
+        L(g,"Name",0,0); self.name = E(g,0,1,52,t["name"],cs=3)
+        L(g,"Duration",1,0); self.dur = E(g,1,1,10,dur_str(t["duration"]))
+        self.ms = tk.BooleanVar(value=t["duration"]<=0)
+        ttk.Checkbutton(g,text=tr("Milestone"),variable=self.ms,
+            command=lambda: self.dur.configure(state="disabled" if self.ms.get() else "normal")).grid(row=1,column=2,sticky="w")
+        if self.ms.get(): self.dur.configure(state="disabled")
+        L(g,"% complete",2,0); self.pct = E(g,2,1,10,f"{t['pct']:g}")
+        L(g,"Priority",2,2); self.prio = E(g,2,3,8,t.get("priority",500))
+        self.manual = tk.BooleanVar(value=bool(t.get("manual")))
+        ttk.Checkbutton(g,text=tr("Manually scheduled"),variable=self.manual).grid(row=3,column=0,columnspan=2,sticky="w")
+        L(g,"Manual start",4,0); self.mstart = E(g,4,1,14,t.get("manual_start") or "")
+        L(g,"Deadline",5,0); self.deadline = E(g,5,1,14,t.get("deadline") or "")
+        L(g,"Fixed cost",5,2); self.fc = E(g,5,3,10,f"{t.get('fixed_cost',0):g}")
+        L(g,"Dates: YYYY-MM-DD or DD/MM/YYYY. Durations: 4d, 2w, 0.5",6,0,cs=4,pady=(8,0))
+        p = ttk.Frame(nb, padding=8); nb.add(p, text=tr("Predecessors"))
+        self.preds = [dict(x) for x in t["preds"]]
+        self.ptree = ttk.Treeview(p, columns=("id","name","type","lag"), show="headings", height=7)
+        for c,w,lb in (("id",40,"ID"),("name",320,"Name"),("type",60,"Type"),("lag",70,"Lag")):
+            self.ptree.heading(c,text=tr(lb)); self.ptree.column(c,width=w)
+        self.ptree.pack(fill="both",expand=True)
+        pf = ttk.Frame(p); pf.pack(fill="x",pady=4)
+        ttk.Label(pf,text=tr("Task")).pack(side="left")
+        ex = {t["uid"], *descendants(app.P, t["uid"])}
+        self.pool = [(x["uid"], f"{app.sched['id_map'][x['uid']]} — {x['name']}")
+                     for x in app.P["tasks"] if x["uid"] not in ex]
+        self.pcb = ttk.Combobox(pf,state="readonly",width=34,values=[x[1] for x in self.pool]); self.pcb.pack(side="left",padx=4)
+        if self.pool: self.pcb.current(0)
+        self.ptype = ttk.Combobox(pf,state="readonly",width=5,values=list(LINK_TYPES)); self.ptype.pack(side="left")
+        self.ptype.set(app.S.get("default_link","FS"))
+        self.plag = ttk.Entry(pf,width=6); self.plag.pack(side="left",padx=4); self.plag.insert(0,"0")
+        B(pf,"Add",self.add_pred); B(pf,"Remove",self.del_pred,padx=4)
+        self.fill_preds()
+        r = ttk.Frame(nb, padding=8); nb.add(r, text=tr("Resources"))
+        self.asgs = [dict(a) for a in app.P["assignments"] if a["task"]==t["uid"]]
+        self.atree = ttk.Treeview(r,columns=("res","units","work","cost"),show="headings",height=7)
+        for c,w,lb in (("res",270,"Resource"),("units",110,"Units / Qty"),("work",90,"Work h"),("cost",100,"Cost")):
+            self.atree.heading(c,text=tr(lb)); self.atree.column(c,width=w)
+        self.atree.pack(fill="both",expand=True)
+        rf = ttk.Frame(r); rf.pack(fill="x",pady=4)
+        self.rpool = app.P["resources"]
+        self.rcb = ttk.Combobox(rf,state="readonly",width=30,values=[f"{x['name']} ({tr(x['type'])})" for x in self.rpool])
+        self.rcb.pack(side="left")
+        if self.rpool: self.rcb.current(0)
+        self.runits = ttk.Entry(rf,width=8); self.runits.pack(side="left",padx=4); self.runits.insert(0,"100")
+        ttk.Label(rf,text=tr("% / qty / cost")).pack(side="left")
+        B(rf,"Assign",self.add_asg,padx=4); B(rf,"Remove",self.del_asg)
+        ttk.Label(r,text=tr("Work: units %. Material: total quantity. Cost: amount.")).pack(anchor="w")
+        self.fill_asgs()
+        a = ttk.Frame(nb, padding=10); nb.add(a, text=tr("Advanced"))
+        L(a,"Constraint",0,0); self.ct = CB(a,list(CONSTRAINTS),0,1,8,(t.get("constraint") or {}).get("type","ASAP"))
+        L(a,"Constraint date",0,2); self.cd = E(a,0,3,14,(t.get("constraint") or {}).get("date") or "")
+        L(a,"Actual start",1,0); self.ast = E(a,1,1,14,t.get("actual_start") or "")
+        L(a,"Actual finish",1,2); self.af = E(a,1,3,14,t.get("actual_finish") or "")
+        L(a,"Actual cost (blank = auto)",2,0,cs=2); self.ac = E(a,2,2,12,
+            f"{t['actual_cost']:g}" if t.get("actual_cost") is not None else "")
+        L(a,"Leveling delay until: {}",3,0,cs=3).config(
+            text=tr("Leveling delay until: {}").format(dstr(t.get("level_floor")) or "—"))
+        a2 = ttk.Frame(a); a2.grid(row=3,column=3,sticky="w")
+        ttk.Button(a2,text=tr("Clear leveling delay"),command=self.clear_floor).pack()
+        n = ttk.Frame(nb, padding=8); nb.add(n, text=tr("Notes"))
+        self.notes = tk.Text(n,wrap="word",height=12); self.notes.pack(fill="both",expand=True)
+        self.notes.insert("1.0", t.get("notes",""))
+        bf = ttk.Frame(self); bf.pack(fill="x",padx=8,pady=(0,8))
+        B(bf,"OK",self.ok,side="right"); B(bf,"Cancel",self.destroy,side="right",padx=6)
+        self.bind("<Escape>", lambda e: self.destroy()); self.name.focus_set()
+    def clear_floor(self):
+        self.task["level_floor"] = None; self.app.push_undo(); self.app.changed()
+    def fill_preds(self):
+        self.ptree.delete(*self.ptree.get_children()); im = self.app.sched["id_map"]
+        for i,pr in enumerate(self.preds):
+            self.ptree.insert("","end",iid=str(i),values=(im.get(pr["uid"],"?"),
+                self.app.sched["by"].get(pr["uid"],{}).get("name","?"),pr["type"],lag_str(pr["lag"]) or "0"))
+    def add_pred(self):
+        i = self.pcb.current()
+        if i < 0: return
+        u = self.pool[i][0]
+        if any(p["uid"]==u for p in self.preds): return
+        self.preds.append({"uid":u,"type":self.ptype.get(),"lag":pnum(self.plag.get(),0)}); self.fill_preds()
+    def del_pred(self):
+        s = self.ptree.selection()
+        if s: self.preds.pop(int(s[0])); self.fill_preds()
+    def fill_asgs(self):
+        self.atree.delete(*self.atree.get_children()); br = {r["uid"]:r for r in self.app.P["resources"]}
+        for i,a in enumerate(self.asgs):
+            rr = br.get(a["res"])
+            if not rr: continue
+            u = f"{a['units']:g}%" if rr["type"]=="work" else (f"{a['units']:g} {rr.get('label','')}"
+                if rr["type"]=="material" else self.app.money(a["units"]))
+            self.atree.insert("","end",iid=str(i),values=(rr["name"],u,
+                f"{a['work']:g}" if a.get("work") is not None else "auto",
+                self.app.money(a["cost"]) if a.get("cost") is not None else "auto"))
+    def add_asg(self):
+        i = self.rcb.current()
+        if i < 0: return
+        rr = self.rpool[i]; un = pnum(self.runits.get(),100)
+        a = mk_asg(self.app.P, self.task["uid"], rr["uid"], un)
+        if rr["type"]=="cost": a["cost"] = un; a["units"] = 0
+        self.asgs.append(a); self.fill_asgs()
+    def del_asg(self):
+        s = self.atree.selection()
+        if s: self.asgs.pop(int(s[0])); self.fill_asgs()
+    def ok(self):
+        nm = self.name.get().strip()
+        if not nm: err("Invalid","Name is required.",self); return
+        wk = len(self.app.P["workweek"]); d = 0.0 if self.ms.get() else dur_parse(self.dur.get(), wk)
+        if d is None or d < 0: err("Invalid","Duration invalid.",self); return
+        pc = pnum(self.pct.get(),0)
+        if pc is None or not 0 <= pc <= 100: err("Invalid","% must be 0–100.",self); return
+        for lb,w in (("Manual start",self.mstart),("Deadline",self.deadline),("Constraint date",self.cd),
+                     ("Actual start",self.ast),("Actual finish",self.af)):
+            v = w.get().strip()
+            if v and not dparse(v): err("Invalid", tr("{}: cannot parse date.").format(tr(lb)), self); return
+        ct = self.ct.get(); cd = self.cd.get().strip()
+        if ct != "ASAP" and not cd: err("Invalid","Constraint needs a date.",self); return
+        t = self.task
+        t.update(name=nm, duration=d, pct=pc, priority=int(pnum(self.prio.get(),500)),
+                 manual=bool(self.manual.get()), fixed_cost=pnum(self.fc.get(),0),
+                 manual_start=dparse(self.mstart.get()).isoformat() if self.mstart.get().strip() else None,
+                 deadline=dparse(self.deadline.get()).isoformat() if self.deadline.get().strip() else None,
+                 constraint={"type":ct,"date":dparse(cd).isoformat() if cd else None},
+                 actual_start=dparse(self.ast.get()).isoformat() if self.ast.get().strip() else None,
+                 actual_finish=dparse(self.af.get()).isoformat() if self.af.get().strip() else None,
+                 actual_cost=pnum(self.ac.get(),None) if self.ac.get().strip() else None,
+                 notes=self.notes.get("1.0","end").rstrip(), preds=self.preds)
+        self.app.P["assignments"] = [a for a in self.app.P["assignments"] if a["task"]!=t["uid"]] + self.asgs
+        self.result = True; self.destroy()
+
+class ResourceDialog(tk.Toplevel):
+    def __init__(self, app, res=None):
+        super().__init__(app.root); self.app = app; self.res = res; self.result = None
+        self.title(tr("Resource")); self.transient(app.root); self.grab_set(); self.resizable(False,False)
+        f = ttk.Frame(self,padding=12); f.pack(fill="both",expand=True); self.w = {}
+        for i,(k,lb) in enumerate((("name","Name"),("group","Group"),("std_rate","Standard rate (per h / per unit)"),
+                                   ("ovt_rate","Overtime rate"),("cost_use","Cost per use"),
+                                   ("max_units","Max units %"),("label","Material label (m³, kg, u…)"))):
+            L(f,lb,i,0,pady=2); self.w[k] = E(f,i,1,22,res.get(k,"") if res else "")
+        L(f,"Type",7,0); self.type = CB(f,[tr("work"),tr("material"),tr("cost")],7,1,12)
+        self.type.set(tr(res["type"]) if res else tr("work"))
+        bf = ttk.Frame(f); bf.grid(row=8,column=0,columnspan=2,pady=(10,0),sticky="e")
+        B(bf,"OK",self.ok); B(bf,"Cancel",self.destroy,padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+    def ok(self):
+        nm = self.w["name"].get().strip()
+        if not nm: err("Invalid","Name required.",self); return
+        r = self.res or mk_res(self.app.P, nm)
+        ty = self.type.get()
+        ty = next((k for k in ("work","material","cost") if tr(k)==ty), "work")
+        r.update(name=nm, type=ty, group=self.w["group"].get().strip(),
+                 std_rate=pnum(self.w["std_rate"].get(),0), ovt_rate=pnum(self.w["ovt_rate"].get(),0),
+                 cost_use=pnum(self.w["cost_use"].get(),0), max_units=pnum(self.w["max_units"].get(),100),
+                 label=self.w["label"].get().strip())
+        self.result = r; self.destroy()
+
+class ProjectInfoDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root); self.app = app; self.result = None
+        self.title(tr("Project information…").rstrip("…")); self.transient(app.root); self.grab_set()
+        self.resizable(False,False); f = ttk.Frame(self,padding=12); f.pack(fill="both",expand=True)
+        P = app.P; self.w = {}
+        for i,(k,lb) in enumerate((("name","Project name"),("manager","Manager"),("start","Start date"),
+                                   ("status_date","Status date…"),("hours_per_day","Hours per day"))):
+            L(f,lb,i,0,pady=2); self.w[k] = E(f,i,1,30,P.get(k,""))
+        L(f,"Currency",5,0); self.cur = CB(f,["HNL","USD","EUR"],5,1,8,P.get("currency","HNL"))
+        L(f,"Description",6,0); self.desc = tk.Text(f,width=34,height=4); self.desc.grid(row=6,column=1,pady=2)
+        self.desc.insert("1.0", P.get("description",""))
+        bf = ttk.Frame(f); bf.grid(row=7,column=0,columnspan=2,pady=(10,0),sticky="e")
+        B(bf,"OK",self.ok); B(bf,"Cancel",self.destroy,padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+    def ok(self):
+        sd = dparse(self.w["start"].get()); st = dparse(self.w["status_date"].get()); h = pnum(self.w["hours_per_day"].get(),8)
+        if not sd or not st or not 1 <= h <= 24: err("Invalid","Check dates and hours/day (1–24).",self); return
+        self.result = {"name":self.w["name"].get().strip() or "Untitled","manager":self.w["manager"].get().strip(),
+                       "start":sd.isoformat(),"status_date":st.isoformat(),"hours_per_day":h,
+                       "currency":self.cur.get(),"description":self.desc.get("1.0","end").rstrip()}
+        self.destroy()
+
+class ProgressDialog(tk.Toplevel):
+    def __init__(self, app, tasks):
+        super().__init__(app.root); self.app = app; self.result = None
+        self.title(tr("Update progress — {} task(s)").format(len(tasks)))
+        self.transient(app.root); self.grab_set(); self.resizable(False,False)
+        f = ttk.Frame(self,padding=12); f.pack(fill="both",expand=True)
+        L(f,"% complete",0,0)
+        self.scale = ttk.Scale(f,from_=0,to=100,orient="horizontal",length=220,
+                               command=lambda v: self.lbl.config(text=f"{float(v):.0f}%"))
+        self.scale.grid(row=0,column=1,columnspan=4,sticky="we"); self.scale.set(tasks[0]["pct"])
+        self.lbl = ttk.Label(f,text=f"{tasks[0]['pct']:.0f}%"); self.lbl.grid(row=0,column=5,padx=6)
+        b0 = ttk.Frame(f); b0.grid(row=1,column=0,columnspan=6,sticky="w",pady=4)
+        for v in (0,25,50,75,100):
+            ttk.Button(b0,text=f"{v}%",width=5,command=lambda x=v:(self.scale.set(x),
+                       self.lbl.config(text=f"{x}%"))).pack(side="left",padx=2)
+        L(f,"Actual start (blank = scheduled)",2,0,cs=3); self.ast = E(f,2,3,14)
+        L(f,"Actual finish (at 100%)",3,0,cs=3); self.af = E(f,3,3,14)
+        bf = ttk.Frame(f); bf.grid(row=4,column=0,columnspan=6,pady=(10,0),sticky="e")
+        B(bf,"Apply",self.ok); B(bf,"Cancel",self.destroy,padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+    def ok(self):
+        a = self.ast.get().strip(); f = self.af.get().strip()
+        if a and not dparse(a): err("Invalid","Actual start date.",self); return
+        if f and not dparse(f): err("Invalid","Actual finish date.",self); return
+        self.result = {"pct":round(float(self.scale.get())),"ast":dparse(a).isoformat() if a else None,
+                       "af":dparse(f).isoformat() if f else None}
+        self.destroy()
+
+class PDFDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root); self.result = None
+        self.title(tr("Export PDF")); self.transient(app.root); self.grab_set(); self.resizable(False,False)
+        f = ttk.Frame(self,padding=12); f.pack(fill="both",expand=True); o = app.S.get("pdf",{}); self.v = {}
+        for i,(k,lb) in enumerate((("table","Task table"),("gantt","Gantt chart pages"),("resources","Resource table"),
+                                   ("ev","Earned value & summary"),("warns","Warnings & diagnostics"))):
+            v = tk.BooleanVar(value=bool(o.get(k,True)))
+            ttk.Checkbutton(f,text=tr(lb),variable=v).grid(row=i,column=0,columnspan=2,sticky="w"); self.v[k] = v
+        L(f,"Paper",5,0,pady=4); self.paper = CB(f,["A4","A3"],5,1,6,o.get("paper","A4"))
+        try:
+            import fpdf  # noqa
+            e = tr("Engine: fpdf2")
+        except Exception: e = tr("Engine: built-in writer (pip install fpdf2 for typographic metrics)")
+        ttk.Label(f,text=e).grid(row=6,column=0,columnspan=2,sticky="w",pady=(6,0))
+        bf = ttk.Frame(f); bf.grid(row=7,column=0,columnspan=2,pady=(10,0),sticky="e")
+        B(bf,"Export…",self.ok); B(bf,"Cancel",self.destroy,padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+    def ok(self):
+        self.result = {k: bool(v.get()) for k,v in self.v.items()}; self.result["paper"] = self.paper.get(); self.destroy()
+
+class QTOSeqDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root); self.result = None
+        self.title(tr("Chapter sequencing")); self.transient(app.root); self.grab_set(); self.resizable(False,False)
+        f = ttk.Frame(self,padding=12); f.pack(fill="both",expand=True)
+        self.v = tk.StringVar(value="seq")
+        ttk.Radiobutton(f,text=tr("Sequential (each chapter after the previous)"),variable=self.v,value="seq").pack(anchor="w")
+        ttk.Radiobutton(f,text=tr("Parallel (all chapters start together)"),variable=self.v,value="par").pack(anchor="w")
+        bf = ttk.Frame(f); bf.pack(fill="x",pady=(10,0))
+        B(bf,"OK",self.ok); B(bf,"Cancel",self.destroy,padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+    def ok(self): self.result = self.v.get(); self.destroy()
+
+# ------------------------------------------------------------------ Gantt view
+ROW_H = 24
+ALL_COLS = ("id","ind","wbs","dur","start","finish","pred","pct","res","cost","work","float","ffloat",
+            "constraint","deadline","act_start","act_finish","base_start","base_finish","base_cost",
+            "var_finish","var_cost")
+COL_META = {"id":("ID",36,"e"),"ind":("",34,"center"),"wbs":("WBS",56,"w"),"dur":("Dur",52,"e"),
+ "start":("Start",82,"center"),"finish":("Finish",82,"center"),"pred":("Pred",84,"w"),"pct":("%",44,"e"),
+ "res":("Resources",150,"w"),"cost":("Cost",92,"e"),"work":("Work h",64,"e"),"float":("Float",48,"e"),
+ "ffloat":("FF",42,"e"),"constraint":("Constraint",92,"w"),"deadline":("Deadline",82,"center"),
+ "act_start":("Act. start",82,"center"),"act_finish":("Act. finish",82,"center"),
+ "base_start":("Base start",82,"center"),"base_finish":("Base finish",82,"center"),
+ "base_cost":("Base cost",92,"e"),"var_finish":("Fin var d",62,"e"),"var_cost":("Cost var",92,"e")}
+VIEWS = {"Entry":["id","ind","dur","start","finish","pred","pct","res","cost"],
+ "Schedule":["id","ind","wbs","dur","start","finish","pred","float","ffloat","constraint","deadline"],
+ "Cost":["id","ind","cost","work","base_cost","var_cost","res"],
+ "Tracking":["id","ind","pct","act_start","act_finish","base_start","base_finish","var_finish","dur"]}
+ZOOMS = [("Days",34),("Weeks",14),("Months",6),("Quarter",3)]
+
+class GanttView(ttk.Frame):
+    def __init__(self, app, master):
+        super().__init__(master); self.app = app; self.collapsed = set(); self.day_w = 14
+        self.drag = None; self._sel = None; self._anchor = None; self._origin = None; self._width = 1
+        self._init_done = False; self._rows = {}; self._tdrag = None
+        paned = tk.PanedWindow(self, orient="horizontal", sashwidth=6)
+        vb = ttk.Scrollbar(self, orient="vertical"); vb.pack(side="right", fill="y")
+        paned.pack(side="left", fill="both", expand=True)
+        left = ttk.Frame(paned)
+        self.tree = ttk.Treeview(left, columns=ALL_COLS, show="tree headings", selectmode="extended")
+        self.tree.heading("#0", text=tr("Task name"), command=lambda: self.app.sort_by("name"))
+        self.tree.column("#0", width=280, anchor="w")
+        for c in ALL_COLS:
+            t,w,a = COL_META[c]; self.tree.heading(c, text=tr(t)); self.tree.column(c, width=w, anchor=a, stretch=(c=="res"))
+        self.tree.pack(fill="both", expand=True)
+        self.tree.tag_configure("summary", font=app.bold_font); self.tree.tag_configure("over", foreground="#b02020")
+        paned.add(left, minsize=360)
+        right = ttk.Frame(paned)
+        self.header = tk.Canvas(right, height=42, bg="white", highlightthickness=0); self.header.pack(fill="x")
+        self.canvas = tk.Canvas(right, bg="white", highlightthickness=0); self.canvas.pack(fill="both", expand=True)
+        self.hbar = ttk.Scrollbar(right, orient="horizontal", command=self._xs); self.hbar.pack(fill="x")
+        paned.add(right, minsize=380)
+        self.vbar = vb; vb.configure(command=self._ys)
+        self.tree.configure(yscrollcommand=self._ty)
+        self.canvas.configure(yscrollcommand=self._cy, xscrollcommand=self._cx, yscrollincrement=ROW_H, xscrollincrement=1)
+        for w in (self.tree, self.canvas, self.header):
+            w.bind("<MouseWheel>", self._wheel); w.bind("<Shift-MouseWheel>", self._hwheel)
+            w.bind("<Button-4>", lambda e: self._wheel(e,120) or "break")
+            w.bind("<Button-5>", lambda e: self._wheel(e,-120) or "break")
+        self.canvas.bind("<Control-MouseWheel>", self._cwheel)
+        self.tree.bind("<<TreeviewSelect>>", self._tsel)
+        self.tree.bind("<<TreeviewOpen>>", lambda e: self._toggle(True))
+        self.tree.bind("<<TreeviewClose>>", lambda e: self._toggle(False))
+        self.tree.bind("<Double-1>", lambda e: self.app.task_info())
+        self.tree.bind("<Return>", lambda e: self.app.task_info())
+        self.tree.bind("<ButtonPress-1>", self._tpress, add="+")
+        self.tree.bind("<B1-Motion>", self._tmotion)
+        self.tree.bind("<ButtonRelease-1>", self._trelease, add="+")
+        self.canvas.bind("<ButtonPress-1>", self._press); self.canvas.bind("<B1-Motion>", self._motion)
+        self.canvas.bind("<ButtonRelease-1>", self._release); self.canvas.bind("<Motion>", self._hover)
+        self.canvas.bind("<Double-Button-1>", lambda e: self.app.task_info())
+        self.canvas.bind("<Button-3>", self._ctx)
+        self.set_view(app.S.get("view","Entry"))
+    def _ys(self,*a): self.tree.yview(*a); self.canvas.yview(*a)
+    def _ty(self,a,b): self.vbar.set(a,b); self.canvas.yview_moveto(a)
+    def _cy(self,a,b): self.vbar.set(a,b); self.tree.yview_moveto(a)
+    def _xs(self,*a): self.canvas.xview(*a); self.header.xview(*a)
+    def _cx(self,a,b): self.hbar.set(a,b); self.header.xview_moveto(a)
+    def _wheel(self,e,delta=None):
+        d = delta if delta is not None else e.delta; st = -2 if d > 0 else 2
+        self.tree.yview_scroll(st,"units"); self.canvas.yview_scroll(st,"units"); return "break"
+    def _hwheel(self,e):
+        st = -24 if e.delta > 0 else 24
+        self.canvas.xview_scroll(st,"units"); self.header.xview_scroll(st,"units"); return "break"
+    def _cwheel(self,e): self.set_zoom(self.day_w*(1.25 if e.delta>0 else 0.8), e.x); return "break"
+    def set_zoom(self, w, ax=None):
+        w = max(2.5, min(60,w))
+        if self._origin:
+            ax = ax if ax is not None else self.canvas.winfo_width()//2
+            d = self._origin + timedelta(days=self.canvas.canvasx(ax)/self.day_w)
+            self.day_w = w; self.draw(); self._mx((d-self._origin).days*self.day_w - ax)
+        else: self.day_w = w; self.draw()
+    def _mx(self,px):
+        t = max(1,self._width); self.canvas.xview_moveto(max(0,px)/t); self.header.xview_moveto(max(0,px)/t)
+    def scroll_to(self,d,frac=0.3):
+        if self._origin: self._mx((d-self._origin).days*self.day_w - self.canvas.winfo_width()*frac)
+    def set_view(self,n): self.tree.configure(displaycolumns=VIEWS.get(n,VIEWS["Entry"]))
+    def _filtering(self): return self.app.filter_var.get()!="All tasks" or bool(self.app.search_var.get().strip())
+    def visible(self):
+        s = self.app.sched; f = self.app.filter_var.get(); q = self.app.search_var.get().strip().lower()
+        filt = self._filtering(); out = []; hide = None
+        for t in self.app.P["tasks"]:
+            u = t["uid"]; r = s["tasks"][u]
+            if not filt:
+                if hide is not None:
+                    if t["level"] > hide: continue
+                    hide = None
+                if u in self.collapsed and u in s["summary"]: hide = t["level"]
+            if filt and not self.app.task_passes(t,r,f,q): continue
+            out.append(t)
+        return out
+    def _toggle(self, opened):
+        i = self.tree.focus()
+        if not i: return
+        u = int(i)
+        self.collapsed.discard(u) if opened else self.collapsed.add(u)
+        self.draw()
+    def refresh(self):
+        s = self.app.sched; app = self.app
+        if self.canvas.winfo_width() > 10 and self._origin:
+            self._anchor = self._origin + timedelta(days=self.canvas.canvasx(0)/self.day_w)
+        sel = [int(i) for i in self.tree.selection()]
+        self.tree.delete(*self.tree.get_children())
+        vis = self.visible(); filt = self._filtering()
+        base = (app.P.get("baseline") or {}).get("tasks",{}); ov = set()
+        for i in s["over_info"].values(): ov.update(i["tasks"])
+        stack = {}
+        for t in vis:
+            u = t["uid"]; r = s["tasks"][u]
+            nm = ", ".join(s["byres"][a["res"]]["name"] for a in s["asg_by"].get(u,[]) if a["res"] in s["byres"])
+            ind = ("!" if r["crit"] and u not in s["summary"] else "") + ("M" if t.get("manual") else "") + \
+                  ("C" if (t.get("constraint") or {}).get("type","ASAP")!="ASAP" else "") + \
+                  ("D" if t.get("deadline") else "") + ("N" if t.get("notes") else "")
+            b = base.get(str(u))
+            vf = (r["ef"]-dparse(b["finish"])).days if b and dparse(b.get("finish")) else ""
+            vc = r["cost"]-float(b.get("cost",0)) if b else None
+            v = {"id":s["id_map"][u],"ind":ind,"wbs":s["wbs"][u],"dur":dur_str(r["dur_f"]),
+                 "start":dstr(r["es"]),"finish":dstr(r["ef"]),
+                 "pred":",".join(pred_str(p,s["id_map"]) for p in t["preds"]),"pct":f"{r['pct']:.0f}%","res":nm,
+                 "cost":app.money(r["cost"]),"work":f"{r['work']:.1f}","float":r["float"],
+                 "ffloat":r.get("free_float",""),"constraint":(t.get("constraint") or {}).get("type","ASAP"),
+                 "deadline":dstr(t.get("deadline")),"act_start":dstr(t.get("actual_start")),
+                 "act_finish":dstr(t.get("actual_finish")),"base_start":dstr(b.get("start")) if b else "",
+                 "base_finish":dstr(b.get("finish")) if b else "","base_cost":app.money(b.get("cost",0)) if b else "",
+                 "var_finish":vf,"var_cost":app.money(vc) if vc is not None else ""}
+            tags = (["summary"] if u in s["summary"] else []) + (["over"] if u in ov else [])
+            pid = "" if filt else stack.get(t["level"]-1,"")
+            txt = ("  "*(t["level"]-1)+t["name"]) if filt else t["name"]
+            self.tree.insert(pid,"end",iid=str(u),text=txt,values=tuple(v[c] for c in ALL_COLS),
+                             tags=tags, open=u not in self.collapsed)
+            stack[t["level"]] = str(u)
+            for k in list(stack):
+                if k > t["level"]: del stack[k]
+        for u in sel:
+            if self.tree.exists(str(u)): self.tree.selection_add(str(u))
+        self.draw()
+    def draw(self):
+        s = self.app.sched; c = self.canvas; h = self.header
+        c.delete("all"); h.delete("all"); vis = self.visible()
+        if not s["tasks"]:
+            self._origin = None; self._width = 1; c.configure(scrollregion=(0,0,1,1))
+            c.create_text(20,20,anchor="w",text=tr("No tasks. Use + Task or the quick-add box.")); return
+        ds = [r["es"] for r in s["tasks"].values()] + [r["ef"] for r in s["tasks"].values()]
+        org = min(min(ds), s["pstart"], date.today()) - timedelta(days=4)
+        end = max(max(ds), s["status_d"], date.today()) + timedelta(days=21)
+        self._origin = org; span = (end-org).days+1
+        W = span*self.day_w; H = max(1,len(vis)*ROW_H); self._width = W
+        c.configure(scrollregion=(0,0,W,H)); h.configure(scrollregion=(0,0,W,42))
+        x = lambda d: (d-org).days*self.day_w
+        if self.day_w >= 5:
+            d = org
+            while d <= end:
+                if d.weekday() in s["ww"] and d.isoformat() in s["hol"]:
+                    c.create_rectangle(x(d),0,x(d)+self.day_w,H,fill=HOLB,width=0)
+                    h.create_rectangle(x(d),26,x(d)+self.day_w,42,fill=HOLB,width=0)
+                elif d.weekday() not in s["ww"]:
+                    c.create_rectangle(x(d),0,x(d)+self.day_w,H,fill=WEND,width=0)
+                    h.create_rectangle(x(d),26,x(d)+self.day_w,42,fill=WEND,width=0)
+                d += timedelta(days=1)
+        d = org.replace(day=1)
+        while d <= end:
+            nx = (d.replace(day=28)+timedelta(days=4)).replace(day=1)
+            h.create_rectangle(x(d),0,x(nx),20,outline=GRID)
+            h.create_text((x(d)+x(nx))/2,10,text=d.strftime("%B %Y"),font=self.app.small_font); d = nx
+        if self.day_w >= 22:
+            d = org
+            while d <= end:
+                h.create_rectangle(x(d),20,x(d)+self.day_w,42,outline=GRID)
+                h.create_text(x(d)+self.day_w/2,26,text=str(d.day),font=self.app.small_font)
+                h.create_text(x(d)+self.day_w/2,36,text="MTWTFSS"[d.weekday()],font=self.app.small_font,fill="#777")
+                d += timedelta(days=1)
+        elif self.day_w >= 6:
+            d = org - timedelta(days=org.weekday())
+            while d <= end:
+                h.create_rectangle(x(d),20,x(d)+7*self.day_w,42,outline=GRID)
+                h.create_text(x(d)+3,31,anchor="w",text=d.strftime("%d %b"),font=self.app.small_font)
+                d += timedelta(days=7)
+        for i in range(len(vis)+1): c.create_line(0,i*ROW_H,W,i*ROW_H,fill=GRID)
+        if self.day_w >= 12:
+            d = org
+            while d <= end: c.create_line(x(d),0,x(d),H,fill="#f0f0f0"); d += timedelta(days=1)
+        self._rows = {t["uid"]:i for i,t in enumerate(vis)}
+        if self._sel in self._rows:
+            i = self._rows[self._sel]; c.create_rectangle(0,i*ROW_H,W,(i+1)*ROW_H,fill=SEL,width=0)
+        base = (self.app.P.get("baseline") or {}).get("tasks",{}); pos = {}
+        for i,t in enumerate(vis):
+            u = t["uid"]; r = s["tasks"][u]; y = i*ROW_H+ROW_H/2
+            x0 = x(r["es"]); x1 = x(r["ef"])+self.day_w; pos[u] = (x0,x1,y,r); tg = f"t{u}"
+            b = base.get(str(u))
+            if b and dparse(b.get("start")) and dparse(b.get("finish")):
+                c.create_rectangle(x(dparse(b["start"])),y+6,x(dparse(b["finish"]))+self.day_w,y+9,
+                                   outline=BAR_B,width=1,tags=tg)
+            if u in s["summary"]:
+                c.create_rectangle(x0,y-3,x1,y+1,fill=BAR_S,width=0,tags=("bar",tg))
+                c.create_polygon(x0,y+1,x0+5,y+1,x0,y+6,fill=BAR_S,tags=("bar",tg))
+                c.create_polygon(x1,y+1,x1-5,y+1,x1,y+6,fill=BAR_S,tags=("bar",tg))
+            elif r["span"]==0:
+                cx = x0+self.day_w/2
+                c.create_polygon(cx,y-7,cx+7,y,cx,y+7,cx-7,y,fill=BAR_C if r["crit"] else BAR_S,
+                                 outline="black",tags=("bar",tg))
+            else:
+                col = BAR_C if r["crit"] else BAR_M if r["manual"] else BAR_N
+                c.create_rectangle(x0,y-6,x1,y+6,fill=col,outline="#22303f",tags=("bar",tg))
+                if r["pct"]>0: c.create_rectangle(x0,y-2,x0+(x1-x0)*r["pct"]/100,y+2,fill=BAR_P,width=0,tags=("bar",tg))
+            lb = ", ".join(s["byres"][a["res"]]["name"] for a in s["asg_by"].get(u,[])[:3] if a["res"] in s["byres"])
+            if not lb: lb = f"{r['pct']:.0f}%" if r["pct"] else ""
+            if lb: c.create_text(x1+6,y,anchor="w",text=lb,font=self.app.small_font,fill="#333",tags=tg)
+            dl = dparse(t.get("deadline"))
+            if dl:
+                dx = x(dl)+self.day_w/2
+                c.create_polygon(dx-5,y-11,dx+5,y-11,dx,y-5,fill=BAR_C if r["ef"]>dl else "#e8a020",outline="",tags=tg)
+        for t in vis:
+            u = t["uid"]
+            if u not in pos: continue
+            x0s,x1s,ys,rs = pos[u]
+            for pr in s["valid_preds"].get(u,[]):
+                pu = pr["uid"]
+                if pu not in pos: continue
+                x0p,x1p,yp,rp = pos[pu]; ty = pr["type"]
+                sx = x1p if ty in ("FS","FF") else x0p; ex = x0s if ty in ("FS","SS") else x1s
+                out = 7 if ty in ("FS","FF") else -7; ar = 1 if ty in ("FS","SS") else -1; mx = sx+out
+                if (ar==1 and ex-4 < mx) or (ar==-1 and ex+4 > mx):
+                    my = yp+ROW_H/2
+                    pts = [(sx,yp),(mx,yp),(mx,my),(ex-7*ar,my),(ex-7*ar,ys),(ex-3*ar,ys)]
+                else: pts = [(sx,yp),(mx,yp),(mx,ys),(ex-3*ar,ys)]
+                col = LNKC if (rp["crit"] and rs["crit"]) else LNK
+                c.create_line(*[v for p in pts for v in p],fill=col,width=1)
+                c.create_polygon(ex,ys,ex-5*ar,ys-3,ex-5*ar,ys+3,fill=col)
+                if pr["lag"]: c.create_text(mx+3,(yp+ys)/2,anchor="w",text=lag_str(pr["lag"]),
+                                            font=self.app.small_font,fill=col)
+        tx = x(date.today())+self.day_w/2
+        c.create_line(tx,0,tx,H,fill=TODAY_L,width=1.5); h.create_line(tx,20,tx,42,fill=TODAY_L,width=1.5)
+        sx = x(s["status_d"])+self.day_w/2
+        c.create_line(sx,0,sx,H,fill=STAT_L,dash=(4,3)); h.create_line(sx,20,sx,42,fill=STAT_L,dash=(4,3))
+        if self._anchor: self._mx((self._anchor-org).days*self.day_w); self._anchor = None
+        elif not self._init_done: self.scroll_to(s["pstart"],0.02); self._init_done = True
+    def _tsel(self,e=None):
+        s = self.tree.selection(); self._sel = int(s[0]) if s else None; self.draw()
+    def select(self,uid):
+        p = self.app.sched["parent"].get(uid); ch = False
+        while p is not None:
+            if p in self.collapsed: self.collapsed.discard(p); ch = True
+            p = self.app.sched["parent"].get(p)
+        if ch: self.refresh()
+        i = str(uid)
+        if self.tree.exists(i):
+            self.tree.selection_set(i); self.tree.see(i); self.tree.focus(i); self._sel = uid; self.draw()
+    def selected_uids(self): return [int(i) for i in self.tree.selection()]
+    def _tpress(self,e):
+        r = self.tree.identify_row(e.y)
+        self._tdrag = (int(r),e.y) if r and self.tree.identify_region(e.x,e.y) in ("tree","cell") else None
+    def _tmotion(self,e):
+        if not self._tdrag: return
+        r = self.tree.identify_row(e.y)
+        if r and int(r)!=self._tdrag[0]:
+            t = self.app.sched["by"].get(int(r))
+            if t: self.app.status(tr("Release to move after: {} (level {})").format(t["name"],t["level"]))
+    def _trelease(self,e):
+        if not self._tdrag: return
+        src,y0 = self._tdrag; self._tdrag = None
+        if abs(e.y-y0) < 8: return
+        r = self.tree.identify_row(e.y)
+        if r and int(r)!=src: self.app.move_task_block(src,int(r),below=e.y>y0)
+    def _uid_at(self,x,y):
+        for it in self.canvas.find_overlapping(x-2,y-2,x+2,y+2):
+            for tg in self.canvas.gettags(it):
+                if tg.startswith("t") and tg[1:].isdigit(): return int(tg[1:])
+        return None
+    def _press(self,e):
+        x = self.canvas.canvasx(e.x); y = self.canvas.canvasy(e.y); u = self._uid_at(x,y)
+        if u is None:
+            i = int(y//ROW_H); v = self.visible()
+            if 0 <= i < len(v): self.select(v[i]["uid"])
+            return
+        self.select(u); r = self.app.sched["tasks"][u]
+        if e.state & 0x0001:
+            self.drag = {"mode":"link","uid":u,"x0":x,"y0":y,
+                         "line":self.canvas.create_line(x,y,x,y,fill=LNKC,width=2,dash=(3,2))}; return
+        if r["summary"]: return
+        x0 = (r["es"]-self._origin).days*self.day_w; x1 = (r["ef"]-self._origin).days*self.day_w+self.day_w
+        mode = "move"
+        if r["span"] > 0:
+            if abs(x-x1) <= 6: mode = "resize_r"
+            elif abs(x-x0) <= 6: mode = "resize_l"
+        self.drag = {"mode":mode,"uid":u,"x0":x,"dx":0,"es":r["es"],"ef":r["ef"],
+                     "info":self.canvas.create_text(x,y-16,text="",font=self.app.small_font,anchor="w")}
+    def _motion(self,e):
+        if not self.drag: return
+        x = self.canvas.canvasx(e.x); y = self.canvas.canvasy(e.y); d = self.drag
+        if d["mode"]=="link": self.canvas.coords(d["line"],d["x0"],d["y0"],x,y); return
+        dx = x-d["x0"]; self.canvas.move(f"t{d['uid']}",dx-d["dx"],0); d["dx"] = dx
+        k = round(dx/self.day_w); cal = self.app.sched["cal"]
+        if d["mode"]=="move": t = f"{dstr(d['es']+timedelta(days=k))} → {dstr(d['ef']+timedelta(days=k))}"
+        elif d["mode"]=="resize_r":
+            ne = d["ef"]+timedelta(days=k); t = f"{dstr(ne)} · {cal.count(d['es'],ne)}d"
+        else:
+            ns = d["es"]+timedelta(days=k); t = f"{dstr(ns)} · {cal.count(ns,d['ef'])}d"
+        self.canvas.itemconfigure(d["info"],text=t); self.canvas.coords(d["info"],x+10,y-16)
+    def _release(self,e):
+        if not self.drag: return
+        d = self.drag; self.drag = None
+        x = self.canvas.canvasx(e.x); y = self.canvas.canvasy(e.y)
+        app = self.app; t = app.sched["by"].get(d["uid"])
+        if not t: self.draw(); return
+        if d["mode"]=="link":
+            self.canvas.delete(d["line"]); tg = self._uid_at(x,y)
+            if tg and tg != d["uid"]:
+                if any(p["uid"]==tg for p in t["preds"]): app.status(tr("Link already exists.")); self.draw(); return
+                app.push_undo(); t["preds"].append({"uid":tg,"type":app.S.get("default_link","FS"),"lag":0})
+                app.changed(); app.status(tr("Linked {} → {}").format(app.sched["id_map"][tg],app.sched["id_map"][t["uid"]]))
+            else: self.draw()
+            return
+        self.canvas.delete(d["info"]); k = round(d["dx"]/self.day_w)
+        if k == 0: self.draw(); return
+        cal = app.sched["cal"]; app.push_undo()
+        if d["mode"]=="move":
+            ns = (d["es"]+timedelta(days=k)).isoformat()
+            if t.get("manual"): t["manual_start"] = ns
+            else: t["constraint"] = {"type":"SNET","date":ns}
+            if t["pct"]>0 and t.get("actual_start"): t["actual_start"] = ns
+        elif d["mode"]=="resize_r": t["duration"] = max(0, cal.count(d["es"], d["ef"]+timedelta(days=k)))
+        else:
+            ns = d["es"]+timedelta(days=k); t["duration"] = max(0, cal.count(ns,d["ef"]))
+            if t.get("manual"): t["manual_start"] = ns.isoformat()
+            else: t["constraint"] = {"type":"SNET","date":ns.isoformat()}
+        app.changed()
+    def _hover(self,e):
+        if self.drag: return
+        x = self.canvas.canvasx(e.x); y = self.canvas.canvasy(e.y); u = self._uid_at(x,y); cur = ""
+        if u is not None:
+            r = self.app.sched["tasks"][u]
+            if r["span"]>0 and not r["summary"]:
+                x1 = (r["ef"]-self._origin).days*self.day_w+self.day_w
+                x0 = (r["es"]-self._origin).days*self.day_w
+                cur = "sb_h_double_arrow" if (abs(x-x1)<=6 or abs(x-x0)<=6) else "hand2"
+        self.canvas.configure(cursor=cur)
+    def _ctx(self,e):
+        x = self.canvas.canvasx(e.x); y = self.canvas.canvasy(e.y); u = self._uid_at(x,y)
+        if u is None:
+            i = int(y//ROW_H); v = self.visible()
+            if 0 <= i < len(v): u = v[i]["uid"]
+        if u is None: return
+        self.select(u); m = tk.Menu(self,tearoff=0)
+        m.add_command(label=tr("Task information…"),command=self.app.task_info)
+        pm = tk.Menu(m,tearoff=0)
+        for v in (0,25,50,75,100): pm.add_command(label=f"{v}%",command=lambda x=v: self.app.quick_pct(x))
+        m.add_cascade(label=tr("% complete"),menu=pm)
+        m.add_command(label=tr("Duplicate"),command=self.app.dup_task); m.add_separator()
+        m.add_command(label=tr("Delete"),command=self.app.del_task)
+        m.tk_popup(e.x_root,e.y_root)
+
+# ------------------------------------------------------------------ resources view
+class ResourcesView(ttk.Frame):
+    def __init__(self, app, master):
+        super().__init__(master); self.app = app
+        bar = ttk.Frame(self,padding=6); bar.pack(fill="x")
+        B(bar,"Add resource",self.add); B(bar,"Edit",self.edit,padx=4); B(bar,"Delete",self.delete)
+        self.info = ttk.Label(bar,text=""); self.info.pack(side="left",padx=12)
+        pn = tk.PanedWindow(self,orient="vertical",sashwidth=6); pn.pack(fill="both",expand=True,padx=6,pady=6)
+        top = ttk.Frame(pn)
+        self.tree = ttk.Treeview(top,columns=("type","group","rate","max","work","cost","over"),
+                                 show="tree headings",selectmode="browse")
+        self.tree.heading("#0",text=tr("Resource")); self.tree.column("#0",width=220)
+        for c,t,w in (("type","Type",70),("group","Group",110),("rate","Std rate",90),("max","Max units",80),
+                      ("work","Work h",80),("cost","Cost",110),("over","Overallocated",110)):
+            self.tree.heading(c,text=tr(t)); self.tree.column(c,width=w,anchor="w" if c in ("type","group") else "e")
+        self.tree.tag_configure("over",foreground="#b02020")
+        sb = ttk.Scrollbar(top,orient="vertical",command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left",fill="both",expand=True); sb.pack(side="left",fill="y")
+        self.tree.bind("<<TreeviewSelect>>",lambda e: self.hist_draw()); self.tree.bind("<Double-1>",lambda e: self.edit())
+        pn.add(top,minsize=160)
+        bot = ttk.Frame(pn)
+        ttk.Label(bot,text=tr("Daily allocation (selected work resource) — red = over capacity")).pack(anchor="w")
+        self.hist = tk.Canvas(bot,bg="white",height=200,highlightthickness=0)
+        hb = ttk.Scrollbar(bot,orient="horizontal",command=self.hist.xview); self.hist.configure(xscrollcommand=hb.set)
+        self.hist.pack(fill="both",expand=True); hb.pack(fill="x"); pn.add(bot,minsize=140)
+    def totals(self):
+        s = self.app.sched; rw = {}; rc = {}
+        for a in self.app.P["assignments"]:
+            rr = s["byres"].get(a["res"]); r = s["tasks"].get(a["task"])
+            if not rr or not r: continue
+            if rr["type"]=="work":
+                h = float(a["work"]) if a.get("work") is not None else r["dur_f"]*self.app.P["hours_per_day"]*a["units"]/100
+                rw[a["res"]] = rw.get(a["res"],0)+h
+                rc[a["res"]] = rc.get(a["res"],0)+h*rr["std_rate"]+(rr["cost_use"] if h>0 else 0)
+            elif rr["type"]=="material": rc[a["res"]] = rc.get(a["res"],0)+a["units"]*rr["std_rate"]+rr["cost_use"]
+            else: rc[a["res"]] = rc.get(a["res"],0)+float(a["cost"] if a.get("cost") is not None else rr["cost_use"])
+        return rw, rc
+    def refresh(self):
+        s = self.app.sched; app = self.app; sel = self.tree.selection()
+        self.tree.delete(*self.tree.get_children()); rw, rc = self.totals()
+        for r in app.P["resources"]:
+            ov = r["uid"] in s["over_info"]
+            self.tree.insert("","end",iid=str(r["uid"]),text=r["name"],
+                values=(tr(r["type"]),r.get("group",""),app.money(r["std_rate"]),
+                        f"{r['max_units']:g}%" if r["type"]=="work" else "—",
+                        f"{rw.get(r['uid'],0):.1f}" if r["type"]=="work" else "—",app.money(rc.get(r["uid"],0)),
+                        f"{len(s['over_info'][r['uid']]['days'])} d" if ov else ""),tags=("over",) if ov else ())
+        if sel and self.tree.exists(sel[0]): self.tree.selection_set(sel[0])
+        self.info.config(text=tr("{} resources · {} overallocated").format(len(app.P["resources"]),len(s["over_info"])))
+        self.hist_draw()
+    def hist_draw(self):
+        s = self.app.sched; c = self.hist; c.delete("all"); sel = self.tree.selection()
+        if not sel: return
+        ru = int(sel[0]); rr = s["byres"].get(ru)
+        if not rr or rr["type"]!="work": return
+        od = s["over"].get(ru,{}); i0,i1 = s["pi"],s["pend"]; n = i1-i0+1
+        if n <= 0: return
+        bw = 8; W = n*bw+40; H = 190; c.configure(scrollregion=(0,0,W,H))
+        mx = max([rr["max_units"]/100.0]+list(od.values())+[1]); sc = (H-40)/mx
+        cap = H-20-(rr["max_units"]/100.0)*sc
+        for i in range(i0,i1+1):
+            v = od.get(i,0)
+            if v <= 0: continue
+            x = (i-i0)*bw+20
+            c.create_rectangle(x,H-20-v*sc,x+bw-1,H-20,fill=BAR_C if v>rr["max_units"]/100.0+1e-9 else BAR_N,width=0)
+            if (i-i0)%10==0: c.create_text(x,H-8,text=dstr(s["cal"].date(i))[:5],font=self.app.small_font,fill="#555")
+        c.create_line(20,cap,W-10,cap,fill=STAT_L,dash=(4,3))
+        c.create_text(24,cap-8,anchor="w",font=self.app.small_font,fill=STAT_L,
+                      text=tr("capacity {}%").format(f"{rr['max_units']:g}"))
+        c.create_text(24,10,anchor="w",font=self.app.bold_font,
+                      text=tr("{} — peak {}%").format(rr["name"],f"{max(od.values(),default=0)*100:.0f}"))
+    def add(self):
+        d = ResourceDialog(self.app); self.app.root.wait_window(d)
+        if d.result: self.app.push_undo(); self.app.P["resources"].append(d.result); self.app.changed()
+    def edit(self):
+        s = self.tree.selection()
+        if not s: return
+        r = next((x for x in self.app.P["resources"] if x["uid"]==int(s[0])),None)
+        if not r: return
+        d = ResourceDialog(self.app,r); self.app.root.wait_window(d)
+        if d.result: self.app.push_undo(); self.app.changed()
+    def delete(self):
+        s = self.tree.selection()
+        if not s: return
+        ru = int(s[0]); n = sum(1 for a in self.app.P["assignments"] if a["res"]==ru)
+        if not ask("Delete resource", tr("Delete resource and its {} assignment(s)?").format(n)): return
+        self.app.push_undo()
+        self.app.P["resources"] = [r for r in self.app.P["resources"] if r["uid"]!=ru]
+        self.app.P["assignments"] = [a for a in self.app.P["assignments"] if a["res"]!=ru]
+        self.app.changed()
+
+# ------------------------------------------------------------------ reports view
+class ReportsView(ttk.Frame):
+    def __init__(self, app, master):
+        super().__init__(master); self.app = app
+        st = ttk.Frame(self,padding=8); st.pack(fill="x"); self.lbls = {}
+        keys = ["Tasks","Milestones","Critical","Complete","Start","Finish","Cost","Baseline cost",
+                "PV","EV","AC","SV","CV","SPI","CPI","EAC"]
+        for i,k in enumerate(keys):
+            r,c = divmod(i,4)
+            ttk.Label(st,text=tr(k)+":").grid(row=r,column=c*2,sticky="e",padx=(8,2),pady=1)
+            l = ttk.Label(st,text="—"); l.grid(row=r,column=c*2+1,sticky="w"); self.lbls[k] = l
+        ttk.Label(self,text=tr("S-curve — cumulative PV (blue) · EV (green) · AC (red)")).pack(anchor="w",padx=8)
+        self.curve = tk.Canvas(self,bg="white",height=210,highlightthickness=0); self.curve.pack(fill="x",padx=8)
+        self.curve.bind("<Configure>",lambda e: self.draw_curve())
+        nb = ttk.Notebook(self); nb.pack(fill="both",expand=True,padx=8,pady=8)
+        wf = ttk.Frame(nb); nb.add(wf,text=tr("Warnings"))
+        self.wlb = tk.Listbox(wf); self.wlb.pack(fill="both",expand=True)
+        self.wlb.bind("<Double-1>",self.jump); self._wu = []
+        cf = ttk.Frame(nb); nb.add(cf,text=tr("Critical path"))
+        self.crit = ttk.Treeview(cf,columns=("id","start","finish","float"),show="tree headings")
+        self.crit.heading("#0",text=tr("Task")); self.crit.column("#0",width=340)
+        for c,t,w in (("id","ID",44),("start","Start",90),("finish","Finish",90),("float","Float d",60)):
+            self.crit.heading(c,text=tr(t)); self.crit.column(c,width=w,anchor="e")
+        self.crit.pack(fill="both",expand=True); self.crit.bind("<Double-1>",lambda e: self.jump_tree(self.crit))
+        of = ttk.Frame(nb); nb.add(of,text=tr("Overallocations"))
+        self.over = ttk.Treeview(of,columns=("days","peak","max","tasks"),show="tree headings")
+        self.over.heading("#0",text=tr("Resource")); self.over.column("#0",width=220)
+        for c,t,w in (("days","Days over",80),("peak","Peak",80),("max","Capacity",80),("tasks","Tasks",320)):
+            self.over.heading(c,text=tr(t)); self.over.column(c,width=w)
+        self.over.pack(fill="both",expand=True)
+        cof = ttk.Frame(nb); nb.add(cof,text=tr("Costs"))
+        self.costs = ttk.Treeview(cof,columns=("group","work","cost"),show="tree headings")
+        self.costs.heading("#0",text=tr("Resource")); self.costs.column("#0",width=240)
+        for c,t,w in (("group","Group",130),("work","Work h",90),("cost","Cost",120)):
+            self.costs.heading(c,text=tr(t)); self.costs.column(c,width=w,anchor="e")
+        self.costs.pack(fill="both",expand=True)
+    def refresh(self):
+        s = self.app.sched; app = self.app
+        ms = sum(1 for u,r in s["tasks"].items() if r["span"]==0 and u not in s["summary"])
+        f2 = lambda v: f"{v:.2f}" if v is not None else "—"
+        v = {"Tasks":str(len(app.P["tasks"])),"Milestones":str(ms),"Critical":str(s["crit_count"]),
+             "Complete":f"{s['pct']:.1f}%","Start":dstr(s["pstart"]),"Finish":dstr(s["finish"]),
+             "Cost":app.money(s["cost"]),"Baseline cost":app.money(s["base_cost"]) if app.P.get("baseline") else "—",
+             "PV":app.money(s["pv"]),"EV":app.money(s["ev"]),"AC":app.money(s["ac"]),"SV":app.money(s["sv"]),
+             "CV":app.money(s["cv"]),"SPI":f2(s["spi"]),"CPI":f2(s["cpi"]),"EAC":app.money(s["eac"])}
+        for k,l in self.lbls.items(): l.config(text=v[k])
+        self.wlb.delete(0,"end"); self._wu = []
+        for u,m in s["warns"]:
+            self.wlb.insert("end",f"[{s['id_map'].get(u,'?')}] {s['by'].get(u,{}).get('name','?')}: {m}")
+            self._wu.append(u)
+        if not s["warns"]: self.wlb.insert("end",tr("No warnings."))
+        self.crit.delete(*self.crit.get_children())
+        for t in app.P["tasks"]:
+            r = s["tasks"][t["uid"]]
+            if r["crit"] and t["uid"] not in s["summary"]:
+                self.crit.insert("","end",iid=str(t["uid"]),text=t["name"],
+                                 values=(s["id_map"][t["uid"]],dstr(r["es"]),dstr(r["ef"]),r["float"]))
+        self.over.delete(*self.over.get_children())
+        for ru,i in s["over_info"].items():
+            self.over.insert("","end",text=s["byres"][ru]["name"],
+                values=(len(i["days"]),f"{i['peak']*100:.0f}%",f"{i['max']*100:.0f}%",
+                        ", ".join(s["by"][u]["name"] for u in i["tasks"] if u in s["by"])))
+        self.costs.delete(*self.costs.get_children()); rw, rc = app.resview.totals()
+        for r in app.P["resources"]:
+            self.costs.insert("","end",text=r["name"],values=(r.get("group",""),
+                              f"{rw.get(r['uid'],0):.1f}",app.money(rc.get(r["uid"],0))))
+        fc = sum(t.get("fixed_cost",0) for t in app.P["tasks"])
+        if fc: self.costs.insert("","end",text=tr("Task fixed costs"),values=("","",app.money(fc)))
+        self.draw_curve()
+    def draw_curve(self):
+        c = self.curve; c.delete("all"); s = self.app.sched
+        W = max(50,c.winfo_width()); H = 210; d = s["curve"]
+        if len(d) < 2:
+            c.create_text(12,12,anchor="w",text=tr("Set a baseline and record progress to see the S-curve.")); return
+        i0 = d[0][0]; i1 = d[-1][0]; vm = max(max(p,e,a) for _,p,e,a in d) or 1
+        x = lambda i: 50+(i-i0)/max(1,i1-i0)*(W-90); y = lambda v: H-26-v/vm*(H-46)
+        for k in range(5):
+            v = vm*k/4; c.create_line(50,y(v),W-30,y(v),fill="#ececec")
+            c.create_text(46,y(v),anchor="e",text=self.app.money(v).split(".")[0],font=self.app.small_font)
+        for idx,col,lb in ((1,C_PV,"PV"),(2,C_EV,"EV"),(3,C_AC,"AC")):
+            pts = [(x(r[0]),y(r[idx])) for r in d]
+            c.create_line(*[v for p in pts for v in p],fill=col,width=2)
+            c.create_text(pts[-1][0]+4,pts[-1][1],anchor="w",text=lb,fill=col,font=self.app.small_font)
+        c.create_text(50,H-10,anchor="w",text=dstr(s["cal"].date(i0)),font=self.app.small_font)
+        c.create_text(W-30,H-10,anchor="e",text=dstr(s["cal"].date(i1)),font=self.app.small_font)
+        if i0 <= s["status_i"] <= i1:
+            c.create_line(x(s["status_i"]),12,x(s["status_i"]),H-26,fill=STAT_L,dash=(4,3))
+    def jump(self,e):
+        s = self.wlb.curselection()
+        if s and s[0] < len(self._wu):
+            self.app.nb.select(self.app.tab_g); self.app.gantt.select(self._wu[s[0]])
+    def jump_tree(self,t):
+        s = t.selection()
+        if s: self.app.nb.select(self.app.tab_g); self.app.gantt.select(int(s[0]))
+
+# ------------------------------------------------------------------ calendar view
+class CalendarView(ttk.Frame):
+    def __init__(self, app, master):
+        super().__init__(master); self.app = app
+        top = ttk.Frame(self,padding=8); top.pack(fill="x")
+        wf = ttk.LabelFrame(top,text=tr("Working week"),padding=8); wf.pack(side="left",fill="y")
+        self.dv = []
+        for i,n in enumerate(("Mon","Tue","Wed","Thu","Fri","Sat","Sun")):
+            v = tk.BooleanVar(value=i in app.P["workweek"])
+            ttk.Checkbutton(wf,text=tr(n),variable=v).grid(row=i//4,column=i%4,sticky="w"); self.dv.append(v)
+        hf = ttk.LabelFrame(top,text=tr("Hours per day"),padding=8); hf.pack(side="left",fill="y",padx=8)
+        self.hpd = ttk.Entry(hf,width=6); self.hpd.pack(); B(hf,"Apply",self.apply,pady=4)
+        nf = ttk.LabelFrame(top,text=tr("Holidays from the internet (date.nager.at)"),padding=8)
+        nf.pack(side="left",fill="both",expand=True)
+        row = ttk.Frame(nf); row.pack(fill="x")
+        ttk.Label(row,text=tr("Country")).pack(side="left")
+        self.country = ttk.Combobox(row,state="readonly",width=24); self.country.pack(side="left",padx=4)
+        ttk.Label(row,text=tr("Year")).pack(side="left")
+        self.year = ttk.Spinbox(row,from_=2020,to=2040,width=6); self.year.pack(side="left",padx=4)
+        self.year.set(date.today().year)
+        B(row,"Fetch year",self.fetch_year,padx=4); B(row,"Fetch project years",self.fetch_project)
+        B(row,"Refresh countries",lambda: app.start_job("countries"),padx=4)
+        ttk.Label(nf,text=tr("Cached 30 days. Offline: built-in country list and HN holidays keep working.")).pack(anchor="w",pady=(4,0))
+        mid = ttk.Frame(self,padding=(8,0)); mid.pack(fill="both",expand=True)
+        h2 = ttk.LabelFrame(mid,text=tr("Project holidays"),padding=6); h2.pack(side="left",fill="both",expand=True)
+        self.ht = ttk.Treeview(h2,columns=("date","src"),show="tree headings",height=10)
+        self.ht.heading("#0",text=tr("Name")); self.ht.column("#0",width=200)
+        self.ht.heading("date",text=tr("Date")); self.ht.column("date",width=100)
+        self.ht.heading("src",text=tr("Source")); self.ht.column("src",width=140)
+        self.ht.pack(fill="both",expand=True)
+        bf = ttk.Frame(h2); bf.pack(fill="x",pady=4)
+        B(bf,"Add…",self.add_hol); B(bf,"Remove",self.del_hol,padx=4); B(bf,"Clear all",self.clear_hol)
+        lf = ttk.LabelFrame(mid,text=tr("Network log"),padding=6); lf.pack(side="left",fill="both",expand=True,padx=(8,0))
+        self.netlog = tk.Text(lf,height=10,wrap="word",state="disabled"); self.netlog.pack(fill="both",expand=True)
+        self._c = list(COUNTRIES); self.set_countries(COUNTRIES)
+    def set_countries(self, items):
+        self._c = items; self.country["values"] = [f"{c} — {n}" for c,n in items]
+        cur = self.app.S.get("country","HN")
+        for i,(c,n) in enumerate(items):
+            if c == cur: self.country.current(i); break
+        else:
+            if items: self.country.current(0)
+    def country_code(self):
+        i = self.country.current(); return self._c[i][0] if i >= 0 else "HN"
+    def refresh(self):
+        P = self.app.P
+        for i,v in enumerate(self.dv): v.set(i in P["workweek"])
+        self.hpd.delete(0,"end"); self.hpd.insert(0,f"{P['hours_per_day']:g}")
+        self.ht.delete(*self.ht.get_children())
+        for i,h in enumerate(sorted(P["holidays"],key=lambda x: x["date"])):
+            self.ht.insert("","end",iid=str(i),text=h["name"],values=(dstr(h["date"]),h.get("src","Manual")))
+    def apply(self):
+        ww = [i for i,v in enumerate(self.dv) if v.get()]; h = pnum(self.hpd.get(),8)
+        if not ww: err("Invalid","Select at least one working day."); return
+        if not 1 <= h <= 24: err("Invalid","Hours/day must be 1–24."); return
+        self.app.push_undo(); self.app.P["workweek"] = ww; self.app.P["hours_per_day"] = h; self.app.changed()
+    def add_hol(self):
+        d = simpledialog.askstring(tr("Holiday"),tr("Date (YYYY-MM-DD or DD/MM/YYYY):"),parent=self)
+        if not d: return
+        dd = dparse(d)
+        if not dd: err("Invalid","Cannot parse date."); return
+        n = simpledialog.askstring(tr("Holiday"),tr("Name:"),parent=self) or tr("Holiday")
+        self.app.push_undo()
+        self.app.P["holidays"] = [h for h in self.app.P["holidays"] if h["date"]!=dd.isoformat()]
+        self.app.P["holidays"].append({"date":dd.isoformat(),"name":n,"src":"Manual"}); self.app.changed()
+    def del_hol(self):
+        s = self.ht.selection()
+        if not s: return
+        hs = sorted(self.app.P["holidays"],key=lambda x: x["date"])
+        drop = {hs[int(i)]["date"] for i in s if int(i) < len(hs)}
+        self.app.push_undo()
+        self.app.P["holidays"] = [h for h in self.app.P["holidays"] if h["date"] not in drop]; self.app.changed()
+    def clear_hol(self):
+        if not self.app.P["holidays"]: return
+        if not ask("Clear holidays","Remove all holidays from the project calendar?"): return
+        self.app.push_undo(); self.app.P["holidays"] = []; self.app.changed()
+    def fetch_year(self):
+        try: y = int(self.year.get())
+        except Exception: return
+        self.app.start_job("holidays",country=self.country_code(),years=[y])
+    def fetch_project(self):
+        s = self.app.sched
+        self.app.start_job("holidays",country=self.country_code(),years=sorted({s["pstart"].year,s["finish"].year}))
+
+# ------------------------------------------------------------------ settings view
+class SettingsView(ttk.Frame):
+    def __init__(self, app, master):
+        super().__init__(master); self.app = app
+        g = ttk.LabelFrame(self,text=tr("Display & scheduling"),padding=8); g.pack(fill="x",padx=8,pady=6)
+        L(g,"Interface language",0,0,pady=2)
+        self.lang = CB(g,["English","Español"],0,1,12,"Español" if LANG=="es" else "English")
+        self.lang.bind("<<ComboboxSelected>>",lambda e: app.set_lang("es" if self.lang.get()=="Español" else "en"))
+        self.w = {}
+        for i,(k,lb) in enumerate((("display_currency","Display currency"),("date_fmt","Date format"),
+                                   ("autosave_sec","Autosave interval (s)"),("critical_slack","Critical if float ≤ (days)"),
+                                   ("default_duration","Default duration (days)")), start=1):
+            L(g,lb,i,0,pady=2)
+            if k == "display_currency": w = CB(g,["HNL","USD","EUR"],i,1,10)
+            elif k == "date_fmt": w = CB(g,["%d/%m/%Y","%Y-%m-%d","%m/%d/%Y"],i,1,12)
+            else: w = E(g,i,1,12)
+            self.w[k] = w
+        L(g,"Default link type",6,0); self.dlink = CB(g,list(LINK_TYPES),6,1,6)
+        self.lvf = tk.BooleanVar()
+        ttk.Checkbutton(g,text=tr("Leveling: only delay tasks with float"),variable=self.lvf).grid(
+            row=7,column=0,columnspan=2,sticky="w",pady=4)
+        bf = ttk.Frame(g); bf.grid(row=8,column=0,sticky="w",pady=4); B(bf,"Save settings",self.save)
+        f = ttk.LabelFrame(self,text=tr("Exchange rates (network)"),padding=8); f.pack(fill="x",padx=8,pady=6)
+        self.fxl = ttk.Label(f,text=""); self.fxl.pack(anchor="w")
+        fr = ttk.Frame(f); fr.pack(fill="x",pady=4)
+        B(fr,"Fetch live rates",lambda: app.start_job("fx"))
+        ttk.Label(fr,text=tr("Manual USD→HNL:")).pack(side="left",padx=(12,2))
+        self.fxm = ttk.Entry(fr,width=8); self.fxm.pack(side="left"); B(fr,"Set",self.set_fx,padx=4)
+        d = ttk.LabelFrame(self,text=tr("Data"),padding=8); d.pack(fill="x",padx=8,pady=6)
+        ttk.Label(d,text=tr("Data folder: {}").format(DATA_DIR)).pack(anchor="w")
+        dr = ttk.Frame(d); dr.pack(fill="x",pady=4)
+        B(dr,"Open folder",app.open_data_folder); B(dr,"Backup .zip…",app.backup,padx=6)
+        B(dr,"Restore backup…",app.restore); B(dr,"Reset settings",self.reset,padx=6)
+        self.refresh()
+    def refresh(self):
+        S = self.app.S
+        for k,w in self.w.items():
+            if isinstance(w,ttk.Combobox): w.set(str(S.get(k,"")))
+            else: w.delete(0,"end"); w.insert(0,str(S.get(k,"")))
+        self.dlink.set(S.get("default_link","FS")); self.lvf.set(bool(S.get("level_within_float",True)))
+        fx = S.get("fx",DEFAULT_SETTINGS["fx"])
+        self.fxl.config(text=f"1 USD = {fx['rates'].get('HNL',26.3):.4f} HNL · "
+                             f"{fx['rates'].get('EUR',0.92):.4f} EUR — {fx.get('source','')} ({fx.get('date','')})")
+        self.fxm.delete(0,"end"); self.fxm.insert(0,f"{fx['rates'].get('HNL',26.3):g}")
+    def save(self):
+        S = self.app.S
+        for k,w in self.w.items():
+            v = w.get().strip()
+            if k in ("display_currency","date_fmt"): S[k] = v
+            else:
+                n = pnum(v,None)
+                if n is not None: S[k] = n
+        S["default_link"] = self.dlink.get(); S["level_within_float"] = bool(self.lvf.get())
+        persist_settings(); self.app.changed(); info("Settings","Settings saved.")
+    def set_fx(self):
+        v = pnum(self.fxm.get(),None)
+        if not v or v <= 0: return
+        fx = self.app.S.setdefault("fx",copy.deepcopy(DEFAULT_SETTINGS["fx"]))
+        fx["rates"]["HNL"] = v; fx["rates"]["USD"] = 1.0; fx["date"] = TODAY(); fx["source"] = "Manual"
+        persist_settings(); self.refresh(); self.app.changed()
+    def reset(self):
+        if not ask("Reset","Restore default settings?"): return
+        keep = self.app.S.get("recent",[]); lang = self.app.S.get("lang","en")
+        self.app.S.clear(); self.app.S.update(copy.deepcopy(DEFAULT_SETTINGS))
+        self.app.S["recent"] = keep; self.app.S["lang"] = lang
+        persist_settings(); self.refresh(); self.app.changed()
+
+# ------------------------------------------------------------------ app
+FILTERS = ["All tasks","Critical","Milestones","Summary tasks","Incomplete","Completed","Overdue",
+           "Due in 7 days","Overallocated","Manual","Has notes","Has deadline"]
 
 class App:
     def __init__(self, root):
-        self.root = root
-        self.reg = []
-        self.q = queue.Queue()
-        self._cbs = {}
-        self.busy = set()
-        self.sides = []
-        self.comp = None
-        self.last_pdf = None
-        self.project_path = None
-        self.geo_results = []
-        self.net_state = "unknown"
-        self._pv_job = None
-        self._parsing = False
-        self._drag = None
-        self.data_dir = data_dir()
-        self.settings = default_settings()
-        self._load_settings()
-        self.lang = self.settings.get("lang", "en")
-        self.mode_key = "auto"
-        self.style_key = self.settings.get("style", "complete")
-        self.doclang_key = self.settings.get("doc_lang", "es")
-        self.sk = {"zoom": 1.0, "px": 0.0, "py": 0.0}
-        self.vars = {k: tk.StringVar() for k in META_KEYS}
-        self.ov = {
-            "tol": tk.StringVar(value=str(self.settings["tol"])),
-            "vara": tk.StringVar(value=str(self.settings["vara"])),
-            "n0": tk.StringVar(value=str(self.settings["n0"])),
-            "e0": tk.StringVar(value=str(self.settings["e0"])),
-            "dec": tk.StringVar(value=str(self.settings["dec"])),
-            "autoparse": tk.BooleanVar(value=self.settings["autoparse"]),
-            "autopreview": tk.BooleanVar(value=self.settings["autopreview"]),
-            "openafter": tk.BooleanVar(value=self.settings["openafter"]),
-            "autosave": tk.BooleanVar(value=self.settings["autosave"]),
-            "hook_url": tk.StringVar(value=self.settings["hook_url"]),
-            "hook_token": tk.StringVar(value=self.settings["hook_token"]),
-            "k_labels": tk.BooleanVar(value=True),
-            "k_nb": tk.BooleanVar(value=False),
-            "k_grid": tk.BooleanVar(value=False)}
-        self.e_brg = tk.StringVar(); self.e_dist = tk.StringVar(); self.e_nb = tk.StringVar()
-        self.geo_query = tk.StringVar(); self.lat_v = tk.StringVar(); self.lon_v = tk.StringVar()
-        self._defaults()
-        try:
-            logging.basicConfig(filename=os.path.join(self.data_dir, "app.log"),
-                                level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-        except Exception: pass
-        self._build()
-        self._binds()
-        self.retranslate()
-        restored = self._restore_session() if self.settings["autosave"] else False
-        if not restored:
-            self.load_example("l27", silent=True)
-        self.root.after(80, self._poll)
-        self.root.after(400, self.check_conn)
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-    # ------------------------------ helpers --------------------------------
-    def tr(self, key, **kw):
-        s = LANG[self.lang].get(key, LANG["en"].get(key, key))
-        try: return s.format(**kw) if kw else s
-        except Exception: return s
-
-    def lab(self, parent, key, **kw):
-        w = tk.Label(parent, text=self.tr(key), **kw); self.reg.append((w, key)); return w
-
-    def btn(self, parent, key, cmd, **kw):
-        w = tk.Button(parent, text=self.tr(key), command=cmd, **kw); self.reg.append((w, key)); return w
-
-    def _defaults(self):
-        d = {"country": "Honduras", "title": "Ing. Civil", "lic_body": "C.I.C.H.",
-             "scale": "1000", "total_lots": "1", "date": datetime.date.today().isoformat()}
-        for k in META_KEYS: self.vars[k].set(d.get(k, ""))
-
-    def get_meta(self):
-        m = {k: self.vars[k].get().strip() for k in META_KEYS}
-        m["streets"] = [s.strip() for s in m.get("streets", "").split(",") if s.strip()]
-        return m
-
-    def apply_meta(self, d):
-        for k in META_KEYS:
-            if k in d and d[k]:
-                v = d[k]
-                if k == "streets" and isinstance(v, list): v = ", ".join(v)
-                self.vars[k].set(str(v))
-
-    def opt_float(self, key, default):
-        try: return float(self.ov[key].get().replace(",", "."))
-        except Exception: return default
-
-    def opt_int(self, key, default):
-        try: return int(float(self.ov[key].get()))
-        except Exception: return default
-
-    def doc_lang(self):
-        return self.lang if self.doclang_key == "auto" else self.doclang_key
-
-    def status(self, msg):
-        self.status_lbl.config(text=msg)
-
-    # ------------------------------- build UI ------------------------------
-    def _build(self):
-        self.root.title(self.tr("app_title"))
-        self.root.geometry(self.settings.get("geo") or "1220x800")
-        self.root.minsize(1000, 660)
-        tb = tk.Frame(self.root); tb.pack(fill="x")
-        self.lab(tb, "tb_lang").pack(side="left", padx=(6, 2), pady=4)
-        self.lang_cb = ttk.Combobox(tb, state="readonly", width=10,
-                                    values=[self.tr("lang_en"), self.tr("lang_es")])
-        self.lang_cb.current(0 if self.lang == "en" else 1)
-        self.lang_cb.pack(side="left", padx=2)
-        self.lang_cb.bind("<<ComboboxSelected>>", lambda e: self.set_language("en" if self.lang_cb.current() == 0 else "es"))
-        self.btn(tb, "tb_parse", self.do_parse).pack(side="left", padx=6)
-        self.btn(tb, "tb_validate", self.validate).pack(side="left", padx=2)
-        self.btn(tb, "tb_pdf", lambda: self.export_pdf(self.style_key)).pack(side="left", padx=2)
-        self.nb = ttk.Notebook(self.root); self.nb.pack(fill="both", expand=True)
-        self.tab1 = tk.Frame(self.nb); self.tab2 = tk.Frame(self.nb); self.tab3 = tk.Frame(self.nb)
-        self.tab4 = tk.Frame(self.nb); self.tab5 = tk.Frame(self.nb); self.tab6 = tk.Frame(self.nb)
-        for f in (self.tab1, self.tab2, self.tab3, self.tab4, self.tab5, self.tab6):
-            self.nb.add(f, text="")
-        self._build_input()
-        self._build_traverse()
-        self._build_sketch()
-        self._build_preview()
-        self._build_network()
-        self._build_settings()
-        sb = tk.Frame(self.root); sb.pack(fill="x", side="bottom")
-        self.status_lbl = tk.Label(sb, text=self.tr("ready"), anchor="w")
-        self.status_lbl.pack(side="left", fill="x", expand=True, padx=6)
-        self.sum_lbl = tk.Label(sb, text="", anchor="e"); self.sum_lbl.pack(side="right", padx=6)
-        self.net_lbl = tk.Label(sb, text=""); self.net_lbl.pack(side="right", padx=6)
-        self.build_menus()
-
-    def _build_input(self):
-        pw = tk.PanedWindow(self.tab1, orient="horizontal", sashwidth=6)
-        pw.pack(fill="both", expand=True)
-        left = tk.Frame(pw); right = tk.Frame(pw)
-        pw.add(left, minsize=380); pw.add(right, minsize=430)
-        self.lab(left, "in_hint", wraplength=430, justify="left").pack(fill="x", padx=6, pady=(6, 2))
-        row = tk.Frame(left); row.pack(fill="x", padx=6)
-        self.lab(row, "in_mode").pack(side="left")
-        self.mode_cb = ttk.Combobox(row, state="readonly", width=22,
-                                    values=[self.tr(k) for k in MODE_TR])
-        self.mode_cb.current(0); self.mode_cb.pack(side="left", padx=4)
-        self.mode_cb.bind("<<ComboboxSelected>>", lambda e: setattr(self, "mode_key", MODE_KEYS[self.mode_cb.current()]))
-        tf = tk.Frame(left); tf.pack(fill="both", expand=True, padx=6, pady=4)
-        self.input = tk.Text(tf, wrap="none", undo=True, font="TkFixedFont")
-        ys = tk.Scrollbar(tf, command=self.input.yview); xs = tk.Scrollbar(tf, orient="horizontal", command=self.input.xview)
-        self.input.config(yscrollcommand=ys.set, xscrollcommand=xs.set)
-        ys.pack(side="right", fill="y"); xs.pack(side="bottom", fill="x")
-        self.input.pack(side="left", fill="both", expand=True)
-        br = tk.Frame(left); br.pack(fill="x", padx=6, pady=(0, 4))
-        self.btn(br, "in_parse", self.do_parse).pack(side="left")
-        self.btn(br, "in_file", self.import_file).pack(side="left", padx=4)
-        self.btn(br, "in_paste", self.paste_input).pack(side="left")
-        self.btn(br, "in_clear", lambda: self.input.delete("1.0", "end")).pack(side="left", padx=4)
-        self.det_lbl = tk.Label(left, text="", anchor="w"); self.det_lbl.pack(fill="x", padx=6, pady=(0, 6))
-        fp = tk.LabelFrame(right, text=self.tr("f_prop")); self.reg.append((fp, "f_prop"))
-        fp.pack(fill="x", padx=6, pady=(6, 2))
-        pairs1 = [("p_num", "lot_num"), ("p_name", "lot_name"), ("p_owner", "owner"),
-                  ("p_muni", "muni"), ("p_depto", "depto"), ("p_country", "country"),
-                  ("p_ref", "reference"), ("p_streets", "streets"), ("p_lots", "total_lots"),
-                  ("p_m2", "area_m2"), ("p_v2", "area_v2")]
-        self._grid_pairs(fp, pairs1)
-        self.lab(fp, "p_hint", wraplength=420, justify="left").grid(row=6, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
-        fs = tk.LabelFrame(right, text=self.tr("f_surv")); self.reg.append((fs, "f_surv"))
-        fs.pack(fill="x", padx=6, pady=2)
-        pairs2 = [("s_title", "title"), ("s_name", "surveyor"), ("s_body", "lic_body"),
-                  ("s_no", "lic_no"), ("s_equip", "equip"), ("s_scale", "scale"),
-                  ("s_sheet", "sheet"), ("s_date", "date")]
-        self._grid_pairs(fs, pairs2)
-        dr = tk.Frame(fs); dr.grid(row=4, column=0, columnspan=4, sticky="w", padx=4, pady=2)
-        self.btn(dr, "s_today", lambda: self.vars["date"].set(datetime.date.today().isoformat())).pack(side="left")
-        self.btn(dr, "s_net", self.fetch_time).pack(side="left", padx=4)
-        sr = tk.Frame(fs); sr.grid(row=5, column=0, columnspan=4, sticky="w", padx=4, pady=2)
-        self.lab(sr, "s_doclang").pack(side="left")
-        self.dl_cb = ttk.Combobox(sr, state="readonly", width=16, values=[self.tr(k) for k in DL_TR])
-        self.dl_cb.current(DL_KEYS.index(self.doclang_key)); self.dl_cb.pack(side="left", padx=4)
-        self.dl_cb.bind("<<ComboboxSelected>>", self._on_doclang)
-        self.lab(sr, "s_style").pack(side="left", padx=(8, 0))
-        self.st_cb = ttk.Combobox(sr, state="readonly", width=24, values=[self.tr(k) for k in STYLE_TR])
-        self.st_cb.current(STYLE_KEYS.index(self.style_key)); self.st_cb.pack(side="left", padx=4)
-        self.st_cb.bind("<<ComboboxSelected>>", self._on_style)
-
-    def _grid_pairs(self, parent, pairs):
-        for i, (lk, vk) in enumerate(pairs):
-            r, c = divmod(i, 2)
-            self.lab(parent, lk).grid(row=r, column=c * 2, sticky="w", padx=4, pady=2)
-            tk.Entry(parent, textvariable=self.vars[vk], width=20).grid(row=r, column=c * 2 + 1, sticky="we", padx=4, pady=2)
-        parent.columnconfigure(1, weight=1); parent.columnconfigure(3, weight=1)
-
-    def _build_traverse(self):
-        top = tk.LabelFrame(self.tab2, text=self.tr("f_sides")); self.reg.append((top, "f_sides"))
-        top.pack(fill="both", expand=True, padx=6, pady=(6, 2))
-        cols = ("side", "brg", "dist", "dn", "de", "n", "e", "nb")
-        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=11)
-        widths = (55, 130, 80, 80, 80, 95, 95, 220)
-        for c, w in zip(cols, widths):
-            self.tree.column(c, width=w, anchor="w")
-        ys = tk.Scrollbar(top, command=self.tree.yview); self.tree.config(yscrollcommand=ys.set)
-        ys.pack(side="right", fill="y"); self.tree.pack(fill="both", expand=True, padx=4, pady=4)
-        self.tree.bind("<<TreeviewSelect>>", self.on_tree_select)
-        ef = tk.LabelFrame(self.tab2, text=self.tr("f_edit")); self.reg.append((ef, "f_edit"))
-        ef.pack(fill="x", padx=6, pady=2)
-        self.lab(ef, "e_brg").grid(row=0, column=0, sticky="w", padx=4, pady=3)
-        tk.Entry(ef, textvariable=self.e_brg, width=20).grid(row=0, column=1, padx=4)
-        self.lab(ef, "e_dist").grid(row=0, column=2, sticky="w", padx=4)
-        tk.Entry(ef, textvariable=self.e_dist, width=10).grid(row=0, column=3, padx=4)
-        self.lab(ef, "e_nb").grid(row=0, column=4, sticky="w", padx=4)
-        tk.Entry(ef, textvariable=self.e_nb, width=24).grid(row=0, column=5, padx=4)
-        for i, (k, cmd) in enumerate([("b_add", self.add_side), ("b_upd", self.update_side),
-                                      ("b_del", self.delete_side), ("b_up", lambda: self.move_side(-1)),
-                                      ("b_down", lambda: self.move_side(1))]):
-            self.btn(ef, k, cmd).grid(row=0, column=6 + i, padx=2)
-        self.btn(ef, "b_reverse", self.reverse_sides).grid(row=1, column=6, padx=2, pady=2)
-        self.btn(ef, "b_clearsides", self.clear_sides).grid(row=1, column=7, padx=2, pady=2)
-        mf = tk.LabelFrame(self.tab2, text=self.tr("f_metrics")); self.reg.append((mf, "f_metrics"))
-        mf.pack(fill="x", padx=6, pady=(2, 6))
-        self.mv = {}
-        keys = ["m_sides", "m_per", "m_area", "m_v2", "m_close", "m_prec", "m_tol", "m_inter"]
-        for i, k in enumerate(keys):
-            r, c = divmod(i, 2)
-            l = tk.Label(mf, text=self.tr(k)); l.grid(row=r, column=c * 2, sticky="w", padx=6, pady=2)
-            if k != "m_tol": self.reg.append((l, k))
-            else: self.tol_lbl = l
-            v = tk.Label(mf, text="—", anchor="w"); v.grid(row=r, column=c * 2 + 1, sticky="w", padx=6)
-            self.mv[k] = v
-        self.btn(mf, "b_bowditch", self.do_bowditch).grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=4)
-
-    def _build_sketch(self):
-        bar = tk.Frame(self.tab3); bar.pack(fill="x", padx=6, pady=4)
-        self.btn(bar, "k_fit", self.sk_fit).pack(side="left")
-        self.btn(bar, "k_zin", lambda: self.sk_zoom(1.25)).pack(side="left", padx=2)
-        self.btn(bar, "k_zout", lambda: self.sk_zoom(0.8)).pack(side="left")
-        for k in ("k_labels", "k_nb", "k_grid"):
-            c = tk.Checkbutton(bar, text=self.tr(k), variable=self.ov[k], command=self.draw_sketch)
-            self.reg.append((c, k)); c.pack(side="left", padx=6)
-        self.lab(bar, "k_hint").pack(side="right")
-        self.canvas = tk.Canvas(self.tab3, bg="white")
-        self.canvas.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-        self.canvas.bind("<ButtonPress-1>", lambda e: setattr(self, "_drag", (e.x, e.y)))
-        self.canvas.bind("<B1-Motion>", self._sk_drag)
-        self.canvas.bind("<MouseWheel>", self._sk_wheel)
-        self.canvas.bind("<Button-4>", lambda e: self.sk_zoom(1.15))
-        self.canvas.bind("<Button-5>", lambda e: self.sk_zoom(0.87))
-        self.canvas.bind("<Configure>", lambda e: self.draw_sketch())
-
-    def _build_preview(self):
-        bar = tk.Frame(self.tab4); bar.pack(fill="x", padx=6, pady=4)
-        self.btn(bar, "pv_regen", self.refresh_preview).pack(side="left")
-        self.btn(bar, "pv_copy", self.copy_doc).pack(side="left", padx=4)
-        self.btn(bar, "pv_save", self.export_txt).pack(side="left")
-        self.btn(bar, "pv_pdf", lambda: self.export_pdf(self.style_key)).pack(side="left", padx=4)
-        self.lab(bar, "pv_hint").pack(side="right")
-        self.preview = scrolledtext.ScrolledText(self.tab4, wrap="word", font="TkFixedFont", state="disabled")
-        self.preview.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-
-    def _build_network(self):
-        left = tk.Frame(self.tab5); left.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        right = tk.Frame(self.tab5); right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        fc = tk.LabelFrame(left, text=self.tr("n_conn")); self.reg.append((fc, "n_conn"))
-        fc.pack(fill="x")
-        self.lab(fc, "n_status").pack(side="left", padx=4, pady=4)
-        self.conn_lbl = tk.Label(fc, text=self.tr("st_unknown")); self.conn_lbl.pack(side="left")
-        self.btn(fc, "n_check", self.check_conn).pack(side="left", padx=8)
-        fg = tk.LabelFrame(left, text=self.tr("n_geo")); self.reg.append((fg, "n_geo"))
-        fg.pack(fill="both", expand=True, pady=6)
-        r = tk.Frame(fg); r.pack(fill="x", padx=4, pady=3)
-        self.lab(r, "n_query").pack(side="left")
-        tk.Entry(r, textvariable=self.geo_query).pack(side="left", fill="x", expand=True, padx=4)
-        self.btn(r, "n_search", self.geocode).pack(side="left")
-        self.geo_lb = tk.Listbox(fg, height=6); self.geo_lb.pack(fill="both", expand=True, padx=4, pady=3)
-        self.btn(fg, "n_apply", self.apply_geo).pack(anchor="w", padx=4, pady=2)
-        r2 = tk.Frame(fg); r2.pack(fill="x", padx=4, pady=3)
-        self.lab(r2, "n_lat").pack(side="left"); tk.Entry(r2, textvariable=self.lat_v, width=12).pack(side="left", padx=4)
-        self.lab(r2, "n_lon").pack(side="left"); tk.Entry(r2, textvariable=self.lon_v, width=12).pack(side="left", padx=4)
-        self.btn(r2, "n_rev", self.reverse_geo).pack(side="left", padx=6)
-        ft = tk.LabelFrame(left, text=self.tr("n_time")); self.reg.append((ft, "n_time"))
-        ft.pack(fill="x")
-        self.btn(ft, "n_fetch", self.fetch_time).pack(side="left", padx=4, pady=4)
-        fl = tk.LabelFrame(right, text=self.tr("n_lib")); self.reg.append((fl, "n_lib"))
-        fl.pack(fill="x")
-        self.btn(fl, "n_libbtn", self.lib_check).pack(side="left", padx=4, pady=4)
-        fh = tk.LabelFrame(right, text=self.tr("n_hook")); self.reg.append((fh, "n_hook"))
-        fh.pack(fill="x", pady=6)
-        self.lab(fh, "n_url").grid(row=0, column=0, sticky="w", padx=4, pady=3)
-        tk.Entry(fh, textvariable=self.ov["hook_url"], width=40).grid(row=0, column=1, sticky="we", padx=4)
-        self.lab(fh, "n_token").grid(row=1, column=0, sticky="w", padx=4, pady=3)
-        tk.Entry(fh, textvariable=self.ov["hook_token"], width=40, show="*").grid(row=1, column=1, sticky="we", padx=4)
-        fh.columnconfigure(1, weight=1)
-        self.btn(fh, "n_test", self.hook_test).grid(row=2, column=0, sticky="w", padx=4, pady=4)
-        self.btn(fh, "n_upload", self.hook_upload).grid(row=2, column=1, sticky="w", padx=4, pady=4)
-        self.lab(right, "n_note", wraplength=430, justify="left").pack(fill="x", pady=8)
-
-    def _build_settings(self):
-        f = tk.LabelFrame(self.tab6, text=self.tr("f_opts")); self.reg.append((f, "f_opts"))
-        f.pack(fill="x", padx=8, pady=8)
-        rows = [("o_tol", "tol"), ("o_vara", "vara"), ("o_n0", "n0"), ("o_e0", "e0"), ("o_dec", "dec")]
-        for i, (lk, vk) in enumerate(rows):
-            self.lab(f, lk).grid(row=i, column=0, sticky="w", padx=6, pady=3)
-            tk.Entry(f, textvariable=self.ov[vk], width=14).grid(row=i, column=1, sticky="w", padx=6)
-        for i, k in enumerate(("o_autoparse", "o_autopreview", "o_openafter", "o_autosave")):
-            key = k[2:]
-            c = tk.Checkbutton(f, text=self.tr(k), variable=self.ov[key])
-            self.reg.append((c, k)); c.grid(row=i, column=2, sticky="w", padx=12)
-        br = tk.Frame(self.tab6); br.pack(fill="x", padx=8)
-        self.btn(br, "o_save", self.save_settings).pack(side="left", padx=4)
-        self.btn(br, "o_reset", self.reset_settings).pack(side="left", padx=4)
-        self.btn(br, "o_folder", self.open_folder).pack(side="left", padx=4)
-        self.folder_lbl = tk.Label(self.tab6, text=self.tr("o_datafolder", path=self.data_dir), anchor="w")
-        self.folder_lbl.pack(fill="x", padx=8, pady=8)
-
-    def _binds(self):
-        self.input.bind("<<Paste>>", lambda e: self.root.after(80, self._auto_paste))
-        self.root.bind("<Control-Return>", lambda e: self.do_parse())
-        self.root.bind("<Control-e>", lambda e: self.export_pdf(self.style_key))
-        self.root.bind("<Control-s>", lambda e: self.save_project(False))
-        self.root.bind("<Control-o>", lambda e: self.open_project())
-        self.root.bind("<Control-n>", lambda e: self.new_project())
-        self.root.bind("<F1>", lambda e: self.show_text("guide_title", "guide_text"))
-        for k in META_KEYS:
-            self.vars[k].trace_add("write", lambda *a: self.schedule_refresh())
-
-    def build_menus(self):
-        m = tk.Menu(self.root)
+        self.root = root; self.S = SETTINGS; self.P = blank_project(); self.sched = schedule(self.P)
+        self.path = None; self.undo_stack = []; self.redo_stack = []; self.dirty = False
+        self._auto_id = None; self._closing = False; self.netq = queue.Queue(); self.job_kind = None
+        self._zoom = 14; self._collapsed = set()
+        fam = tkfont.nametofont("TkDefaultFont")
+        self.bold_font = (fam.actual("family"), fam.actual("size"), "bold")
+        self.small_font = (fam.actual("family"), max(7, fam.actual("size")-1))
+        ttk.Style().configure("Treeview", rowheight=ROW_H)
+        self.filter_var = tk.StringVar(value="All tasks"); self.search_var = tk.StringVar()
+        self.view_var = tk.StringVar(value=self.S.get("view","Entry"))
+        self.lang_var = tk.StringVar(value=LANG)
+        self.search_var.trace_add("write", lambda *a: self.gantt.refresh() if hasattr(self,"gantt") else None)
+        root.geometry("1500x920"); root.minsize(1120,680)
+        self._build_menu(); self._build_toolbar(); self._build_status(); self._build_views(); self._bind()
+        self.load_last_or_seed()
+        root.protocol("WM_DELETE_WINDOW", self.on_close); root.report_callback_exception = self.tk_error
+        self.root.after(150, self.net_poll); self.schedule_autosave()
+        self.root.after(400, lambda: self.start_job("fx", silent=True))
+    def set_lang(self, lang):
+        global LANG
+        LANG = lang; self.S["lang"] = lang; self.lang_var.set(lang); persist_settings()
+        self._zoom = self.gantt.day_w; self._collapsed = set(self.gantt.collapsed)
+        if self._auto_id: self.root.after_cancel(self._auto_id); self._auto_id = None
+        for w in self.root.winfo_children(): w.destroy()
+        self.root.config(menu=tk.Menu(self.root))
+        self.sched = schedule(self.P)
+        self._build_menu(); self._build_toolbar(); self._build_status(); self._build_views(); self._bind()
+        self.gantt.day_w = self._zoom; self.gantt.collapsed = self._collapsed
+        self.refresh_all(); self.schedule_autosave()
+    def _bind(self):
+        r = self.root
+        for k,f in (("<Control-z>",self.undo),("<Control-y>",self.redo),("<Control-s>",self.save_project),
+                    ("<Control-o>",self.open_project),("<Control-f>",lambda: self.search_entry.focus_set())):
+            r.bind(k, lambda e,fn=f: fn())
+        r.bind("<Control-n>", lambda e: self.new_project("Blank project"))
+        for k,f in (("<Control-d>",self.dup_task),("<Control-l>",self.link_sel),("<Control-u>",self.unlink_sel),
+                    ("<Control-c>",self.copy_sel),("<Control-v>",self.paste_clip),("<Insert>",self.add_task),
+                    ("<Delete>",self.del_task),("<F2>",self.task_info),("<Alt-Right>",self.indent),
+                    ("<Alt-Left>",self.outdent),("<Alt-Up>",lambda: self.move_dir(-1)),
+                    ("<Alt-Down>",lambda: self.move_dir(1))):
+            r.bind(k, lambda e,fn=f: self._kb(fn))
+        r.bind("<F5>", lambda e: self.changed())
+    def _kb(self, fn, *a):
+        w = self.root.focus_get()
+        if isinstance(w,(tk.Entry,ttk.Entry,tk.Text,ttk.Combobox,ttk.Spinbox,tk.Listbox)): return None
+        fn(*a); return "break"
+    def money(self, v):
+        if v is None: return "—"
+        try: v = float(v)
+        except Exception: return "—"
+        cur = self.P.get("currency","HNL"); disp = self.S.get("display_currency",cur)
+        rt = self.S.get("fx",{}).get("rates",{})
+        if cur != disp and rt.get(cur) and rt.get(disp): v = v/rt[cur]*rt[disp]
+        sym = {"HNL":"L","USD":"$","EUR":"€"}.get(disp, disp+" ")
+        return f"{sym} {v:,.2f}"
+    def _build_menu(self):
+        m = tk.Menu(self.root); self.root.config(menu=m)
+        def add(mn, lb, cmd=None, **kw): mn.add_command(label=tr(lb), command=cmd, **kw)
         fm = tk.Menu(m, tearoff=0)
-        fm.add_command(label=self.tr("mi_new"), command=self.new_project)
-        fm.add_command(label=self.tr("mi_open"), command=self.open_project)
-        fm.add_command(label=self.tr("mi_save"), command=lambda: self.save_project(False))
-        fm.add_command(label=self.tr("mi_saveas"), command=lambda: self.save_project(True))
-        fm.add_command(label=self.tr("mi_import"), command=self.import_file)
-        ex = tk.Menu(fm, tearoff=0)
-        ex.add_command(label=self.tr("mi_pdf_narr"), command=lambda: self.export_pdf("narrative"))
-        ex.add_command(label=self.tr("mi_pdf_plan"), command=lambda: self.export_pdf("plan"))
-        ex.add_command(label=self.tr("mi_pdf_full"), command=lambda: self.export_pdf("complete"))
-        ex.add_separator()
-        ex.add_command(label=self.tr("mi_txt"), command=self.export_txt)
-        ex.add_command(label=self.tr("mi_csv"), command=self.export_csv)
-        ex.add_command(label=self.tr("mi_json"), command=lambda: self.save_project(True))
-        ex.add_command(label=self.tr("mi_dxf"), command=self.export_dxf)
-        fm.add_cascade(label=self.tr("mi_export"), menu=ex)
-        fm.add_separator(); fm.add_command(label=self.tr("mi_exit"), command=self.on_close)
-        m.add_cascade(label=self.tr("m_file"), menu=fm)
-        em = tk.Menu(m, tearoff=0)
-        em.add_command(label=self.tr("mi_paste"), command=self.paste_input)
-        em.add_command(label=self.tr("mi_copy"), command=self.copy_doc)
-        em.add_command(label=self.tr("mi_clear"), command=self.new_project)
-        m.add_cascade(label=self.tr("m_edit"), menu=em)
-        xm = tk.Menu(m, tearoff=0)
-        xm.add_command(label=self.tr("mi_ex27"), command=lambda: self.load_example("l27"))
-        xm.add_command(label=self.tr("mi_ex26"), command=lambda: self.load_example("l26"))
-        xm.add_command(label=self.tr("mi_excoords"), command=lambda: self.load_example("coords"))
-        xm.add_command(label=self.tr("mi_exaz"), command=lambda: self.load_example("az"))
-        m.add_cascade(label=self.tr("m_examples"), menu=xm)
-        tm = tk.Menu(m, tearoff=0)
-        tm.add_command(label=self.tr("mi_parse"), command=self.do_parse)
-        tm.add_command(label=self.tr("mi_validate"), command=self.validate)
-        tm.add_command(label=self.tr("mi_bowditch"), command=self.do_bowditch)
-        tm.add_command(label=self.tr("mi_netdate"), command=self.fetch_time)
-        tm.add_command(label=self.tr("mi_check"), command=self.check_conn)
-        m.add_cascade(label=self.tr("m_tools"), menu=tm)
-        lm = tk.Menu(m, tearoff=0)
-        self._lang_var = tk.StringVar(value=self.lang)
-        lm.add_radiobutton(label=self.tr("mi_en"), variable=self._lang_var, value="en", command=lambda: self.set_language("en"))
-        lm.add_radiobutton(label=self.tr("mi_es"), variable=self._lang_var, value="es", command=lambda: self.set_language("es"))
-        m.add_cascade(label=self.tr("m_language"), menu=lm)
-        hm = tk.Menu(m, tearoff=0)
-        hm.add_command(label=self.tr("mi_guide"), command=lambda: self.show_text("guide_title", "guide_text"))
-        hm.add_command(label=self.tr("mi_build"), command=lambda: self.show_text("build_title", "build_text"))
-        hm.add_command(label=self.tr("mi_about"), command=lambda: self.show_text("about_title", "about_text", ver=APP_VERSION))
-        m.add_cascade(label=self.tr("m_help"), menu=hm)
-        self.root.config(menu=m)
-
-    # ----------------------------- language --------------------------------
-    def set_language(self, lang):
-        self.lang = lang
-        self.settings["lang"] = lang
-        self.retranslate()
-
-    def retranslate(self):
-        self.root.title(self.tr("app_title"))
-        for w, k in self.reg:
-            try: w.config(text=self.tr(k))
-            except Exception: pass
-        titles = ["tab_input", "tab_traverse", "tab_sketch", "tab_preview", "tab_network", "tab_settings"]
-        for i, k in enumerate(titles): self.nb.tab(i, text=self.tr(k))
-        for c, k in zip(("side", "brg", "dist", "dn", "de", "n", "e", "nb"),
-                        ("c_side", "c_brg", "c_dist", "c_dn", "c_de", "c_n", "c_e", "c_nb")):
-            self.tree.heading(c, text=self.tr(k))
-        self.lang_cb.config(values=[self.tr("lang_en"), self.tr("lang_es")])
-        self.lang_cb.current(0 if self.lang == "en" else 1)
-        self.mode_cb.config(values=[self.tr(k) for k in MODE_TR]); self.mode_cb.current(MODE_KEYS.index(self.mode_key))
-        self.dl_cb.config(values=[self.tr(k) for k in DL_TR]); self.dl_cb.current(DL_KEYS.index(self.doclang_key))
-        self.st_cb.config(values=[self.tr(k) for k in STYLE_TR]); self.st_cb.current(STYLE_KEYS.index(self.style_key))
-        self.folder_lbl.config(text=self.tr("o_datafolder", path=self.data_dir))
-        if hasattr(self, "_lang_var"): self._lang_var.set(self.lang)
-        self.build_menus()
-        self.refresh_metrics()
-        self.refresh_status()
-        self.refresh_preview()
-        self._net_label()
-
-    def _on_doclang(self, e):
-        self.doclang_key = DL_KEYS[self.dl_cb.current()]; self.schedule_refresh()
-
-    def _on_style(self, e):
-        self.style_key = STYLE_KEYS[self.st_cb.current()]; self.schedule_refresh()
-
-    # ------------------------------ parsing --------------------------------
-    def _auto_paste(self):
-        if self.ov["autoparse"].get() and not self._parsing:
-            if len(self.input.get("1.0", "end").strip()) > 20: self.do_parse(silent=True)
-
-    def paste_input(self):
-        try:
-            txt = self.root.clipboard_get()
-            self.input.delete("1.0", "end"); self.input.insert("1.0", txt)
-            if self.ov["autoparse"].get(): self.do_parse(silent=True)
-        except Exception: pass
-
-    def do_parse(self, silent=False):
-        if self._parsing: return
-        txt = self.input.get("1.0", "end").strip()
-        if not txt:
-            if not silent: messagebox.showinfo(self.tr("msg_info"), self.tr("msg_none"))
-            return
-        self._parsing = True
-        try:
-            res = parse_input(txt, self.mode_key)
-            if not res["sides"]:
-                self.det_lbl.config(text=self.tr("in_detected", kind=self.tr("kind_unknown")))
-                if not silent: messagebox.showinfo(self.tr("msg_info"), self.tr("msg_none"))
-                return
-            self.sides = res["sides"]
-            self.apply_meta(res["meta"])
-            self.det_lbl.config(text=self.tr("in_detected", kind=self.tr("kind_" + res["kind"])))
-            self.refresh_all()
-            if res["warnings"] and not silent:
-                messagebox.showinfo(self.tr("msg_info"), self.tr("msg_parsed_skip", n=len(self.sides)))
-            self.status(self.tr("msg_parsed", n=len(self.sides), kind=self.tr("kind_" + res["kind"])))
-        except Exception as ex:
-            logging.exception("parse")
-            if not silent: messagebox.showerror(self.tr("msg_err"), str(ex))
-        finally:
-            self._parsing = False
-
-    def load_example(self, which, silent=False):
-        samples = {"l27": SAMPLE_L27, "l26": SAMPLE_L26, "coords": SAMPLE_COORDS, "az": SAMPLE_AZ}
-        self._defaults()
-        self.input.delete("1.0", "end"); self.input.insert("1.0", samples[which])
-        self.mode_key = "auto"; self.mode_cb.current(0)
-        self.do_parse(silent=silent)
-
-    def import_file(self):
-        p = filedialog.askopenfilename(filetypes=[("Data", "*.txt *.csv *.json *.dat"), ("All", "*.*")])
-        if not p: return
-        try:
-            with open(p, "r", encoding="utf-8-sig", errors="replace") as f: txt = f.read()
-            self.input.delete("1.0", "end"); self.input.insert("1.0", txt)
-            self.mode_key = "auto"; self.mode_cb.current(0)
-            self.do_parse()
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), str(ex))
-
-    # ---------------------------- side editing -----------------------------
-    def _sel_index(self):
-        s = self.tree.selection()
-        return int(s[0]) if s else None
-
-    def on_tree_select(self, e):
-        i = self._sel_index()
-        if i is None or i >= len(self.sides): return
-        s = self.sides[i]
-        self.e_brg.set(fmt_bearing(s["az"])); self.e_dist.set(fmt_dist(s["dist"], self.opt_int("dec", 2)))
-        self.e_nb.set(s.get("nb", ""))
-
-    def _read_side_entries(self):
-        try: az = parse_bearing_str(self.e_brg.get())
-        except Exception:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_badbearing")); return None
-        try:
-            d = parse_num(self.e_dist.get())
-            if d <= 0: raise ValueError
-        except Exception:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_baddist")); return None
-        return {"a": 0, "b": 0, "az": az, "dist": d, "nb": self.e_nb.get().strip()}
-
-    def add_side(self):
-        s = self._read_side_entries()
-        if not s: return
-        self.sides.append(s); self.sides, _ = repair_chain(self.sides); self.refresh_all()
-
-    def update_side(self):
-        i = self._sel_index()
-        if i is None: messagebox.showinfo(self.tr("msg_info"), self.tr("msg_selectside")); return
-        s = self._read_side_entries()
-        if not s: return
-        self.sides[i] = s; self.sides, _ = repair_chain(self.sides); self.refresh_all()
-
-    def delete_side(self):
-        i = self._sel_index()
-        if i is None: messagebox.showinfo(self.tr("msg_info"), self.tr("msg_selectside")); return
-        self.sides.pop(i); self.sides, _ = repair_chain(self.sides); self.refresh_all()
-
-    def move_side(self, delta):
-        i = self._sel_index()
-        if i is None: return
-        j = i + delta
-        if 0 <= j < len(self.sides):
-            self.sides[i], self.sides[j] = self.sides[j], self.sides[i]
-            self.sides, _ = repair_chain(self.sides); self.refresh_all()
-
-    def reverse_sides(self):
-        self.sides = [dict(s, az=(s["az"] + 180) % 360) for s in reversed(self.sides)]
-        self.sides, _ = repair_chain(self.sides); self.refresh_all()
-
-    def clear_sides(self):
-        if self.sides and messagebox.askyesno(self.tr("msg_warn"), self.tr("msg_confirmclear")):
-            self.sides = []; self.refresh_all(); self.status(self.tr("msg_cleared"))
-
-    # ------------------------------ refresh --------------------------------
-    def schedule_refresh(self):
-        if self._pv_job:
-            try: self.root.after_cancel(self._pv_job)
-            except Exception: pass
-        self._pv_job = self.root.after(250, self.refresh_all)
-
+        tm = tk.Menu(fm, tearoff=0); cats = {}
+        for k,(cat,_,_) in TEMPLATES.items(): cats.setdefault(cat,[]).append(k)
+        for cat in ("Construction","Engineering","Software","Business","Personal"):
+            sub = tk.Menu(tm, tearoff=0)
+            for k in cats.get(cat,[]): add(sub,k,lambda x=k: self.new_project(x))
+            tm.add_cascade(label=tr(cat),menu=sub)
+        add(tm,"Blank project",lambda: self.new_project("Blank project"))
+        fm.add_cascade(label=tr("New from template"),menu=tm)
+        add(fm,"Open…\tCtrl+O",self.open_project)
+        self.recent = tk.Menu(fm,tearoff=0); fm.add_cascade(label=tr("Open recent"),menu=self.recent)
+        fm.add_separator(); add(fm,"Save\tCtrl+S",self.save_project); add(fm,"Save as…",self.save_as)
+        fm.add_separator()
+        im = tk.Menu(fm,tearoff=0)
+        add(im,"CSV…",self.import_csv_file); add(im,"MS Project XML…",self.import_xml_file)
+        add(im,"QTO Honduras project…",self.import_qto_file); add(im,"From URL…",self.import_url)
+        fm.add_cascade(label=tr("Import"),menu=im)
+        ex = tk.Menu(fm,tearoff=0)
+        add(ex,"PDF report…",self.export_pdf); add(ex,"CSV…",self.export_csv_file)
+        add(ex,"MS Project XML…",self.export_xml_file); add(ex,"POST JSON to webhook…",self.post_webhook)
+        fm.add_cascade(label=tr("Export"),menu=ex)
+        fm.add_separator(); add(fm,"Backup .zip…",self.backup); add(fm,"Restore backup…",self.restore)
+        fm.add_separator(); add(fm,"Exit",self.on_close); m.add_cascade(label=tr("File"),menu=fm)
+        em = tk.Menu(m,tearoff=0)
+        add(em,"Undo\tCtrl+Z",self.undo); add(em,"Redo\tCtrl+Y",self.redo); em.add_separator()
+        add(em,"Copy tasks\tCtrl+C",self.copy_sel); add(em,"Paste tasks\tCtrl+V",self.paste_clip)
+        add(em,"Delete\tDel",self.del_task)
+        add(em,"Select all",lambda: self.gantt.tree.selection_set([str(t["uid"]) for t in self.gantt.visible()]))
+        m.add_cascade(label=tr("Edit"),menu=em)
+        t2 = tk.Menu(m,tearoff=0)
+        add(t2,"New task\tIns",self.add_task); add(t2,"New milestone",self.add_milestone)
+        add(t2,"Duplicate\tCtrl+D",self.dup_task); t2.add_separator()
+        add(t2,"Indent\tAlt+→",self.indent); add(t2,"Outdent\tAlt+←",self.outdent)
+        add(t2,"Move up\tAlt+↑",lambda: self.move_dir(-1)); add(t2,"Move down\tAlt+↓",lambda: self.move_dir(1))
+        t2.add_separator(); add(t2,"Link selected\tCtrl+L",self.link_sel); add(t2,"Unlink\tCtrl+U",self.unlink_sel)
+        t2.add_separator(); add(t2,"Task information…\tEnter",self.task_info)
+        add(t2,"Update progress…",self.update_progress); t2.add_separator()
+        add(t2,"Set baseline…",self.set_baseline_cmd); add(t2,"Clear baseline",self.clear_baseline)
+        add(t2,"Level resources…",self.level); add(t2,"Clear leveling",self.clear_level)
+        m.add_cascade(label=tr("Task"),menu=t2)
+        pm = tk.Menu(m,tearoff=0)
+        add(pm,"Project information…",self.project_info); add(pm,"Status date…",self.set_status_date)
+        add(pm,"Working time & holidays",lambda: self.nb.select(self.tab_c)); pm.add_separator()
+        add(pm,"Fetch exchange rates",lambda: self.start_job("fx"))
+        m.add_cascade(label=tr("Project"),menu=pm)
+        vm = tk.Menu(m,tearoff=0)
+        for n in VIEWS:
+            vm.add_radiobutton(label=tr(n)+tr(" table"),variable=self.view_var,value=n,command=self.apply_view)
+        vm.add_separator()
+        for lb,w in ZOOMS: add(vm,"Zoom: "+lb,lambda x=w: self.gantt.set_zoom(x))
+        add(vm,"Scroll to today",lambda: self.gantt.scroll_to(date.today())); vm.add_separator()
+        add(vm,"Expand all",self.expand_all); add(vm,"Collapse all",self.collapse_all)
+        sm = tk.Menu(vm,tearoff=0)
+        for lb,k in (("Name","name"),("Start date","start"),("Duration","duration"),("Cost","cost"),("% complete","pct")):
+            add(sm,lb,lambda x=k: self.sort_by(x))
+        vm.add_cascade(label=tr("Sort siblings by"),menu=sm); vm.add_separator()
+        lm = tk.Menu(vm,tearoff=0)
+        lm.add_radiobutton(label=tr("English"),variable=self.lang_var,value="en",command=lambda: self.set_lang("en"))
+        lm.add_radiobutton(label=tr("Spanish"),variable=self.lang_var,value="es",command=lambda: self.set_lang("es"))
+        vm.add_cascade(label=tr("Language"),menu=lm)
+        m.add_cascade(label=tr("View"),menu=vm)
+        hm = tk.Menu(m,tearoff=0)
+        add(hm,"Quick-add syntax",self.help_quick); add(hm,"Shortcuts & calculation notes",self.help_keys)
+        add(hm,"About",self.about); m.add_cascade(label=tr("Help"),menu=hm)
+        self.rebuild_recent()
+    def rebuild_recent(self):
+        self.recent.delete(0,"end")
+        for p in self.S.get("recent",[])[:8]:
+            self.recent.add_command(label=os.path.basename(p),command=lambda x=p: self.open_path(x))
+        if not self.S.get("recent"): self.recent.add_command(label=tr("(empty)"),state="disabled")
+    def _build_toolbar(self):
+        f1 = ttk.Frame(self.root,padding=(6,4)); f1.pack(fill="x")
+        for lb,cmd in (("New",lambda: self.new_project("Blank project")),("Open",self.open_project),
+                       ("Save",self.save_project),("|",None),("Undo",self.undo),("Redo",self.redo),("|",None),
+                       ("+ Task",self.add_task),("+ Milestone",self.add_milestone),("Indent",self.indent),
+                       ("Outdent",self.outdent),("Up",lambda: self.move_dir(-1)),("Down",lambda: self.move_dir(1)),
+                       ("|",None),("Link",self.link_sel),("Unlink",self.unlink_sel),("Info",self.task_info),
+                       ("Progress",self.update_progress),("|",None),("Baseline",self.set_baseline_cmd),("Level",self.level)):
+            if lb == "|": ttk.Separator(f1,orient="vertical").pack(side="left",fill="y",padx=6)
+            else: B(f1,lb,cmd,padx=1,width=max(4,len(tr(lb))+1))
+        f2 = ttk.Frame(self.root,padding=(6,0)); f2.pack(fill="x")
+        ttk.Label(f2,text=tr("View")).pack(side="left")
+        vb = ttk.Combobox(f2,state="readonly",width=10,values=[tr(v) for v in VIEWS]); vb.pack(side="left",padx=4)
+        vb.set(tr(self.view_var.get()))
+        vb.bind("<<ComboboxSelected>>",lambda e: (self.view_var.set(list(VIEWS)[vb.current()]),self.apply_view()))
+        ttk.Label(f2,text=tr("Filter")).pack(side="left")
+        fb = ttk.Combobox(f2,state="readonly",width=17,values=[tr(f) for f in FILTERS]); fb.pack(side="left",padx=4)
+        fb.set(tr(self.filter_var.get()))
+        fb.bind("<<ComboboxSelected>>",lambda e: (self.filter_var.set(FILTERS[fb.current()]),self.gantt.refresh()))
+        ttk.Label(f2,text=tr("Search")).pack(side="left")
+        self.search_entry = ttk.Entry(f2,width=18,textvariable=self.search_var); self.search_entry.pack(side="left",padx=4)
+        B(f2,"Zoom −",lambda: self.gantt.set_zoom(self.gantt.day_w*0.8),padx=(8,1),width=7)
+        B(f2,"Zoom +",lambda: self.gantt.set_zoom(self.gantt.day_w*1.25),padx=1,width=7)
+        B(f2,"Today",lambda: self.gantt.scroll_to(date.today()),padx=1,width=6)
+        ttk.Label(f2,text=tr("Quick add")).pack(side="left",padx=(10,2))
+        self.quick_entry = ttk.Entry(f2,width=38); self.quick_entry.pack(side="left")
+        self.quick_entry.bind("<Return>",lambda e: self.quick_add())
+        B(f2,"Add",self.quick_add,padx=2,width=5); B(f2,"?",self.help_quick,width=2)
+        self.langbtn = B(f2,"ES" if LANG=="en" else "EN",lambda: self.set_lang("es" if LANG=="en" else "en"),
+                         side="right",width=3)
+    def _build_status(self):
+        f = ttk.Frame(self.root); f.pack(fill="x",side="bottom")
+        self.status_l = ttk.Label(f,text=tr("Ready"),anchor="w",padding=(8,3))
+        self.status_l.pack(side="left",fill="x",expand=True)
+        self.net_l = ttk.Label(f,text="",anchor="e",padding=(8,3)); self.net_l.pack(side="right")
+    def status(self,m): self.status_l.config(text=m)
+    def _build_views(self):
+        self.nb = ttk.Notebook(self.root); self.nb.pack(fill="both",expand=True,padx=6,pady=6)
+        self.tab_g = ttk.Frame(self.nb); self.nb.add(self.tab_g,text=tr("Gantt"))
+        self.gantt = GanttView(self,self.tab_g); self.gantt.pack(fill="both",expand=True)
+        self.tab_r = ttk.Frame(self.nb); self.nb.add(self.tab_r,text=tr("Resources"))
+        self.resview = ResourcesView(self,self.tab_r); self.resview.pack(fill="both",expand=True)
+        self.tab_p = ttk.Frame(self.nb); self.nb.add(self.tab_p,text=tr("Reports"))
+        self.repview = ReportsView(self,self.tab_p); self.repview.pack(fill="both",expand=True)
+        self.tab_c = ttk.Frame(self.nb); self.nb.add(self.tab_c,text=tr("Calendar"))
+        self.calview = CalendarView(self,self.tab_c); self.calview.pack(fill="both",expand=True)
+        self.tab_s = ttk.Frame(self.nb); self.nb.add(self.tab_s,text=tr("Settings"))
+        self.setview = SettingsView(self,self.tab_s); self.setview.pack(fill="both",expand=True)
+    def apply_view(self):
+        self.S["view"] = self.view_var.get(); self.gantt.set_view(self.view_var.get()); persist_settings()
+    def push_undo(self):
+        self.undo_stack.append(json.dumps(self.P)); self.undo_stack = self.undo_stack[-80:]; self.redo_stack.clear()
+    def undo(self):
+        if not self.undo_stack: self.status(tr("Nothing to undo.")); return
+        self.redo_stack.append(json.dumps(self.P))
+        self.P = normalize_project(json.loads(self.undo_stack.pop())); self.changed(); self.status(tr("Undo."))
+    def redo(self):
+        if not self.redo_stack: self.status(tr("Nothing to redo.")); return
+        self.undo_stack.append(json.dumps(self.P))
+        self.P = normalize_project(json.loads(self.redo_stack.pop())); self.changed(); self.status(tr("Redo."))
+    def changed(self, recalc=True):
+        if recalc: self.sched = schedule(self.P)
+        self.dirty = True; self.refresh_all()
     def refresh_all(self):
-        self._pv_job = None
-        n0 = self.opt_float("n0", 1000.0); e0 = self.opt_float("e0", 1000.0)
-        self.comp = compute_geometry(self.sides, n0, e0) if self.sides else None
-        self.refresh_tree(); self.refresh_metrics(); self.draw_sketch()
-        self.refresh_preview(); self.refresh_status()
-
-    def refresh_tree(self):
-        self.tree.delete(*self.tree.get_children())
-        if not self.comp: return
-        dec = self.opt_int("dec", 2)
-        for i, s in enumerate(self.sides):
-            n, e = self.comp["verts"][i]
-            self.tree.insert("", "end", iid=str(i), values=(
-                "%d-%d" % (s["a"], s["b"]), fmt_bearing(s["az"]), fmt_dist(s["dist"], dec),
-                "%.3f" % self.comp["dn"][i], "%.3f" % self.comp["de"][i],
-                "%.3f" % n, "%.3f" % e, s.get("nb", "")))
-
-    def refresh_metrics(self):
-        dec = self.opt_int("dec", 2); vara = self.opt_float("vara", VARA_DEFAULT)
-        tol = self.opt_int("tol", 5000)
-        self.tol_lbl.config(text=self.tr("m_tol", tol=tol))
-        if not self.comp or not self.sides:
-            for v in self.mv.values(): v.config(text=self.tr("v_none"))
-            return
-        c = self.comp
-        prec = "∞" if c["prec"] == float("inf") else "%d" % round(c["prec"])
-        self.mv["m_sides"].config(text=str(len(self.sides)))
-        self.mv["m_per"].config(text="%.2f m" % c["per"])
-        self.mv["m_area"].config(text="%.2f m²" % c["area"])
-        self.mv["m_v2"].config(text="%.2f v²" % (c["area"] / vara ** 2))
-        self.mv["m_close"].config(text="%+.3f / %+.3f m" % (c["cn"], c["ce"]))
-        self.mv["m_prec"].config(text="%.3f m  ·  1:%s" % (c["err"], prec))
-        ok = c["prec"] >= tol
-        self.mv["m_tol"].config(text=self.tr("v_pass") if ok else self.tr("v_fail"))
-        self.mv["m_inter"].config(text=str(self_intersections(c["verts"])))
-
-    def refresh_status(self):
-        if self.comp and self.sides:
-            prec = "∞" if self.comp["prec"] == float("inf") else "%d" % round(self.comp["prec"])
-            self.sum_lbl.config(text="%d  |  %.2f m²  |  1:%s" % (len(self.sides), self.comp["area"], prec))
-        else:
-            self.sum_lbl.config(text="")
-
-    def refresh_preview(self):
-        if not self.ov["autopreview"].get(): return
-        meta = self.get_meta()
-        txt = gen_document(meta, self.sides, self.comp, self.style_key, self.doc_lang(),
-                           self.opt_int("dec", 2), self.opt_float("vara", VARA_DEFAULT)) if self.sides else ""
-        self.preview.config(state="normal"); self.preview.delete("1.0", "end")
-        self.preview.insert("1.0", txt); self.preview.config(state="disabled")
-
-    def copy_doc(self):
-        txt = self.preview.get("1.0", "end").strip()
-        if txt:
-            self.root.clipboard_clear(); self.root.clipboard_append(txt)
-            self.status(self.tr("msg_copied"))
-
-    # ------------------------------- sketch --------------------------------
-    def sk_fit(self):
-        self.sk.update(zoom=1.0, px=0.0, py=0.0); self.draw_sketch()
-
-    def sk_zoom(self, f):
-        self.sk["zoom"] = max(0.05, min(50.0, self.sk["zoom"] * f)); self.draw_sketch()
-
-    def _sk_drag(self, e):
-        if self._drag:
-            self.sk["px"] += e.x - self._drag[0]; self.sk["py"] += e.y - self._drag[1]
-            self._drag = (e.x, e.y); self.draw_sketch()
-
-    def _sk_wheel(self, e):
-        self.sk_zoom(1.15 if e.delta > 0 else 0.87)
-
-    def draw_sketch(self):
-        c = self.canvas; c.delete("all")
-        if not self.comp or len(self.sides) < 2: return
-        w = max(c.winfo_width(), 50); h = max(c.winfo_height(), 50)
-        verts = self.comp["verts"]
-        ns = [v[0] for v in verts]; es = [v[1] for v in verts]
-        dn = (max(ns) - min(ns)) or 1.0; de = (max(es) - min(es)) or 1.0
-        base = min((w - 90) / de, (h - 90) / dn)
-        sc = base * self.sk["zoom"]
-        ox = w / 2 - (min(es) + de / 2) * sc + self.sk["px"]
-        oy = h / 2 + (min(ns) + dn / 2) * sc + self.sk["py"]
-        pt = lambda n, e: (ox + e * sc, oy - n * sc)
-        if self.ov["k_grid"].get():
-            step = 10 ** math.floor(math.log10(max(dn, de) / 5 or 1))
-            x0 = math.floor(min(es) / step) * step; x1 = math.ceil(max(es) / step) * step
-            y0 = math.floor(min(ns) / step) * step; y1 = math.ceil(max(ns) / step) * step
-            gx = x0
-            while gx <= x1:
-                x, _ = pt(0, gx); c.create_line(x, 0, x, h, fill="#dddddd"); gx += step
-            gy = y0
-            while gy <= y1:
-                _, y = pt(gy, 0); c.create_line(0, y, w, y, fill="#dddddd"); gy += step
-        cn = sum(ns) / len(ns); ce = sum(es) / len(es)
-        dec = self.opt_int("dec", 2)
-        for i in range(len(self.sides)):
-            x1, y1 = pt(*verts[i]); x2, y2 = pt(*verts[i + 1])
-            c.create_line(x1, y1, x2, y2, width=2)
-            if self.ov["k_labels"].get():
-                mn, me = (verts[i][0] + verts[i + 1][0]) / 2, (verts[i][1] + verts[i + 1][1]) / 2
-                x, y = pt(mn, me)
-                vn, ve = mn - cn, me - ce; vl = math.hypot(vn, ve) or 1.0
-                c.create_text(x + (ve / vl) * 16, y - (vn / vl) * 16, text=fmt_dist(self.sides[i]["dist"], dec), font=("TkDefaultFont", 8))
-                if self.ov["k_nb"].get() and self.sides[i].get("nb"):
-                    c.create_text(x + (ve / vl) * 32, y - (vn / vl) * 32, text=self.sides[i]["nb"], font=("TkDefaultFont", 8))
-        for i, (n, e) in enumerate(verts[:-1]):
-            x, y = pt(n, e)
-            c.create_oval(x - 3, y - 3, x + 3, y + 3, fill="black")
-            c.create_text(x + 9, y - 9, text=str(self.sides[i]["a"]), font=("TkDefaultFont", 9))
-        tol = self.opt_int("tol", 5000)
-        if self.comp["err"] > self.comp["per"] / max(tol, 1):
-            x1, y1 = pt(*verts[-1]); x2, y2 = pt(*verts[0])
-            c.create_line(x1, y1, x2, y2, fill="red", dash=(4, 3), width=2)
-        ax, ay = w - 30, 40
-        c.create_line(ax, ay + 26, ax, ay, width=2, arrow="last")
-        c.create_text(ax, ay - 12, text="N", font=("TkDefaultFont", 10, "bold"))
-        nice = 1.0
-        for cand in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000):
-            if cand * sc <= 120: nice = cand
-        bar = nice * sc; sx, sy = 20, h - 24
-        c.create_line(sx, sy, sx + bar, sy, width=3)
-        c.create_line(sx, sy - 5, sx, sy + 5); c.create_line(sx + bar, sy - 5, sx + bar, sy + 5)
-        c.create_text(sx + bar / 2, sy - 12, text="%g m" % nice, font=("TkDefaultFont", 8))
-
-    # ----------------------------- validation ------------------------------
-    def _issues(self):
-        issues = []
-        meta = self.get_meta()
-        missing = [self.tr(k) for k, mk in [("p_owner", "owner"), ("s_name", "surveyor"),
-                   ("s_no", "lic_no"), ("p_num", "lot_num"), ("p_muni", "muni"), ("p_depto", "depto")]
-                   if not meta.get(mk)]
-        if missing: issues.append(self.tr("msg_missing", fields=", ".join(missing)))
-        if self.comp and len(self.sides) >= 3:
-            tol = self.opt_int("tol", 5000)
-            if self.comp["prec"] < tol:
-                issues.append(self.tr("msg_closure", prec="%d" % round(self.comp["prec"]), tol=tol))
-            ni = self_intersections(self.comp["verts"])
-            if ni: issues.append(self.tr("msg_inter", n=ni))
-            try:
-                man = float(str(meta.get("area_m2", "")).replace(",", "."))
-                if self.comp["area"] > 0 and abs(man - self.comp["area"]) / self.comp["area"] > 0.005:
-                    issues.append(self.tr("msg_areadiff", d="%.2f" % (100 * abs(man - self.comp["area"]) / self.comp["area"])))
-            except (ValueError, TypeError): pass
-        return issues
-
-    def validate(self):
-        if len(self.sides) < 3:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
-        issues = self._issues()
-        if issues:
-            messagebox.showwarning(self.tr("msg_warn"), "\n".join("• " + i for i in issues))
-        else:
-            prec = "∞" if self.comp["prec"] == float("inf") else "%d" % round(self.comp["prec"])
-            messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_validok", prec=prec, area="%.2f" % self.comp["area"]))
-
-    def do_bowditch(self):
-        if not self.comp or len(self.sides) < 3:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
-        before = self.comp["err"]
-        if before < 1e-9:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_adjnone")); return
-        self.sides = bowditch_adjust(self.sides, self.comp)
-        self.refresh_all()
-        self.status(self.tr("msg_adj", before="%.3f" % before, after="%.6f" % self.comp["err"]))
-
-    # ------------------------------- exports -------------------------------
-    def _default_name(self, ext):
-        meta = self.get_meta()
-        base = ("Lote_%s_%s" % (meta.get("lot_num") or "X", meta.get("lot_name") or "")).strip("_ ")
-        base = re.sub(r"[^\w\-]+", "_", base) or "proyecto"
-        return base + "." + ext
-
-    def _ask_save(self, ext, ftypes):
-        return filedialog.asksaveasfilename(defaultextension="." + ext, initialfile=self._default_name(ext), filetypes=ftypes)
-
-    def _after_export(self, path):
-        self.status(self.tr("msg_exported", path=path))
-        if self.ov["openafter"].get():
-            try:
-                if hasattr(os, "startfile"): os.startfile(path)
-                else:
-                    import subprocess
-                    subprocess.Popen(["xdg-open", path])
-            except Exception: pass
-
-    def export_pdf(self, style):
-        if len(self.sides) < 3:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
-        issues = self._issues()
-        if issues and not messagebox.askyesno(self.tr("msg_warn"), self.tr("msg_askcontinue", issues="\n".join("• " + i for i in issues))):
-            return
-        p = self._ask_save("pdf", [("PDF", "*.pdf")])
-        if not p: return
+        s = self.sched
+        self.root.title(f"{APP_NAME} — {self.P['name']}{' *' if self.dirty else ''}")
+        self.gantt.refresh(); self.resview.refresh(); self.repview.refresh(); self.calview.refresh()
+        self.status(tr("{} tasks · finish {} · {} critical · {} · {}% complete · {} overallocated · {} warnings")
+                    .format(f"{len(self.gantt.visible())}/{len(self.P['tasks'])}",dstr(s["finish"]),s["crit_count"],
+                            self.money(s["cost"]),f"{s['pct']:.0f}",len(s["over_info"]),len(s["warns"])))
+    def schedule_autosave(self):
+        if self._closing: return
+        self._auto_id = self.root.after(max(10,int(self.S.get("autosave_sec",45)))*1000, self.autosave_tick)
+    def autosave_tick(self):
         try:
-            build_pdf(p, self.get_meta(), self.sides, self.comp, style, self.doc_lang(),
-                      self.opt_int("dec", 2), self.opt_float("vara", VARA_DEFAULT))
-            self.last_pdf = p
-            self._after_export(p)
-        except ImportError:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_needfpdf"))
-        except Exception as ex:
-            logging.exception("pdf")
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
-
-    def export_txt(self):
-        if not self.sides:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
-        p = self._ask_save("txt", [("Text", "*.txt")])
-        if not p: return
-        try:
-            txt = gen_document(self.get_meta(), self.sides, self.comp, self.style_key,
-                               self.doc_lang(), self.opt_int("dec", 2), self.opt_float("vara", VARA_DEFAULT))
-            with open(p, "w", encoding="utf-8") as f: f.write(txt)
-            self._after_export(p)
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
-
-    def export_csv(self):
-        if not self.sides:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
-        p = self._ask_save("csv", [("CSV", "*.csv")])
-        if not p: return
-        try:
-            build_csv(p, self.sides, self.comp, self.doc_lang(), self.opt_int("dec", 2))
-            self._after_export(p)
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
-
-    def export_dxf(self):
-        if not self.sides:
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_needsides")); return
-        p = self._ask_save("dxf", [("DXF", "*.dxf")])
-        if not p: return
-        try:
-            build_dxf(p, self.sides, self.comp); self._after_export(p)
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), self.tr("msg_exporterr", e=str(ex)))
-
-    # ------------------------------ projects -------------------------------
-    def new_project(self):
-        if self.sides and not messagebox.askyesno(self.tr("msg_warn"), self.tr("msg_confirmnew")): return
-        self._defaults(); self.sides = []; self.project_path = None
-        self.input.delete("1.0", "end"); self.refresh_all(); self.status(self.tr("msg_new"))
-
-    def save_project(self, ask):
-        p = self.project_path if (not ask and self.project_path) else self._ask_save("json", [("JSON", "*.json")])
-        if not p: return
-        try:
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(project_json(self.get_meta(), self.sides), f, ensure_ascii=False, indent=1)
-            self.project_path = p; self.status(self.tr("msg_saved", path=p))
-        except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), str(ex))
-
+            if self.dirty:
+                self.save_project(quiet=True)
+                self.net_l.config(text=tr("Autosaved ")+datetime.now().strftime("%H:%M:%S"))
+        except Exception as ex: log("autosave",ex)
+        self.schedule_autosave()
+    def load_last_or_seed(self):
+        p = self.S.get("last_project")
+        if p and os.path.exists(p):
+            if self.open_path(p,push=False): return
+        self.P = normalize_project(seed_demo()); self.path = None; self.sched = schedule(self.P); self.refresh_all()
+        self.status(tr("Demo project loaded. File → New from template to start your own."))
+    def load_project(self,P,path=None):
+        self.P = normalize_project(P); self.path = path; self.sched = schedule(self.P)
+        self.gantt.collapsed.clear(); self.gantt._init_done = False; self.dirty = False; self.refresh_all()
+    def new_project(self,key):
+        if self.dirty and not ask("New project","Discard unsaved changes?"): return
+        self.push_undo()
+        self.load_project(blank_project() if key=="Blank project" else build_template(key))
+        self.status(tr("New project: {}").format(tr(key)))
     def open_project(self):
-        p = filedialog.askopenfilename(filetypes=[("JSON", "*.json"), ("All", "*.*")])
-        if not p: return
+        fp = filedialog.askopenfilename(filetypes=[("Project files","*.pdesk *.json *.xml *.csv"),("All files","*.*")])
+        if fp: self.open_path(fp)
+    def open_path(self,fp,push=True):
         try:
-            with open(p, "r", encoding="utf-8-sig") as f: data = json.load(f)
-            sides = [{"a": int(s.get("a", 0)), "b": int(s.get("b", 0)), "az": float(s["az"]) % 360,
-                      "dist": float(s["dist"]), "nb": str(s.get("nb", ""))} for s in data["sides"]]
-            self.sides, _ = repair_chain(sides)
-            self._defaults(); self.apply_meta(data.get("meta", {}))
-            self.project_path = p; self.refresh_all(); self.status(self.tr("msg_loaded", path=p))
+            with open(fp,"r",encoding="utf-8-sig",errors="replace") as f: P = sniff_project(f.read())
         except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), str(ex))
-
-    # ------------------------------ settings -------------------------------
-    def _gather_settings(self):
-        s = dict(self.settings)
-        s.update(lang=self.lang, doc_lang=self.doclang_key, style=self.style_key,
-                 tol=self.opt_int("tol", 5000), vara=self.opt_float("vara", VARA_DEFAULT),
-                 n0=self.opt_float("n0", 1000.0), e0=self.opt_float("e0", 1000.0),
-                 dec=self.opt_int("dec", 2),
-                 autoparse=self.ov["autoparse"].get(), autopreview=self.ov["autopreview"].get(),
-                 openafter=self.ov["openafter"].get(), autosave=self.ov["autosave"].get(),
-                 hook_url=self.ov["hook_url"].get().strip(), hook_token=self.ov["hook_token"].get().strip())
-        try: s["geo"] = self.root.geometry()
-        except Exception: pass
-        return s
-
-    def save_settings(self):
-        self.settings = self._gather_settings()
+            err("Open", tr("Cannot open {}:\n{}").format(os.path.basename(fp),ex)); return False
+        if push: self.push_undo()
+        self.load_project(P, fp if fp.endswith((".pdesk",".json")) else None)
+        rec = self.S.setdefault("recent",[])
+        if fp in rec: rec.remove(fp)
+        rec.insert(0,fp); self.S["recent"] = rec[:8]; persist_settings(); self.rebuild_recent()
+        self.status(tr("Opened {} — {} tasks").format(os.path.basename(fp),len(P["tasks"])))
+        return True
+    def default_path(self): return os.path.join(DATA_DIR,"projects",f"{self.P['id']}.pdesk")
+    def save_project(self,quiet=False):
+        if not self.path: self.path = self.default_path()
+        save_json(self.path,self.P); self.S["last_project"] = self.path
+        rec = self.S.setdefault("recent",[])
+        if self.path not in rec: rec.insert(0,self.path); self.S["recent"] = rec[:8]
+        persist_settings(); self.rebuild_recent(); self.dirty = False
+        self.root.title(f"{APP_NAME} — {self.P['name']}")
+        if not quiet:
+            t = tr("Saved ")+datetime.now().strftime("%H:%M:%S"); self.status(t); self.net_l.config(text=t)
+    def save_as(self):
+        fp = filedialog.asksaveasfilename(defaultextension=".pdesk",
+             initialfile=self.P["name"].replace(" ","_")+".pdesk",
+             filetypes=[("ProjectDesk project","*.pdesk"),("JSON","*.json")])
+        if fp: self.path = fp; self.save_project()
+    def sel_tasks(self): return [self.sched["by"][u] for u in self.gantt.selected_uids() if u in self.sched["by"]]
+    def task_passes(self,t,r,f,q):
+        s = self.sched
+        if q:
+            nm = " ".join(s["byres"][a["res"]]["name"] for a in s["asg_by"].get(t["uid"],[]) if a["res"] in s["byres"])
+            if q not in (t["name"]+" "+t.get("notes","")+" "+nm).lower(): return False
+        if f=="Critical": return r["crit"] and t["uid"] not in s["summary"]
+        if f=="Milestones": return r["span"]==0 and t["uid"] not in s["summary"]
+        if f=="Summary tasks": return t["uid"] in s["summary"]
+        if f=="Incomplete": return t["pct"]<100
+        if f=="Completed": return t["pct"]>=100
+        if f=="Overdue": return r["ef"]<s["status_d"] and t["pct"]<100
+        if f=="Due in 7 days": return s["status_d"]<=r["ef"]<=s["status_d"]+timedelta(days=7)
+        if f=="Overallocated":
+            ov = set()
+            for i in s["over_info"].values(): ov.update(i["tasks"])
+            return t["uid"] in ov
+        if f=="Manual": return bool(t.get("manual"))
+        if f=="Has notes": return bool(t.get("notes"))
+        if f=="Has deadline": return bool(t.get("deadline"))
+        return True
+    def insert_index(self):
+        sel = self.sel_tasks()
+        if not sel: return len(self.P["tasks"]),1
+        t = sel[-1]; return self.P["tasks"].index(t)+1+len(descendants(self.P,t["uid"])), t["level"]
+    def add_task(self):
+        i,lv = self.insert_index(); self.push_undo()
+        t = mk_task(self.P, bi("New task|Nueva tarea"), self.S.get("default_duration",1), lv)
+        self.P["tasks"].insert(i,t); self.changed(); self.gantt.select(t["uid"])
+    def add_milestone(self):
+        i,lv = self.insert_index(); self.push_undo()
+        t = mk_task(self.P, bi("Milestone|Hito"), 0, lv); self.P["tasks"].insert(i,t)
+        self.changed(); self.gantt.select(t["uid"])
+    def quick_add(self):
+        s = self.quick_entry.get().strip()
+        if not s: return
+        self.push_undo(); wk = len(self.P["workweek"]); idx,lv = self.insert_index()
+        dur = self.S.get("default_duration",1)
+        m = re.search(r"\b(\d+(?:\.\d+)?)\s*(d|w|days?|weeks?|sem)\b",s,re.I)
+        if m:
+            dur = float(m.group(1))*(wk if m.group(2).lower().startswith(("w","s")) else 1); s = s.replace(m.group(0)," ")
+        pct = 0; m = re.search(r"\bp:(\d+)%?",s)
+        if m: pct = min(100,float(m.group(1))); s = s.replace(m.group(0)," ")
+        preds = []; m = re.search(r"\b(?:after|despues de|después de)\s+([\d,;\s]+(?:FS|SS|FF|SF|[+-]\d+(?:\.\d+)?d?)*)",s,re.I)
+        if m:
+            idu = {i:u for u,i in self.sched["id_map"].items()}
+            for tok in re.split(r"[;,]",m.group(1)):
+                pr = parse_pred_token(tok,idu)
+                if pr: preds.append(pr)
+            s = s.replace(m.group(0)," ")
+        asg = []
+        for seg in re.findall(r"@([^@]+)",s):
+            um = re.search(r"(\d+(?:\.\d+)?)\s*%?",seg); un = float(um.group(1)) if um else 100
+            nm = (seg.replace(um.group(0)," ") if um else seg).strip()
+            if not nm: continue
+            rr = next((r for r in self.P["resources"] if nm.lower() in r["name"].lower()),None)
+            if rr is None:
+                rr = mk_res(self.P,nm.title(),"work",0,100,tr("Team") if LANG=="en" else "Equipo")
+                self.P["resources"].append(rr)
+            asg.append((rr,un)); s = s.replace("@"+seg," ")
+        ms = "!" in s; s = s.replace("!"," ")
+        nm = re.sub(r"\s+"," ",s).strip(" ,;") or bi("New task|Nueva tarea")
+        if ms: dur = 0
+        t = mk_task(self.P,nm,dur,lv,preds,pct); self.P["tasks"].insert(idx,t)
+        for rr,un in asg:
+            a = mk_asg(self.P,t["uid"],rr["uid"],un)
+            if rr["type"]=="cost": a["cost"] = un; a["units"] = 0
+            self.P["assignments"].append(a)
+        self.quick_entry.delete(0,"end"); self.changed(); self.gantt.select(t["uid"])
+        self.status(tr("Added: {} ({}, {} links, {} resources)").format(nm,dur_str(dur),len(preds),len(asg)))
+    def task_block(self,t): return [t]+[self.sched["by"][u] for u in descendants(self.P,t["uid"])]
+    def dup_task(self):
+        sel = self.sel_tasks()
+        if not sel: return
+        self.push_undo()
+        for t in sel:
+            blk = self.task_block(t); idx = self.P["tasks"].index(t)+len(blk); rm = {}; cps = []
+            for x in blk:
+                cp = json.loads(json.dumps(x)); cp["uid"] = new_uid(self.P); rm[x["uid"]] = cp["uid"]; cps.append(cp)
+            for cp in cps: cp["preds"] = [dict(p,uid=rm[p["uid"]]) for p in cp["preds"] if p["uid"] in rm]
+            self.P["tasks"][idx:idx] = cps
+            for x,cp in zip(blk,cps):
+                for a in [a for a in self.P["assignments"] if a["task"]==x["uid"]]:
+                    self.P["assignments"].append(mk_asg(self.P,cp["uid"],a["res"],a["units"],a.get("work"),a.get("cost")))
+        self.changed()
+    def del_task(self):
+        sel = self.sel_tasks()
+        if not sel: return
+        drop = set()
+        for t in sel: drop.add(t["uid"]); drop.update(descendants(self.P,t["uid"]))
+        if not ask("Delete", tr("Delete {} task(s)? Undo is available.").format(len(drop))): return
+        self.push_undo()
+        self.P["tasks"] = [t for t in self.P["tasks"] if t["uid"] not in drop]
+        for t in self.P["tasks"]: t["preds"] = [p for p in t["preds"] if p["uid"] not in drop]
+        self.P["assignments"] = [a for a in self.P["assignments"] if a["task"] not in drop]
+        if self.P.get("baseline"):
+            self.P["baseline"]["tasks"] = {k:v for k,v in self.P["baseline"]["tasks"].items() if int(k) not in drop}
+        self.changed()
+    def _shift(self,ts,d):
+        for t in ts: t["level"] = max(1,t["level"]+d)
+    def indent(self):
+        sel = self.sel_tasks()
+        if not sel: return
+        self.push_undo()
+        for t in sel:
+            i = self.P["tasks"].index(t)
+            if i == 0: continue
+            prev = self.P["tasks"][i-1]
+            if t["level"] > prev["level"]: continue
+            self._shift(self.task_block(t),1)
+        self.changed()
+    def outdent(self):
+        sel = self.sel_tasks()
+        if not sel: return
+        self.push_undo()
+        for t in sel:
+            if t["level"] > 1: self._shift(self.task_block(t),-1)
+        self.changed()
+    def move_task_block(self,su,du,below=True):
+        by = {t["uid"]:t for t in self.P["tasks"]}; src,dst = by.get(su),by.get(du)
+        if not src or not dst: return
+        sb = self.task_block(src)
+        if dst in sb: self.status(tr("Cannot drop into its own subtasks.")); return
+        db = self.task_block(dst); self.push_undo()
+        ts = [t for t in self.P["tasks"] if t not in sb]; di = ts.index(dst)
+        at = di+len(db) if below else di
+        self._shift(sb,dst["level"]-src["level"]); ts[at:at] = sb; self.P["tasks"] = ts
+        self.changed(); self.gantt.select(su); self.status(tr("Moved '{}' to level {}.").format(src["name"],src["level"]))
+    def move_dir(self,d):
+        sel = self.sel_tasks()
+        if not sel: return
+        t = sel[0]; ts = self.P["tasks"]; i = ts.index(t); blk = self.task_block(t)
+        if d < 0:
+            if i == 0: return
+            prev = ts[i-1]
+            if prev["level"] != t["level"]: self.status(tr("Move within sibling tasks.")); return
+            pb = self.task_block(prev); st = i-len(pb); self.push_undo()
+            self.P["tasks"] = ts[:st]+blk+pb+ts[i+len(blk):]
+        else:
+            a = i+len(blk)
+            if a >= len(ts): return
+            nx = ts[a]
+            if nx["level"] != t["level"]: self.status(tr("Move within sibling tasks.")); return
+            nb = self.task_block(nx); self.push_undo()
+            self.P["tasks"] = ts[:i]+nb+blk+ts[a+len(nb):]
+        self.changed(); self.gantt.select(t["uid"])
+    def link_sel(self):
+        u = self.gantt.selected_uids()
+        if len(u) < 2: self.status(tr("Select two or more tasks to link (Ctrl+L).")); return
+        order = [t["uid"] for t in self.P["tasks"] if t["uid"] in u]; self.push_undo()
+        by = self.sched["by"]; lt = self.S.get("default_link","FS")
+        for a,b in zip(order,order[1:]):
+            if not any(p["uid"]==a for p in by[b]["preds"]): by[b]["preds"].append({"uid":a,"type":lt,"lag":0})
+        self.changed(); self.status(tr("Linked {} tasks ({}).").format(len(order),lt))
+    def unlink_sel(self):
+        u = set(self.gantt.selected_uids())
+        if not u: return
+        self.push_undo()
+        for t in self.P["tasks"]:
+            if t["uid"] in u:
+                t["preds"] = [] if len(u)==1 else [p for p in t["preds"] if p["uid"] not in u]
+        self.changed(); self.status(tr("Links removed."))
+    def task_info(self):
+        sel = self.sel_tasks()
+        if not sel: self.status(tr("Select a task first.")); return
+        d = TaskDialog(self,sel[0]); self.root.wait_window(d)
+        if d.result: self.push_undo(); self.changed()
+    def quick_pct(self,v):
+        sel = self.sel_tasks()
+        if not sel: return
+        self.push_undo()
+        for t in sel:
+            t["pct"] = float(v); r = self.sched["tasks"][t["uid"]]
+            if v>0 and not t.get("actual_start"): t["actual_start"] = r["es"].isoformat()
+            if v>=100 and not t.get("actual_finish"): t["actual_finish"] = TODAY()
+            if v==0: t["actual_start"] = t["actual_finish"] = None
+        self.changed()
+    def update_progress(self):
+        sel = self.sel_tasks()
+        if not sel: self.status(tr("Select tasks to update.")); return
+        d = ProgressDialog(self,sel); self.root.wait_window(d)
+        if not d.result: return
+        self.push_undo()
+        for t in sel:
+            r = self.sched["tasks"][t["uid"]]; t["pct"] = float(d.result["pct"])
+            if t["pct"]>0: t["actual_start"] = d.result["ast"] or t.get("actual_start") or r["es"].isoformat()
+            else: t["actual_start"] = t["actual_finish"] = None
+            t["actual_finish"] = (d.result["af"] or t.get("actual_finish") or TODAY()) if t["pct"]>=100 else None
+        self.changed()
+    def set_baseline_cmd(self):
+        if self.P.get("baseline") and not ask("Set baseline","A baseline exists. Overwrite it with the current schedule?"): return
+        self.push_undo(); set_baseline(self.P,self.sched); self.changed(); self.status(tr("Baseline set for the entire project."))
+    def clear_baseline(self):
+        if not self.P.get("baseline"): return
+        if not ask("Clear baseline","Remove the saved baseline?"): return
+        self.push_undo(); self.P["baseline"] = None; self.changed()
+    def level(self):
+        w = bool(self.S.get("level_within_float",True))
+        if not ask("Level resources", tr("Delay lower-priority tasks to resolve overallocations.\nOnly tasks with float: {}.\n\nProceed? (Undo available)").format(tr("yes") if w else tr("no"))): return
+        self.push_undo(); moved,unres = level_resources(self.P,w); self.changed()
+        m = tr("Leveling finished: {} task(s) delayed.").format(len(moved))
+        if unres:
+            m += tr("\nUnresolved: {} (all conflicting tasks are critical/manual).").format(
+                ", ".join(self.sched["byres"][u]["name"] for u in unres if u in self.sched["byres"]))
+        info("Level resources", m)
+    def clear_level(self):
+        self.push_undo(); n = 0
+        for t in self.P["tasks"]:
+            if t.get("level_floor"): t["level_floor"] = None; n += 1
+        self.changed(); self.status(tr("Leveling cleared on {} task(s).").format(n))
+    def project_info(self):
+        d = ProjectInfoDialog(self); self.root.wait_window(d)
+        if d.result: self.push_undo(); self.P.update(d.result); self.changed()
+    def set_status_date(self):
+        v = simpledialog.askstring(tr("Status date…").rstrip("…"),tr("Date (YYYY-MM-DD or DD/MM/YYYY):"),
+                                   initialvalue=self.P.get("status_date",TODAY()),parent=self.root)
+        d = dparse(v or "")
+        if d: self.push_undo(); self.P["status_date"] = d.isoformat(); self.changed()
+    def expand_all(self): self.gantt.collapsed.clear(); self.gantt.refresh()
+    def collapse_all(self): self.gantt.collapsed = set(self.sched["summary"]); self.gantt.refresh()
+    def sort_by(self,key):
+        s = self.sched
+        def kf(t):
+            r = s["tasks"][t["uid"]]
+            return {"name":t["name"].lower(),"start":r["es_i"],"duration":-r["dur_f"],
+                    "cost":-r["cost"],"pct":-t["pct"]}.get(key,0)
+        self.push_undo()
+        def rec(items):
+            g = []; i = 0
+            while i < len(items):
+                t = items[i]; j = i+1
+                while j < len(items) and items[j]["level"] > t["level"]: j += 1
+                g.append((t,rec(items[i+1:j]))); i = j
+            g.sort(key=lambda x: kf(x[0])); out = []
+            for t,ch in g: out.append(t); out.extend(ch)
+            return out
+        self.P["tasks"] = rec(self.P["tasks"]); self.changed(); self.status(tr("Sorted by {} (within outline).").format(tr(key)))
+    def copy_sel(self):
+        sel = self.sel_tasks()
+        if not sel: return
+        u = {t["uid"] for t in sel}
+        tops = [t for t in sel if self.sched["parent"].get(t["uid"]) not in u]
+        blocks = []; cov = set()
+        for t in tops:
+            blk = self.task_block(t)
+            if any(x["uid"] in cov for x in blk): continue
+            cov.update(x["uid"] for x in blk); bu = {x["uid"] for x in blk}
+            ru = {a["res"] for a in self.P["assignments"] if a["task"] in bu}
+            blocks.append({"tasks":blk,"assignments":[a for a in self.P["assignments"] if a["task"] in bu],
+                           "resources":[r for r in self.P["resources"] if r["uid"] in ru]})
+        self.root.clipboard_clear(); self.root.clipboard_append("PDESK1:"+json.dumps(blocks))
+        self.status(tr("Copied {} task(s).").format(len(cov)))
+    def paste_clip(self):
+        try: txt = self.root.clipboard_get()
+        except Exception: return
+        if not txt.startswith("PDESK1:"):
+            try:
+                P = import_csv(txt); self.push_undo(); idx,lv = self.insert_index()
+                for t in P["tasks"]: t["uid"] = new_uid(self.P)
+                self.P["tasks"][idx:idx] = P["tasks"]; self.changed()
+                self.status(tr("Pasted {} tasks from text.").format(len(P["tasks"])))
+            except Exception: self.status(tr("Clipboard has no tasks."))
+            return
+        try: blocks = json.loads(txt[7:])
+        except Exception: self.status(tr("Clipboard data invalid.")); return
+        self.push_undo(); idx,lv = self.insert_index()
+        base = blocks[0]["tasks"][0]["level"] if blocks and blocks[0]["tasks"] else 1
+        delta = lv-base; new = []
+        for b in blocks:
+            rm = {}; rr = {}
+            for r in b["resources"]:
+                ex = next((x for x in self.P["resources"] if x["name"]==r["name"] and x["type"]==r["type"]),None)
+                if ex: rr[r["uid"]] = ex["uid"]
+                else:
+                    cp = dict(r); cp["uid"] = new_uid(self.P); rr[r["uid"]] = cp["uid"]; self.P["resources"].append(cp)
+            st = len(new)
+            for t in b["tasks"]:
+                cp = json.loads(json.dumps(t)); cp["uid"] = new_uid(self.P)
+                cp["level"] = max(1,cp["level"]+delta); rm[t["uid"]] = cp["uid"]; new.append(cp)
+            for cp in new[st:]: cp["preds"] = [dict(p,uid=rm[p["uid"]]) for p in cp["preds"] if p["uid"] in rm]
+            for a in b["assignments"]:
+                if a["task"] in rm and a["res"] in rr:
+                    self.P["assignments"].append(mk_asg(self.P,rm[a["task"]],rr[a["res"]],a["units"],a.get("work"),a.get("cost")))
+        self.P["tasks"][idx:idx] = new; self.changed(); self.status(tr("Pasted {} task(s).").format(len(new)))
+    def import_csv_file(self):
+        fp = filedialog.askopenfilename(filetypes=[("CSV","*.csv *.txt"),("All","*.*")])
+        if not fp: return
         try:
-            with open(os.path.join(self.data_dir, "settings.json"), "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=1)
-            self.status(self.tr("msg_settsaved"))
+            with open(fp,"r",encoding="utf-8-sig",errors="replace") as f: P = import_csv(f.read())
+            self.push_undo(); self.load_project(P); self.status(tr("Imported {} tasks from CSV.").format(len(P["tasks"])))
+        except Exception as ex: err("Import CSV",str(ex))
+    def import_xml_file(self):
+        fp = filedialog.askopenfilename(filetypes=[("MS Project XML","*.xml"),("All","*.*")])
+        if not fp: return
+        try:
+            with open(fp,"r",encoding="utf-8-sig",errors="replace") as f: P = import_xml(f.read())
+            self.push_undo(); self.load_project(P)
+            self.status(tr("Imported {} tasks from MS Project XML.").format(len(P["tasks"])))
+        except Exception as ex: err("Import XML",str(ex))
+    def import_qto_file(self):
+        fp = filedialog.askopenfilename(filetypes=[("QTO project","*.json"),("All","*.*")])
+        if not fp: return
+        d = QTOSeqDialog(self); self.root.wait_window(d)
+        if not d.result: return
+        try:
+            with open(fp,"r",encoding="utf-8-sig",errors="replace") as f: P,n = import_qto(f.read(), d.result=="seq")
+            self.push_undo(); self.load_project(P)
+            self.status(tr("Imported {} tasks from QTO ({} chapters).").format(len(P["tasks"]),n))
+        except Exception as ex: err("QTO import",str(ex))
+    def import_url(self):
+        u = simpledialog.askstring(tr("Import from URL"),tr("URL of a project file (JSON, MS Project XML or CSV):"),
+                                   initialvalue="https://",parent=self.root)
+        if u and u.startswith("http"): self.start_job("url_import",url=u)
+    def export_csv_file(self):
+        fp = filedialog.asksaveasfilename(defaultextension=".csv",initialfile="tasks.csv",filetypes=[("CSV","*.csv")])
+        if not fp: return
+        try: export_csv(self.P,fp); self.status(tr("CSV exported: ")+fp)
+        except Exception as ex: err("Export CSV",str(ex))
+    def export_xml_file(self):
+        fp = filedialog.asksaveasfilename(defaultextension=".xml",initialfile="project.xml",
+                                          filetypes=[("MS Project XML","*.xml")])
+        if not fp: return
+        try: export_xml(self.P,fp); self.status(tr("MS Project XML exported: ")+fp)
+        except Exception as ex: err("Export XML",str(ex))
+    def export_pdf(self):
+        d = PDFDialog(self); self.root.wait_window(d)
+        if not d.result: return
+        self.S["pdf"] = d.result; persist_settings()
+        fp = filedialog.asksaveasfilename(defaultextension=".pdf",initialfile=self.P["name"].replace(" ","_")+".pdf",
+                                          filetypes=[("PDF","*.pdf")])
+        if not fp: return
+        try:
+            e = build_pdf(self.P,fp,d.result,self.money)
+            self.status(tr("PDF exported ({}): {}").format(e,fp))
+            info("PDF", tr("PDF written with {} engine:\n{}").format(e,fp))
         except Exception as ex:
-            messagebox.showerror(self.tr("msg_err"), str(ex))
-
-    def _load_settings(self):
+            log("pdf",traceback.format_exc()); err("Export PDF",str(ex))
+    def post_webhook(self):
+        u = simpledialog.askstring(tr("POST to webhook"),tr("The full project JSON will be POSTed to this URL:"),
+                                   initialvalue="https://",parent=self.root)
+        if u and u.startswith("http"): self.start_job("post",url=u)
+    def backup(self):
+        fp = filedialog.asksaveasfilename(defaultextension=".zip",
+             initialfile=f"projectdesk_backup_{datetime.now():%Y%m%d_%H%M%S}.zip",filetypes=[("ZIP","*.zip")])
+        if not fp: return
         try:
-            with open(os.path.join(self.data_dir, "settings.json"), "r", encoding="utf-8") as f:
-                self.settings.update(json.load(f))
-        except Exception: pass
-
-    def reset_settings(self):
-        self.settings = default_settings()
-        self.ov["tol"].set(str(self.settings["tol"])); self.ov["vara"].set(str(self.settings["vara"]))
-        self.ov["n0"].set(str(self.settings["n0"])); self.ov["e0"].set(str(self.settings["e0"]))
-        self.ov["dec"].set(str(self.settings["dec"]))
-        for k in ("autoparse", "autopreview", "openafter", "autosave"): self.ov[k].set(self.settings[k])
-        self.ov["hook_url"].set(""); self.ov["hook_token"].set("")
-        self.style_key = self.settings["style"]; self.doclang_key = self.settings["doc_lang"]
-        self.retranslate(); self.refresh_all(); self.status(self.tr("msg_setreset"))
-
-    def open_folder(self):
+            self.save_project(quiet=True)
+            with zipfile.ZipFile(fp,"w",zipfile.ZIP_DEFLATED) as z:
+                sp = os.path.join(DATA_DIR,"settings.json")
+                if os.path.exists(sp): z.write(sp,"settings.json")
+                pd = os.path.join(DATA_DIR,"projects")
+                for fn in os.listdir(pd):
+                    if fn.endswith((".pdesk",".json")): z.write(os.path.join(pd,fn),"projects/"+fn)
+            self.status(tr("Backup created: ")+fp)
+        except Exception as ex: err("Backup",str(ex))
+    def restore(self):
+        fp = filedialog.askopenfilename(filetypes=[("ZIP","*.zip")])
+        if not fp: return
+        if not ask("Restore","Replace settings and projects from this backup?"): return
         try:
-            if hasattr(os, "startfile"): os.startfile(self.data_dir)
+            with zipfile.ZipFile(fp) as z:
+                for n in z.namelist():
+                    if ".." in n or n.startswith(("/","\\")): continue
+                    if n=="settings.json" or (n.startswith("projects/") and n.endswith((".pdesk",".json"))):
+                        dst = os.path.join(DATA_DIR,n.replace("/",os.sep))
+                        os.makedirs(os.path.dirname(dst),exist_ok=True)
+                        with open(dst,"wb") as f: f.write(z.read(n))
+            load_settings(); self.S = SETTINGS; self.set_lang(LANG)
+            self.undo_stack.clear(); self.redo_stack.clear(); self.load_last_or_seed()
+            self.status(tr("Backup restored."))
+        except Exception as ex: err("Restore",str(ex))
+    def open_data_folder(self):
+        try:
+            if sys.platform.startswith("win"): os.startfile(DATA_DIR)
             else:
                 import subprocess
-                subprocess.Popen(["xdg-open", self.data_dir])
+                subprocess.Popen(["open" if sys.platform=="darwin" else "xdg-open", DATA_DIR])
+        except Exception: info("Data folder",DATA_DIR)
+    def net_log(self,m):
+        line = f"[{datetime.now():%H:%M:%S}] {m}"; log(line)
+        try:
+            w = self.calview.netlog; w.configure(state="normal"); w.insert("end",line+"\n"); w.see("end")
+            w.configure(state="disabled")
         except Exception: pass
-
-    def _restore_session(self):
+    def start_job(self,kind,silent=False,**kw):
+        if self.job_kind:
+            if not silent: info("Network","A network job is already running.")
+            return
+        if kind == "post": kw["payload"] = json.dumps(self.P)
+        self.job_kind = kind; self.net_l.config(text=tr("Network: {}…").format(kind))
+        if not silent: self.net_log(f"{kind}…")
+        def work():
+            q = self.netq
+            try:
+                if kind == "fx":
+                    c = cache_get("fx",6*3600)
+                    if c: q.put(("fx",c,"cache")); return
+                    rates = None; src = None
+                    try:
+                        t,_ = http_get("https://open.er-api.com/v6/latest/USD"); d = json.loads(t)
+                        if d.get("result")=="success":
+                            rates = {k:float(v) for k,v in d["rates"].items()}; src = "open.er-api.com"
+                    except Exception as ex: q.put(("log",f"er-api: {type(ex).__name__}"))
+                    if rates is None:
+                        t,_ = http_get("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json")
+                        rates = {k.upper():float(v) for k,v in json.loads(t)["usd"].items()}; src = "currency-api (jsDelivr)"
+                    d = {"rates":rates,"date":TODAY(),"source":src}; cache_set("fx",d); q.put(("fx",d,src))
+                elif kind == "countries":
+                    c = cache_get("countries",30*86400)
+                    if c: q.put(("countries",c,"cache")); return
+                    t,_ = http_get("https://date.nager.at/api/v3/AvailableCountries")
+                    it = sorted([(x["countryCode"],x["name"]) for x in json.loads(t)],key=lambda x: x[1])
+                    cache_set("countries",it); q.put(("countries",it,"date.nager.at"))
+                elif kind == "holidays":
+                    out = []
+                    for y in kw["years"]:
+                        k = f"hol_{kw['country']}_{y}"; c = cache_get(k,30*86400)
+                        if c is None:
+                            t,_ = http_get(f"https://date.nager.at/api/v3/PublicHolidays/{y}/{kw['country']}")
+                            c = [{"date":h["date"],"name":h.get("localName") or h.get("name",""),
+                                  "src":f"date.nager.at ({kw['country']})"} for h in json.loads(t)]
+                            cache_set(k,c); q.put(("log",f"{kw['country']} {y}: {len(c)}"))
+                        else: q.put(("log",f"{kw['country']} {y}: cache ({len(c)})"))
+                        out.extend(c)
+                    q.put(("holidays",out))
+                elif kind == "url_import":
+                    t,_ = http_get(kw["url"],timeout=15); q.put(("import",t,kw["url"]))
+                elif kind == "post":
+                    _,code = http_get(kw["url"],timeout=15,data=kw["payload"].encode("utf-8"),ctype="application/json")
+                    q.put(("posted",code,kw["url"]))
+            except Exception as ex: q.put(("error",kind,f"{type(ex).__name__}: {ex}"))
+            finally: q.put(("done",kind))
+        threading.Thread(target=work,daemon=True).start()
+    def net_poll(self):
+        if self._closing: return
         try:
-            with open(os.path.join(self.data_dir, "session.json"), "r", encoding="utf-8") as f:
-                d = json.load(f)
-            self._defaults(); self.apply_meta(d.get("meta", {}))
-            self.sides, _ = repair_chain([dict(s) for s in d.get("sides", [])])
-            self.input.delete("1.0", "end"); self.input.insert("1.0", d.get("input", ""))
-            self.refresh_all()
-            return bool(self.sides)
-        except Exception:
-            return False
-
+            while True:
+                m = self.netq.get_nowait()
+                try: self._net(m)
+                except Exception: log("net handler",traceback.format_exc())
+        except queue.Empty: pass
+        self.root.after(150,self.net_poll)
+    def _net(self,m):
+        k = m[0]
+        if k == "log": self.net_log(m[1])
+        elif k == "done": self.job_kind = None; self.net_l.config(text="")
+        elif k == "error":
+            self.net_log(f"{m[1]} — {m[2]}")
+            if m[1] != "fx":
+                messagebox.showwarning(tr("Network"),tr("{} failed:\n{}\nCached/built-in data remains in use.").format(m[1],m[2]))
+        elif k == "fx":
+            self.S["fx"] = m[1]; persist_settings(); self.setview.refresh(); self.changed(recalc=False)
+            self.net_log(f"FX {m[2]}: 1 USD = {m[1]['rates'].get('HNL',0):.4f} HNL")
+        elif k == "countries":
+            self.calview.set_countries(m[1]); self.net_log(f"{len(m[1])} countries ({m[2]})")
+        elif k == "holidays":
+            self.push_undo(); hol = {h["date"]:h for h in self.P["holidays"]}; add = 0
+            for h in m[1]:
+                if h["date"] not in hol: add += 1
+                hol[h["date"]] = h
+            self.P["holidays"] = sorted(hol.values(),key=lambda x: x["date"]); self.changed()
+            self.net_log(f"+{add} holidays"); self.status(tr("{} holidays added to the calendar.").format(add))
+        elif k == "import":
+            try:
+                P = sniff_project(m[1])
+                if ask("Import from URL", tr("Replace current project with '{}' ({} tasks)?").format(P["name"],len(P["tasks"]))):
+                    self.push_undo(); self.load_project(P); self.net_log(f"imported {m[2]}")
+            except Exception as ex: err("Import from URL", tr("Not a recognized project file:\n{}").format(ex))
+        elif k == "posted":
+            self.net_log(f"POST {m[2]} → HTTP {m[1]}"); self.status(tr("Project POSTed (HTTP {}).").format(m[1]))
+    def help_quick(self):
+        info("Quick-add syntax", bi(
+ "Type a task and press Enter:\n\n  Excavate footings 4d after 3,5FS+2d @Mason 200% @Excavator p:30\n\n"
+ "  4d / 2w        duration (days / working weeks)\n  after 3,5SS+2  predecessors by row ID, type FS/SS/FF/SF, lag ±days\n"
+ "  @Name 150%     assign resource (created if missing)\n  p:30           percent complete\n  !              milestone\n\n"
+ "Everything else becomes the task name. Templates: File → New from template.|"+
+ "Escriba una tarea y presione Enter:\n\n  Excavar zapatas 4d después de 3,5FS+2d @Albañil 200% @Retroexcavadora p:30\n\n"
+ "  4d / 2sem      duración (días / semanas laborales)\n  después de 3,5SS+2  predecesoras por ID de fila, tipo FS/SS/FF/SF, desfase ±días\n"
+ "  @Nombre 150%   asigna recurso (se crea si no existe)\n  p:30           porcentaje de avance\n  !              hito\n\n"
+ "Lo demás será el nombre de la tarea. Plantillas: Archivo → Nuevo desde plantilla."))
+    def help_keys(self):
+        info("Shortcuts & calculation notes", bi(
+ "Ctrl+N/O/S new/open/save · Ctrl+Z/Y undo/redo · Ins new task · Del delete · Enter/F2 information\n"
+ "Alt+←/→ outdent/indent · Alt+↑/↓ move · Ctrl+L/U link/unlink · Ctrl+C/V copy/paste tasks\n"
+ "Ctrl+F search · F5 recalculate · Ctrl+wheel zoom\n"
+ "Drag bar = move (sets start constraint); drag edges = duration; Shift-drag bar→bar = link;\n"
+ "drag table rows = reorder/reparent.\n\n"
+ "CPM forward/backward pass over the working calendar (weekends, holidays, hours/day).\n"
+ "Finish dates are inclusive; FS successors of milestones start the same day; lag is in working days.\n"
+ "Critical = total float ≤ threshold. EV/AC default to cost × % complete unless actuals are entered.\n"
+ "Leveling is a priority-based heuristic. QTO import: duration = quantity ÷ crew daily output.|"+
+ "Ctrl+N/O/S nuevo/abrir/guardar · Ctrl+Z/Y deshacer/rehacer · Ins nueva tarea · Supr eliminar · Enter/F2 información\n"
+ "Alt+←/→ quitar/sangrar · Alt+↑/↓ mover · Ctrl+L/U vincular/desvincular · Ctrl+C/V copiar/pegar tareas\n"
+ "Ctrl+F buscar · F5 recalcular · Ctrl+rueda zoom\n"
+ "Arrastrar barra = mover (fija restricción de inicio); bordes = duración; Shift+arrastrar barra→barra = vincular;\n"
+ "arrastrar filas = reordenar/cambiar nivel.\n\n"
+ "CPM con pasada hacia adelante y atrás sobre el calendario laboral (fines de semana, feriados, horas/día).\n"
+ "Fechas de fin inclusivas; el sucesor FS de un hito inicia el mismo día; el desfase es en días laborales.\n"
+ "Crítica = holgura total ≤ umbral. VG/CR por defecto = costo × % avance salvo que se registren reales.\n"
+ "La nivelación es heurística por prioridad. Importación QTO: duración = cantidad ÷ rendimiento diario."))
+    def about(self):
+        info("About", f"{APP_NAME} {VERSION}\n\n" + bi(
+ "Gantt scheduling · resources · baselines · earned value\nMS Project XML / CSV / QTO interop · PDF · network calendars & FX|"
+ "Cronograma Gantt · recursos · líneas base · valor ganado\nInteroperabilidad MS Project XML / CSV / QTO · PDF · calendarios y TC en red")
+ + f"\n\n{DATA_DIR}\n{len(TEMPLATES)} " + bi("templates|plantillas")
+ + "\npyinstaller --onefile --noconsole --name ProjectDesk projectdesk.py")
+    def tk_error(self,exc,val,tb):
+        log("Tk error:","".join(traceback.format_exception(exc,val,tb)))
+        try:
+            if self.dirty: self.save_project(quiet=True)
+        except Exception: pass
+        err("Unexpected error", tr("{}: {}\n\nThe event was logged to projectdesk.log. Your work has been autosaved.")
+            .format(exc.__name__,val))
     def on_close(self):
+        self._closing = True
         try:
-            self.settings = self._gather_settings()
-            with open(os.path.join(self.data_dir, "settings.json"), "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=1)
-            if self.settings["autosave"]:
-                with open(os.path.join(self.data_dir, "session.json"), "w", encoding="utf-8") as f:
-                    json.dump({"meta": self.get_meta(), "sides": self.sides,
-                               "input": self.input.get("1.0", "end")}, f, ensure_ascii=False)
+            if self._auto_id: self.root.after_cancel(self._auto_id)
+            self.save_project(quiet=True); persist_settings()
         except Exception: pass
         self.root.destroy()
 
-    # ------------------------------- dialogs -------------------------------
-    def show_text(self, title_key, text_key, **kw):
-        w = tk.Toplevel(self.root); w.title(self.tr(title_key)); w.geometry("620x520")
-        t = scrolledtext.ScrolledText(w, wrap="word", font="TkFixedFont")
-        t.pack(fill="both", expand=True, padx=8, pady=8)
-        t.insert("1.0", self.tr(text_key, **kw)); t.config(state="disabled")
-        tk.Button(w, text=self.tr("msg_ok"), command=w.destroy).pack(pady=(0, 8))
-        w.transient(self.root)
-
-    # ------------------------------- network -------------------------------
-    def _run(self, name, fn, ok, err):
-        if name in self.busy: return
-        self.busy.add(name); self._cbs[name] = (ok, err)
-        def worker():
-            try: payload = fn()
-            except Exception as ex: self.q.put((name, False, str(ex)))
-            else: self.q.put((name, True, payload))
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _poll(self):
-        try:
-            while True:
-                name, okflag, payload = self.q.get_nowait()
-                self.busy.discard(name)
-                ok, err = self._cbs.get(name, (None, None))
-                cb = ok if okflag else err
-                if cb:
-                    try: cb(payload)
-                    except Exception: logging.exception("callback")
-        except queue.Empty:
-            pass
-        self.root.after(80, self._poll)
-
-    def _net_label(self):
-        txt = self.tr({"online": "st_online", "offline": "st_offline",
-                       "checking": "st_checking"}.get(self.net_state, "st_unknown"))
-        self.net_lbl.config(text=txt)
-        if hasattr(self, "conn_lbl"): self.conn_lbl.config(text=txt)
-
-    def check_conn(self):
-        self.net_state = "checking"; self._net_label()
-        def work():
-            for host, url in (("google.com", "https://www.google.com/generate_204"),
-                              ("pypi.org", "https://pypi.org/simple/")):
-                try:
-                    st, _ = _http(url, timeout=6)
-                    if st in (200, 204): return host
-                except Exception: continue
-            raise RuntimeError("no connection")
-        def ok(host):
-            self.net_state = "online"; self._net_label(); self.status(self.tr("msg_netok", host=host))
-        def err(e):
-            self.net_state = "offline"; self._net_label(); self.status(self.tr("msg_netfail", e=e))
-        self._run("conn", work, ok, err)
-
-    def geocode(self):
-        q = self.geo_query.get().strip()
-        if not q: return
-        def work():
-            import urllib.parse
-            url = ("https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=5&accept-language="
-                   + self.lang + "&q=" + urllib.parse.quote(q))
-            st, body = _http(url, timeout=8)
-            return json.loads(body.decode("utf-8"))
-        def ok(res):
-            self.geo_results = res
-            self.geo_lb.delete(0, "end")
-            if not res: self.status(self.tr("msg_geonone")); return
-            for r in res: self.geo_lb.insert("end", r.get("display_name", "")[:110])
-            self.net_state = "online"; self._net_label()
-        def err(e):
-            self.net_state = "offline"; self._net_label(); self.status(self.tr("msg_netfail", e=e))
-        self._run("geo", work, ok, err)
-
-    def apply_geo(self):
-        sel = self.geo_lb.curselection()
-        if not sel or not self.geo_results:
-            self.status(self.tr("msg_geonone")); return
-        r = self.geo_results[sel[0]]
-        addr = r.get("address", {})
-        muni = (addr.get("city") or addr.get("town") or addr.get("village") or
-                addr.get("municipality") or addr.get("hamlet") or addr.get("county") or "")
-        depto = addr.get("state", "")
-        if muni: self.vars["muni"].set(muni)
-        if depto: self.vars["depto"].set(DEPT_FIX.get(strip_accents(depto).lower(), depto))
-        if addr.get("country"): self.vars["country"].set(addr["country"])
-        lat = float(r.get("lat", 0)); lon = float(r.get("lon", 0))
-        self.lat_v.set("%.6f" % lat); self.lon_v.set("%.6f" % lon)
-        zone = int((lon + 180) / 6) + 1; hem = "N" if lat >= 0 else "S"
-        self.refresh_all()
-        self.status(self.tr("msg_geoapplied", place=muni or r.get("display_name", "")[:40],
-                            lat="%.5f" % lat, lon="%.5f" % lon, zone=zone, hem=hem))
-
-    def reverse_geo(self):
-        try: lat = float(self.lat_v.get()); lon = float(self.lon_v.get())
-        except ValueError: return
-        def work():
-            url = ("https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&accept-language="
-                   + self.lang + "&lat=%f&lon=%f" % (lat, lon))
-            st, body = _http(url, timeout=8)
-            return [json.loads(body.decode("utf-8"))]
-        def ok(res):
-            self.geo_results = res; self.geo_lb.delete(0, "end")
-            self.geo_lb.insert("end", res[0].get("display_name", "")[:110])
-            self.geo_lb.selection_set(0); self.apply_geo()
-        def err(e): self.status(self.tr("msg_netfail", e=e))
-        self._run("rev", work, ok, err)
-
-    def fetch_time(self):
-        def work():
-            try:
-                st, body = _http("https://worldtimeapi.org/api/timezone/America/Tegucigalpa", timeout=6)
-                return json.loads(body.decode("utf-8"))["datetime"][:10]
-            except Exception:
-                st, body = _http("https://timeapi.io/api/Time/current/zone?timeZone=America/Tegucigalpa", timeout=6)
-                return json.loads(body.decode("utf-8"))["dateTime"][:10]
-        def ok(d):
-            self.vars["date"].set(d); self.status(self.tr("msg_timeok", date=d))
-        def err(e): self.status(self.tr("msg_timefail", e=e))
-        self._run("time", work, ok, err)
-
-    def lib_check(self):
-        def work():
-            try:
-                import fpdf
-                cur = getattr(fpdf, "__version__", "?")
-            except ImportError:
-                cur = "not installed"
-            st, body = _http("https://pypi.org/pypi/fpdf2/json", timeout=8)
-            latest = json.loads(body.decode("utf-8"))["info"]["version"]
-            return cur, latest
-        def ok(r):
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_libok", cur=r[0], latest=r[1]))
-        def err(e): self.status(self.tr("msg_libfail", e=e))
-        self._run("lib", work, ok, err)
-
-    def _hook_headers(self, ctype):
-        h = {"Content-Type": ctype}
-        tok = self.ov["hook_token"].get().strip()
-        if tok: h["Authorization"] = "Bearer " + tok
-        return h
-
-    def hook_test(self):
-        url = self.ov["hook_url"].get().strip()
-        if not url: return
-        def work():
-            data = json.dumps({"event": "test", "app": APP_NAME, "version": APP_VERSION}).encode("utf-8")
-            st, body = _http(url, data=data, headers=self._hook_headers("application/json"), timeout=10)
-            return st, body[:200].decode("utf-8", "replace")
-        def ok(r): messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_hookok", code=r[0], body=r[1]))
-        def err(e): messagebox.showerror(self.tr("msg_err"), self.tr("msg_hookfail", e=e))
-        self._run("hook", work, ok, err)
-
-    def hook_upload(self):
-        url = self.ov["hook_url"].get().strip()
-        if not url: return
-        if not self.last_pdf or not os.path.exists(self.last_pdf):
-            messagebox.showinfo(self.tr("msg_info"), self.tr("msg_nopdf")); return
-        path = self.last_pdf
-        def work():
-            boundary = "----CadastralConverterBoundary7ma4d9"
-            fname = os.path.basename(path)
-            with open(path, "rb") as f: content = f.read()
-            body = (("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
-                     "Content-Type: application/pdf\r\n\r\n" % (boundary, fname)).encode("utf-8")
-                    + content + ("\r\n--%s--\r\n" % boundary).encode("utf-8"))
-            st, resp = _http(url, data=body,
-                             headers=self._hook_headers("multipart/form-data; boundary=" + boundary), timeout=20)
-            return st, resp[:200].decode("utf-8", "replace")
-        def ok(r): messagebox.showinfo(self.tr("msg_ok"), self.tr("msg_uploadok", code=r[0], body=r[1]))
-        def err(e): messagebox.showerror(self.tr("msg_err"), self.tr("msg_uploadfail", e=e))
-        self._run("upload", work, ok, err)
-
-
+# ------------------------------------------------------------------ entry
 def main():
-    if os.name == "nt":
-        try:
-            import ctypes
-            try: ctypes.windll.shcore.SetProcessDpiAwareness(1)
-            except Exception:
-                try: ctypes.windll.user32.SetProcessDPIAware()
-                except Exception: pass
+    global DATA_DIR, LOG, LANG
+    ap = argparse.ArgumentParser(description=f"{APP_NAME} {VERSION}")
+    ap.add_argument("--data-dir",default=None); ap.add_argument("--lang",choices=["en","es"],default=None)
+    ap.add_argument("--version",action="store_true"); ap.add_argument("file",nargs="?",default=None)
+    a = ap.parse_args()
+    if a.version:
+        try: print(f"{APP_NAME} {VERSION}")
         except Exception: pass
-    root = tk.Tk()
-    App(root)
+        return
+    DATA_DIR = resolve_data_dir(a.data_dir)
+    try:
+        LOG = logging.getLogger("projectdesk"); LOG.setLevel(logging.INFO)
+        fh = logging.FileHandler(os.path.join(DATA_DIR,"projectdesk.log"),encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(message)s")); LOG.addHandler(fh)
+    except Exception: LOG = None
+    load_settings()
+    if a.lang: LANG = a.lang; SETTINGS["lang"] = a.lang
+    try:
+        import ctypes; ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception: pass
+    def hook(t,v,tb):
+        log("fatal:","".join(traceback.format_exception(t,v,tb))); sys.__excepthook__(t,v,tb)
+    sys.excepthook = hook
+    root = tk.Tk(); app = App(root)
+    if a.file and os.path.exists(a.file): app.open_path(os.path.abspath(a.file))
     root.mainloop()
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        err = traceback.format_exc()
-        try:
-            logging.error(err)
-        except Exception:
-            pass
-        try:
-            messagebox.showerror(APP_NAME, err)
-        except Exception:
-            sys.stderr.write(err)
+    main()
