@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ProjectDesk — Gantt / CPM scheduling, resources, baselines, earned value.
+ProjectDesk — Construction scheduling: Gantt / CPM, crews, materials, baselines, EV.
 Native Tkinter desktop app. Standard library only; fpdf2 optional (better PDF).
 
 RUN:      python projectdesk.py
@@ -11,6 +11,9 @@ DATA:     ProjectDesk_data beside the exe/script (portable), else %APPDATA%.
 NETWORK:  holidays (date.nager.at), FX (er-api / jsDelivr), import from URL,
           POST project to webhook. All cached, threaded, offline-safe.
 INTEROP:  MS Project XML (MSPDI), CSV, QTO Honduras project JSON, PDF.
+TEMPLATES: construction only — buildings, structure, site works, roofing,
+           finishes, MEP. Crews and material rates follow Honduran practice
+           (jornal/8 h, saco 42.5 kg, quintal, pie tablar, bloque 15/10).
 """
 import os, sys, io, re, csv, json, math, time, uuid, gzip, zlib, ssl, queue, copy
 import zipfile, logging, argparse, threading, traceback
@@ -23,8 +26,8 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from tkinter import font as tkfont
 
-APP_NAME = "ProjectDesk"; VERSION = "1.2.1"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ProjectDesk/1.2"
+APP_NAME = "ProjectDesk"; VERSION = "1.3.0"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ProjectDesk/1.3"
 SSL_CTX = ssl.create_default_context()
 TODAY = lambda: date.today().isoformat()
 NOW_ISO = lambda: datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -220,8 +223,6 @@ ES = {
  "Blue: normal   Red: critical   Black band: summary   Diamond: milestone   Dark inner bar: progress   Green line: status date":
  "Azul: normal   Rojo: crítica   Banda negra: resumen   Rombo: hito   Barra interna: avance   Línea verde: fecha de estado",
  "Work (h)": "Trabajo (h)", "Page {}": "Página {}",
- "Construction": "Construcción", "Engineering": "Ingeniería", "Software": "Software",
- "Business": "Negocios", "Personal": "Personal",
  "Links on summary tasks are ignored.": "Se ignoran los vínculos en tareas de resumen.",
  "Invalid predecessor ignored.": "Predecesora inválida ignorada.",
  "Dependency cycle: link {}→{} removed.": "Ciclo de dependencias: se quitó el vínculo {}→{}.",
@@ -233,18 +234,49 @@ ES = {
  "Scheduled before project start.": "Programada antes del inicio del proyecto.",
  "Negative float: constraint/deadline conflict.": "Holgura negativa: conflicto de restricción/fecha límite.",
  "Deadline missed ({}).": "Fecha límite incumplida ({}).",
+ # resource groups
+ "Management": "Gerencia", "Labor": "Mano de obra", "Technical": "Técnico", "Equipment": "Equipo",
+ "Materials": "Materiales", "Transport": "Transporte", "Steel": "Acero", "Precast": "Prefabricados",
+ "Timber": "Madera", "Hardware": "Ferretería", "Roofing": "Cubiertas", "Finishes": "Acabados",
+ "Electrical": "Eléctrico", "Plumbing": "Hidrosanitario",
+ # template categories
+ "Buildings": "Edificaciones", "Structure & civil": "Estructura y obra civil",
+ "Site & infrastructure": "Sitio e infraestructura", "Roofing & envelope": "Cubiertas y envolvente",
+ "Finishes & remodel": "Acabados y remodelación", "MEP & energy": "Instalaciones y energía",
+ "Specialty": "Especialidades",
+ # template names
  "House construction (demo)": "Construcción de vivienda (demo)",
- "Perimeter wall": "Muro perimetral", "Concrete slab & floor": "Losa y piso de concreto",
- "Roofing & structure": "Cubierta y estructura", "Bathroom remodel": "Remodelación de baño",
- "Kitchen remodel": "Remodelación de cocina", "Water tank & septic": "Tanque de agua y fosa séptica",
- "Earthworks & paving": "Movimiento de tierras y pavimento", "Solar PV 10 kW": "Solar FV 10 kW",
- "Warehouse build": "Construcción de bodega", "Water supply line": "Línea de agua potable",
- "Survey & design package": "Paquete de topografía y diseño", "Software release": "Lanzamiento de software",
- "Agile sprint (2 weeks)": "Sprint ágil (2 semanas)", "ERP migration": "Migración de ERP",
- "Mobile app MVP": "MVP de app móvil", "Corporate event": "Evento corporativo",
- "Marketing campaign": "Campaña de marketing", "Office relocation": "Mudanza de oficina",
- "Hiring & onboarding": "Contratación e inducción", "ISO 9001 audit prep": "Preparación auditoría ISO 9001",
- "Wedding": "Boda", "Thesis / research": "Tesis / investigación", "Home move": "Mudanza de casa",
+ "Two-storey house": "Vivienda de dos niveles",
+ "Apartment block (4 units)": "Edificio de 4 apartamentos",
+ "Warehouse / industrial shed": "Bodega / nave industrial",
+ "Classroom block": "Bloque de aulas",
+ "Health clinic": "Clínica de salud",
+ "Perimeter wall (block)": "Muro perimetral de bloque",
+ "Chain-link fence": "Cerca de malla ciclónica",
+ "Retaining wall": "Muro de contención",
+ "Footings & concrete frame": "Zapatas y marco de concreto",
+ "Vigueta & bovedilla slab": "Losa de vigueta y bovedilla",
+ "Concrete floor & paving": "Firme y piso de concreto",
+ "Water tank & cistern": "Tanque y cisterna",
+ "Septic tank & soakaway": "Fosa séptica y pozo de absorción",
+ "Earthworks & site prep": "Movimiento de tierras y plataforma",
+ "Access road & paving": "Camino de acceso y adoquinado",
+ "Storm drainage & culverts": "Drenaje pluvial y alcantarillas",
+ "Water supply line": "Línea de agua potable",
+ "Sports court": "Cancha deportiva",
+ "Roof structure & sheets": "Estructura y lámina de techo",
+ "Re-roofing & repair": "Cambio de techo y reparación",
+ "Waterproofing & roof repair": "Impermeabilización de cubierta",
+ "Bathroom remodel": "Remodelación de baño",
+ "Kitchen remodel": "Remodelación de cocina",
+ "Interior finishes package": "Paquete de acabados interiores",
+ "Plycem partitions & ceiling": "Divisiones y cielo de Plycem",
+ "Doors & windows package": "Paquete de puertas y ventanas",
+ "Electrical installation": "Instalación eléctrica",
+ "Plumbing & sanitary": "Instalación hidrosanitaria",
+ "Solar PV 10 kW": "Solar FV 10 kW",
+ "Demolition & site clearing": "Demolición y limpieza de sitio",
+ "Swimming pool": "Piscina",
 }
 def tr(s): return ES.get(s, s) if LANG == "es" else s
 def bi(s):
@@ -466,356 +498,507 @@ def normalize_project(P):
     P["seq"] = seq
     return P
 
-# ------------------------------------------------------------------ resource pool + templates
+# ------------------------------------------------------------------ construction resource pool
+# key: (EN, ES, type, HNL rate per hour or per unit, max units %, group, material label, QTO id)
 POOL = {
- "pm":("Project Manager","Jefe de proyecto","work",90,100,"Management",""),
- "mae":("Foreman","Maestro de obra","work",78,100,"Labor",""),
- "mas":("Mason","Albañil","work",60,300,"Labor",""),
- "hel":("Helper","Ayudante","work",42,600,"Labor",""),
- "car":("Carpenter","Carpintero","work",65,200,"Labor",""),
- "fie":("Ironworker","Fierrero","work",63,200,"Labor",""),
- "ele":("Electrician","Electricista","work",70,100,"Trades",""),
- "plo":("Plumber","Plomero","work",66,100,"Trades",""),
- "pai":("Painter","Pintor","work",55,200,"Trades",""),
- "tec":("Technician","Técnico","work",55,200,"Trades",""),
- "sol":("Solar installer","Instalador solar","work",75,200,"Trades",""),
- "dri":("Driver","Conductor","work",50,200,"Equipment",""),
- "exc":("Excavator","Retroexcavadora","work",1500,100,"Equipment",""),
- "mix":("Mixer rental","Mezcladora (alquiler)","work",56,100,"Equipment",""),
- "cmp":("Compactor rental","Compactadora (alquiler)","work",81,100,"Equipment",""),
- "sur":("Surveyor","Topógrafo","work",85,100,"Technical",""),
- "arc":("Architect","Arquitecto","work",110,100,"Technical",""),
- "eng":("Engineer","Ingeniero","work",100,100,"Technical",""),
- "con":("Concrete 210 kg/cm²","Concreto 210 kg/cm²","material",2600,0,"Materials","m³"),
- "blk":("Block 15 cm","Bloque 15 cm","material",26,0,"Materials","u"),
- "bl10":("Block 10 cm","Bloque 10 cm","material",21,0,"Materials","u"),
- "reb":("Rebar G40","Acero G40","material",47.5,0,"Materials","kg"),
- "cem":("Cement 42.5 kg","Cemento 42.5 kg","material",228,0,"Materials","saco"),
- "snd":("River sand","Arena de río","material",500,0,"Materials","m³"),
- "grv":("Gravel 3/4","Grava 3/4","material",620,0,"Materials","m³"),
- "sel":("Select fill","Material selecto","material",450,0,"Materials","m³"),
- "wod":("Pine lumber","Madera de pino","material",24,0,"Materials","pt"),
- "rof":("Roofing sheet 12'","Lámina 12 pies","material",352,0,"Materials","u"),
- "til":("Floor tile","Cerámica de piso","material",197,0,"Materials","m²"),
- "mor":("Tile adhesive","Pega cerámica","material",150,0,"Materials","saco"),
- "pnt":("Latex paint","Pintura látex","material",465,0,"Materials","gal"),
- "dor":("Wood door","Puerta de madera","material",2350,0,"Materials","u"),
- "win":("Aluminium window","Ventana de aluminio","material",1650,0,"Materials","m²"),
- "pvc":("PVC pipe","Tubería PVC","material",135,0,"Materials","u"),
- "cab":("THW #12 cable","Cable THW #12","material",14,0,"Materials","m"),
- "dev":("Developer","Desarrollador","work",70,400,"Team",""),
- "qa":("QA engineer","Ingeniero QA","work",55,200,"Team",""),
- "des":("Designer","Diseñador","work",60,100,"Team",""),
- "po":("Product owner","Dueño de producto","work",85,100,"Team",""),
- "ops":("DevOps","DevOps","work",80,100,"Team",""),
- "ana":("Analyst","Analista","work",65,200,"Team",""),
- "mkt":("Marketer","Mercadólogo","work",65,200,"Staff",""),
- "coo":("Coordinator","Coordinador","work",60,100,"Staff",""),
- "acc":("Accountant","Contador","work",80,100,"Staff",""),
- "law":("Lawyer","Abogado","work",120,100,"Staff",""),
- "hr":("HR specialist","Especialista RRHH","work",70,100,"Staff",""),
- "cat":("Catering","Catering","cost",0,0,"Vendors",""),
- "ven":("Venue","Salón","cost",0,0,"Vendors",""),
- "adv":("Ad budget","Presupuesto publicitario","cost",0,0,"Vendors",""),
+ "pm":("Project Manager","Jefe de proyecto","work",90,100,"Management","",""),
+ "mae":("Foreman","Maestro de obra","work",77.5,100,"Labor","","mo_maestro"),
+ "mas":("Mason","Albañil","work",57.5,400,"Labor","","mo_albanil"),
+ "hel":("Helper","Ayudante","work",41.25,800,"Labor","","mo_ayudante"),
+ "fie":("Ironworker","Fierrero","work",62.5,300,"Labor","","mo_fierrero"),
+ "car":("Carpenter","Carpintero","work",62.5,300,"Labor","","mo_carpintero"),
+ "ele":("Electrician","Electricista","work",67.5,300,"Labor","","mo_electricista"),
+ "plo":("Plumber","Plomero","work",65,300,"Labor","","mo_plomero"),
+ "pai":("Painter","Pintor","work",53.75,300,"Labor","","mo_pintor"),
+ "sol":("Welder / installer","Soldador / instalador","work",70,200,"Labor","",""),
+ "sur":("Surveyor","Topógrafo","work",85,100,"Labor","",""),
+ "ope":("Equipment operator","Operador de equipo","work",87.5,100,"Labor","",""),
+ "hva":("HVAC technician","Técnico de A/C","work",75,100,"Labor","",""),
+ "arc":("Architect","Arquitecto","work",110,100,"Technical","",""),
+ "ing":("Engineer","Ingeniero","work",100,100,"Technical","",""),
+ "exc":("Excavator","Retroexcavadora","work",1500,100,"Equipment","","eq_retro"),
+ "mix":("Concrete mixer","Mezcladora","work",56.25,200,"Equipment","","eq_mezcladora"),
+ "vib":("Concrete vibrator","Vibrador","work",50,200,"Equipment","","eq_vibrador"),
+ "cmp":("Compactor","Compactadora","work",81.25,200,"Equipment","","eq_compactadora"),
+ "and":("Scaffold bay","Andamio (cuerpo)","work",15,400,"Equipment","","eq_andamio"),
+ "cem":("Cement 42.5 kg","Cemento 42.5 kg","material",228,0,"Materials","saco","cem_gris_425"),
+ "cal":("Hydrated lime","Cal hidratada","material",92,0,"Materials","saco","cal"),
+ "are":("River sand","Arena de río","material",500,0,"Materials","m³","arena"),
+ "gra":("Gravel 3/4","Grava 3/4","material",620,0,"Materials","m³","grava_34"),
+ "pid":("Pea gravel 1/2","Piedrín 1/2","material",600,0,"Materials","m³","piedrin_12"),
+ "raf":("Select fill","Ráfaga / selecto","material",450,0,"Materials","m³","rafaga"),
+ "agu":("Water","Agua","material",60,0,"Materials","m³","agua"),
+ "vol":("Haul trip 6 m³","Viaje de acarreo 6 m³","material",1500,0,"Transport","viaje","viaje_acarreo"),
+ "ace":("Rebar by kg","Acero por kg","material",47.5,0,"Steel","kg","acero_kg"),
+ "v38":("Rebar 3/8 x 6 m","Varilla 3/8 x 6 m","material",158,0,"Steel","u","var38_6m"),
+ "v12":("Rebar 1/2 x 6 m","Varilla 1/2 x 6 m","material",282,0,"Steel","u","var12_6m"),
+ "v58":("Rebar 5/8 x 6 m","Varilla 5/8 x 6 m","material",438,0,"Steel","u","var58_6m"),
+ "v34":("Rebar 3/4 x 6 m","Varilla 3/4 x 6 m","material",632,0,"Steel","u","var34_6m"),
+ "mal":("Welded mesh","Malla electrosoldada","material",88,0,"Steel","m²","malla_electro"),
+ "ala":("Tie wire","Alambre de amarre","material",38,0,"Steel","lb","alambre_amarre"),
+ "pua":("Barbed wire","Alambre de púas","material",18,0,"Steel","m","alambre_puas"),
+ "cic":("Chain-link mesh","Malla ciclónica","material",175,0,"Steel","m²","malla_ciclon"),
+ "pos":("Concrete post 2.4 m","Poste de concreto 2.4 m","material",285,0,"Precast","u","poste_concreto"),
+ "b15":("Block 15 cm","Bloque 15 cm","material",26,0,"Precast","u","bloque15"),
+ "b10":("Block 10 cm","Bloque 10 cm","material",21,0,"Precast","u","bloque10"),
+ "vig":("Prestressed joist","Vigueta pretensada","material",98,0,"Precast","m","vigueta"),
+ "bov":("Vault block","Bovedilla","material",36,0,"Precast","u","bovedilla"),
+ "ado":("Paving block 6 cm","Adoquín 6 cm","material",285,0,"Precast","m²","adoquin"),
+ "mad":("Pine lumber","Madera de pino","material",24,0,"Timber","pt","madera_pino"),
+ "ply":("Plycem board 6 mm","Placa Plycem 6 mm","material",560,0,"Timber","hoja","plycem_6mm"),
+ "cl2":("Nails 2.5","Clavos 2.5","material",32,0,"Hardware","lb","clavos_25"),
+ "cl3":("Nails 3","Clavos 3","material",30,0,"Hardware","lb","clavos_3"),
+ "tor":("Roofing screw","Tornillo de lámina","material",4,0,"Hardware","u","tornillo_lamina"),
+ "tdw":("Drywall screw","Tornillo drywall","material",1.2,0,"Hardware","u","tornillo_dw"),
+ "dis":("Cutting disc","Disco de corte","material",45,0,"Hardware","u","disco_corte"),
+ "cin":("Insulating tape","Cinta aislante","material",28,0,"Hardware","u","cinta_aislar"),
+ "sel":("Silicone sealant","Sellador de silicón","material",95,0,"Hardware","u","sellador"),
+ "pla":("Polyethylene sheet","Polietileno negro","material",12,0,"Hardware","m²","plastico_negro"),
+ "l8":("Roof sheet 8 ft","Lámina 8 pies","material",235,0,"Roofing","u","lamina_g26_8"),
+ "l12":("Roof sheet 12 ft","Lámina 12 pies","material",352,0,"Roofing","u","lamina_g26_12"),
+ "luz":("Aluzinc sheet 12 ft","Lámina aluzinc 12 pies","material",410,0,"Roofing","u","lamina_az26_12"),
+ "cum":("Ridge cap 3 m","Cumalate 3 m","material",280,0,"Roofing","u","cumalate"),
+ "imp":("Waterproofing","Impermeabilizante","material",450,0,"Roofing","gal","impermeab"),
+ "cer":("Floor tile box","Caja cerámica piso","material",295,0,"Finishes","caja","ceramica_piso"),
+ "cew":("Wall tile box","Caja cerámica pared","material",310,0,"Finishes","caja","ceramica_pared"),
+ "por":("Porcelain tile box","Caja porcelanato","material",520,0,"Finishes","caja","porcelanato"),
+ "peg":("Tile adhesive 20 kg","Pega cerámica 20 kg","material",150,0,"Finishes","saco","pega_ceramica"),
+ "gro":("Grout 1 kg","Boquilla 1 kg","material",45,0,"Finishes","kg","grout"),
+ "pin":("Latex paint","Pintura látex","material",465,0,"Finishes","gal","pintura_latex"),
+ "pex":("Exterior paint","Pintura exterior","material",560,0,"Finishes","gal","pintura_ext"),
+ "pac":("Enamel paint","Pintura de aceite","material",520,0,"Finishes","gal","pintura_aceite"),
+ "ant":("Anti-corrosive","Anticorrosivo","material",430,0,"Finishes","gal","anticorrosivo"),
+ "lij":("Sandpaper","Hoja de lija","material",12,0,"Finishes","u","lija"),
+ "rod":("Paint roller","Rodillo","material",85,0,"Finishes","u","rodillo"),
+ "bro":("Paint brush","Brocha","material",65,0,"Finishes","u","brocha"),
+ "pue":("Wood door c/ frame","Puerta de madera c/ marco","material",2350,0,"Finishes","u","puerta_madera"),
+ "crr":("Lock set","Cerradura","material",385,0,"Finishes","u","cerradura"),
+ "bis":("Hinge 3","Bisagra 3","material",45,0,"Finishes","u","bisagra"),
+ "ven":("Aluminium window","Ventana de aluminio","material",1650,0,"Finishes","m²","ventana_alum"),
+ "vid":("Clear glass 6 mm","Vidrio claro 6 mm","material",520,0,"Finishes","m²","vidrio_6mm"),
+ "c12":("Cable THW #12","Cable THW #12","material",14,0,"Electrical","m","cable_thw12"),
+ "c10":("Cable THW #10","Cable THW #10","material",22,0,"Electrical","m","cable_thw10"),
+ "c8":("Cable THW #8","Cable THW #8","material",34,0,"Electrical","m","cable_thw8"),
+ "k12":("Conduit PVC 1/2","Conduit PVC 1/2","material",28,0,"Electrical","tubo","conduit_pvc12"),
+ "k34":("Conduit PVC 3/4","Conduit PVC 3/4","material",38,0,"Electrical","tubo","conduit_pvc34"),
+ "cr":("Rectangular box","Caja rectangular","material",12,0,"Electrical","u","caja_rect"),
+ "co":("Octagonal box","Caja octogonal","material",15,0,"Electrical","u","caja_oct"),
+ "tom":("Duplex outlet","Tomacorriente doble","material",68,0,"Electrical","u","tomacorriente"),
+ "int":("Switch","Interruptor","material",55,0,"Electrical","u","interruptor"),
+ "brk":("Breaker 1x20","Breaker 1x20","material",145,0,"Electrical","u","breaker_1x20"),
+ "cc":("Load center","Centro de carga","material",520,0,"Electrical","u","centro_carga"),
+ "led":("LED bulb 9 W","Foco LED 9 W","material",65,0,"Electrical","u","foco_led"),
+ "elo":("Ground rod","Electrodo de tierra","material",240,0,"Electrical","u","electrodo"),
+ "p12":("PVC pressure 1/2","PVC presión 1/2","material",92,0,"Plumbing","tubo","pvc_pres12"),
+ "p34":("PVC pressure 3/4","PVC presión 3/4","material",135,0,"Plumbing","tubo","pvc_pres34"),
+ "s2":("PVC sanitary 2","PVC sanitario 2","material",135,0,"Plumbing","tubo","pvc_san2"),
+ "s4":("PVC sanitary 4","PVC sanitario 4","material",295,0,"Plumbing","tubo","pvc_san4"),
+ "cd2":("Elbow 2","Codo 2","material",18,0,"Plumbing","u","codo_pvc2"),
+ "te12":("Tee 1/2","Tee 1/2","material",12,0,"Plumbing","u","tee_pvc12"),
+ "gp":("PVC glue","Pegamento PVC","material",185,0,"Plumbing","u","pega_pvc"),
+ "llp":("Stop valve 1/2","Llave de paso 1/2","material",95,0,"Plumbing","u","llave_paso"),
+ "lll":("Basin faucet","Llave de lavamanos","material",450,0,"Plumbing","u","llave_lav"),
+ "mez":("Shower mixer","Mezcladora de ducha","material",850,0,"Plumbing","u","mezcl_ducha"),
+ "ino":("Toilet","Inodoro","material",1450,0,"Plumbing","u","inodoro"),
+ "lav":("Basin c/ pedestal","Lavamanos","material",1250,0,"Plumbing","u","lavamanos"),
+ "lvt":("Kitchen sink","Lavatrastos","material",1850,0,"Plumbing","u","lavatrastos"),
+ "reg":("Inspection box","Caja de registro","material",185,0,"Plumbing","u","registro"),
+ "trp":("P-trap","Trampa P","material",85,0,"Plumbing","u","trampa_p"),
+ "tnk":("Water tank 1100 L","Tanque 1100 L","material",1650,0,"Plumbing","u","tanque_1100"),
+ "bmb":("Water pump 1/2 HP","Bomba 1/2 HP","material",2350,0,"Plumbing","u","bomba_05"),
 }
+QTO_LOOKUP = {e[7]: k for k, e in POOL.items() if len(e) > 7 and e[7]}
+
+# task row: (level, "EN|ES", days, "preds by row", pct, "res:units,...")
 TEMPLATES = {
- "House construction (demo)": ("Construction", 35, [
+ "House construction (demo)": ("Buildings", 35, [
   (1,"1. Preliminaries|1. Preliminares",0,"",0,""),
   (2,"Design & permits|Diseño y permisos",10,"",100,"pm:100,arc:50"),
   (2,"Site clearing|Limpieza y chapeo",3,"2",100,"hel:200"),
   (2,"Layout & levels|Trazo y niveles",2,"3",100,"mas:100,hel:100,sur:50"),
-  (1,"2. Foundation|2. Cimentación",0,"",0,""),
+  (1,"2. Earthworks|2. Movimiento de tierras",0,"",0,""),
   (2,"Excavation|Excavación",4,"4",80,"exc:100,hel:200"),
-  (2,"Footing concrete|Concreto de zapatas",3,"6",40,"mas:200,hel:400,con:12,reb:800"),
-  (2,"Foundation walls|Muro de cimiento",5,"7",0,"mas:200,hel:200,blk:600"),
-  (2,"Backfill & compact|Relleno y compactación",2,"8",0,"hel:200,cmp:100,sel:20"),
-  (2,"Slab on grade|Firme de concreto",4,"9",0,"mas:200,hel:300,con:18,reb:1200"),
-  (1,"3. Structure & roof|3. Estructura y techo",0,"",0,""),
-  (2,"Tie columns|Columnas de amarre",4,"10",0,"car:100,fie:100,reb:450,con:6"),
-  (2,"Masonry walls|Muros de bloque",10,"12",0,"mas:300,hel:300,blk:2200"),
-  (2,"Boundary wall|Muro perimetral",6,"12",0,"mas:200,hel:100,blk:800"),
-  (2,"Ring beam|Solera de amarre",3,"13",0,"car:100,fie:100,reb:350,con:5"),
-  (2,"Roof structure|Estructura de techo",5,"15",0,"car:200,wod:180"),
-  (2,"Roofing sheets|Instalación de lámina",4,"16",0,"car:100,hel:100,rof:80"),
-  (1,"4. MEP rough-in|4. Instalaciones",0,"",0,""),
-  (2,"Electrical rough-in|Instalación eléctrica",6,"13SS+3",0,"ele:100,cab:220"),
-  (2,"Plumbing rough-in|Instalación sanitaria",5,"13SS+4",0,"plo:100,pvc:24"),
-  (1,"5. Finishes|5. Acabados",0,"",0,""),
-  (2,"Plaster walls|Repello de muros",8,"15,19,20",0,"mas:200,hel:200,cem:30,snd:6"),
-  (2,"Floor tile|Piso cerámico",6,"22",0,"mas:100,hel:100,til:120,mor:30"),
-  (2,"Paint|Pintura",5,"22SS+5",0,"pai:200,pnt:14"),
-  (2,"Doors & windows|Puertas y ventanas",3,"24",0,"car:100,dor:5,win:14"),
-  (2,"Fixtures & devices|Aparatos y salidas",2,"25",0,"ele:100,plo:100"),
-  (1,"6. Closeout|6. Cierre",0,"",0,""),
-  (2,"Final cleaning|Limpieza final",2,"26",0,"hel:200"),
-  (2,"Handover|Entrega",0,"27",0,"pm:100")]),
- "Perimeter wall": ("Construction", 0, [
+  (2,"Haul & disposal|Acarreo y bote",2,"6SS+2",60,"vol:6"),
+  (2,"Compacted fill|Relleno compactado",3,"6",0,"hel:300,cmp:100,raf:25"),
+  (1,"3. Foundations|3. Cimentación",0,"",0,""),
+  (2,"Footing concrete|Concreto de zapatas",3,"8",40,"mas:200,hel:400,cem:100,are:6,gra:8,agu:2"),
+  (2,"Footing rebar|Acero de zapatas",2,"8",40,"fie:200,ace:800,ala:20"),
+  (2,"Foundation wall|Muro de cimiento",4,"10,11",0,"mas:200,hel:200,b15:600,cem:20"),
+  (2,"Backfill & compact|Relleno y compactación",2,"12",0,"hel:200,cmp:100"),
+  (2,"Slab on grade|Firme de concreto",4,"13",0,"mas:200,hel:300,cem:150,are:9,gra:12,pla:120"),
+  (1,"4. Structure|4. Estructura",0,"",0,""),
+  (2,"Tie columns|Columnas de amarre",4,"14",0,"car:100,fie:100,ace:450,cem:60,mad:120"),
+  (2,"Masonry walls 15 cm|Muros de bloque 15 cm",10,"16",0,"mas:300,hel:300,b15:2200,cem:60,are:6"),
+  (2,"Boundary wall|Muro perimetral",6,"16",0,"mas:200,hel:100,b15:800"),
+  (2,"Ring beam|Solera de amarre",3,"17",0,"car:100,fie:100,ace:350,cem:50"),
+  (1,"5. Roof|5. Cubierta",0,"",0,""),
+  (2,"Timber structure|Estructura de madera",5,"19",0,"car:200,hel:100,mad:400,cl3:40"),
+  (2,"Roofing sheets|Instalación de lámina",4,"21",0,"car:100,hel:100,l12:80,tor:400"),
+  (2,"Ridge & flashings|Cumalate y remates",2,"22",0,"car:100,cum:6,sel:4"),
+  (1,"6. MEP rough-in|6. Instalaciones",0,"",0,""),
+  (2,"Electrical rough-in|Instalación eléctrica",6,"17SS+3",0,"ele:100,hel:100,c12:220,k12:20,cr:24"),
+  (2,"Plumbing rough-in|Instalación sanitaria",5,"17SS+4",0,"plo:100,hel:100,p12:12,s2:8,gp:2"),
+  (1,"7. Finishes|7. Acabados",0,"",0,""),
+  (2,"Plaster walls|Repello de muros",8,"19,25,26",0,"mas:200,hel:200,cem:60,are:10"),
+  (2,"Floor tile|Piso cerámico",6,"28",0,"mas:100,hel:100,cer:80,peg:30,gro:25"),
+  (2,"Paint|Pintura",5,"28SS+5",0,"pai:200,pin:14,lij:20"),
+  (2,"Doors & windows|Puertas y ventanas",3,"30",0,"car:100,pue:5,ven:14,crr:5,bis:15"),
+  (2,"Fixtures & devices|Aparatos y salidas",2,"31",0,"ele:100,plo:100,tom:16,int:8,led:12"),
+  (1,"8. Closeout|8. Cierre",0,"",0,""),
+  (2,"Final cleaning|Limpieza final",2,"32",0,"hel:200"),
+  (2,"Handover|Entrega",0,"34",0,"pm:100")]),
+ "Two-storey house": ("Buildings", 0, [
+  (1,"Design & permits|Diseño y permisos",12,"",0,"pm:100,arc:100,ing:50"),
+  (1,"Site clearing & layout|Limpieza y trazo",4,"1",0,"hel:300,mas:100,sur:50"),
+  (1,"Excavation|Excavación",5,"2",0,"exc:100,hel:200"),
+  (1,"Footings & rebar|Zapatas y acero",6,"3",0,"mas:200,fie:200,cem:140,ace:1400,are:8,gra:11"),
+  (1,"Foundation walls|Muros de cimiento",5,"4",0,"mas:200,hel:200,b15:700"),
+  (1,"Backfill & ground slab|Relleno y firme",5,"5",0,"hel:300,cmp:100,cem:160,are:10,gra:13,pla:130"),
+  (1,"Ground floor columns|Columnas planta baja",5,"6",0,"car:100,fie:200,ace:900,cem:90,mad:200"),
+  (1,"Ground floor masonry|Mampostería planta baja",12,"7",0,"mas:300,hel:300,b15:2600,cem:70"),
+  (1,"Ground floor ring beam|Solera planta baja",4,"8",0,"car:100,fie:100,ace:600,cem:70"),
+  (1,"Vigueta & bovedilla slab|Losa vigueta y bovedilla",8,"9",0,"mas:200,hel:200,vig:220,bov:1300,cem:110,mal:150,and:200"),
+  (1,"Shoring & curing|Apuntalamiento y curado",7,"10",0,"car:50,hel:50"),
+  (1,"Second floor columns|Columnas planta alta",5,"11",0,"car:100,fie:200,ace:850,cem:85"),
+  (1,"Second floor masonry|Mampostería planta alta",12,"12",0,"mas:300,hel:300,b15:2400"),
+  (1,"Upper ring beam|Solera superior",4,"13",0,"car:100,fie:100,ace:550,cem:65"),
+  (1,"Roof structure|Estructura de techo",6,"14",0,"car:200,hel:100,mad:450,cl3:45"),
+  (1,"Roofing sheets|Lámina de techo",5,"15",0,"car:100,hel:100,l12:95,tor:480"),
+  (1,"Stairs|Escaleras",5,"9",0,"car:100,fie:100,ace:400,cem:60"),
+  (1,"MEP rough-in|Instalaciones",10,"13SS+4",0,"ele:200,plo:200,c12:420,k12:40,p12:24,s2:16"),
+  (1,"Plaster|Repello",12,"14,18",0,"mas:300,hel:300,cem:110,are:18"),
+  (1,"Floor & wall tile|Piso y enchape",12,"19",0,"mas:200,hel:200,cer:150,cew:40,peg:65,gro:50"),
+  (1,"Paint|Pintura",8,"20SS+6",0,"pai:200,pin:26"),
+  (1,"Doors, windows & fixtures|Puertas, ventanas y aparatos",6,"21",0,"car:200,ele:100,plo:100,pue:9,ven:22,tom:28,led:20"),
+  (1,"Cleaning & handover|Limpieza y entrega",3,"22",0,"hel:300,pm:100")]),
+ "Apartment block (4 units)": ("Buildings", 0, [
+  (1,"Design & permits|Diseño y permisos",20,"",0,"pm:100,arc:100,ing:100"),
+  (1,"Site prep & layout|Preparación y trazo",6,"1",0,"exc:100,hel:300,sur:100"),
+  (1,"Footings|Zapatas",10,"2",0,"mas:300,fie:300,cem:260,ace:2600,are:16,gra:21"),
+  (1,"Foundation walls & backfill|Cimiento y relleno",8,"3",0,"mas:200,hel:300,b15:900,cmp:100"),
+  (1,"Ground slab|Losa de piso",8,"4",0,"mas:200,hel:300,cem:220,are:14,gra:18,pla:200"),
+  (1,"Columns & beams frame|Marco de columnas y vigas",14,"5",0,"car:200,fie:300,ace:3200,cem:300,mad:400"),
+  (1,"Masonry walls|Muros de bloque",20,"6",0,"mas:400,hel:400,b15:5200,cem:140"),
+  (1,"Vigueta slabs|Losas de vigueta",16,"7",0,"mas:300,hel:300,vig:520,bov:3100,cem:260,mal:360,and:400"),
+  (1,"Roof structure & sheets|Techo y lámina",12,"8",0,"car:200,hel:200,mad:500,l12:150,tor:750"),
+  (1,"Electrical rough-in|Eléctrico",16,"7SS+6",0,"ele:300,c12:900,k12:80,cr:60,cc:4"),
+  (1,"Plumbing rough-in|Hidrosanitario",16,"7SS+6",0,"plo:300,p12:60,s2:32,s4:12,gp:8"),
+  (1,"Plaster|Repello",18,"8,10,11",0,"mas:400,hel:400,cem:220,are:34"),
+  (1,"Tile floors & baths|Pisos y enchapes",18,"12",0,"mas:300,hel:300,cer:320,cew:90,peg:120,gro:95"),
+  (1,"Paint|Pintura",12,"13SS+8",0,"pai:300,pin:50"),
+  (1,"Doors & windows|Puertas y ventanas",10,"14",0,"car:300,pue:20,ven:48,crr:20"),
+  (1,"Fixtures & devices|Aparatos y salidas",8,"15",0,"ele:200,plo:200,tom:60,int:30,led:40,ino:4,lav:4"),
+  (1,"Water tanks & pumps|Tanques y bombas",4,"16",0,"plo:200,tnk:4,bmb:2,llp:8"),
+  (1,"External works & paving|Obras exteriores",8,"9",0,"mas:200,hel:200,ado:120,gra:30"),
+  (1,"Testing & commissioning|Pruebas y puesta en marcha",4,"17,18",0,"ele:100,plo:100,ing:100"),
+  (1,"Cleaning & handover|Limpieza y entrega",4,"19",0,"hel:400,pm:100")]),
+ "Warehouse / industrial shed": ("Buildings", 0, [
+  (1,"Design & permits|Diseño y permisos",15,"",0,"arc:100,ing:100,pm:50"),
+  (1,"Earthworks|Movimiento de tierras",8,"1",0,"exc:100,vol:12,cmp:100"),
+  (1,"Footings|Cimentaciones",12,"2",0,"mas:300,fie:200,cem:300,ace:2800,are:18,gra:24"),
+  (1,"Steel fabrication|Fabricación de estructura",15,"1",0,"sol:200,ing:50,ant:20"),
+  (1,"Steel erection|Montaje de estructura",10,"3,4",0,"sol:300,ope:100,and:200"),
+  (1,"Floor slab|Losa de piso",10,"5",0,"mas:300,hel:400,cem:600,are:38,gra:50,mal:400"),
+  (1,"Roofing & cladding|Cubierta y cerramiento",10,"5",0,"car:200,hel:200,l12:420,tor:2100"),
+  (1,"Electrical & lighting|Eléctrico e iluminación",8,"7",0,"ele:200,c12:600,k34:40,led:60,cc:2"),
+  (1,"Fire & sanitary|Contra incendio y sanitario",6,"7",0,"plo:200,s2:20,s4:10,reg:4"),
+  (1,"Dock & doors|Andenes y portones",5,"6",0,"car:200,sol:100"),
+  (1,"Yard paving|Pavimento de patio",6,"6",0,"mas:200,hel:200,ado:200,gra:40,cmp:100"),
+  (1,"Masonry office block|Bloque de oficinas",10,"3",0,"mas:200,hel:200,b15:900"),
+  (1,"Office finishes|Acabados de oficina",8,"12",0,"mas:100,pai:100,cer:60,pin:12"),
+  (1,"Painting & marking|Pintura y señalización",4,"11,13",0,"pai:100,pin:10"),
+  (1,"Commissioning|Puesta en marcha",3,"8,9,10,14",0,"ing:100,ele:100"),
+  (1,"Handover|Entrega",0,"15",0,"pm:100")]),
+ "Classroom block": ("Buildings", 0, [
+  (1,"Design & permits|Diseño y permisos",12,"",0,"arc:100,ing:50,pm:50"),
+  (1,"Layout & clearing|Trazo y limpieza",4,"1",0,"hel:300,mas:100,sur:50"),
+  (1,"Footings & frame|Zapatas y marco",12,"2",0,"mas:300,fie:200,cem:240,ace:2200,mad:300"),
+  (1,"Masonry walls|Muros de bloque",14,"3",0,"mas:300,hel:300,b15:3000,cem:80"),
+  (1,"Ring beam & slab|Solera y losa",10,"4",0,"mas:200,fie:100,vig:300,bov:1800,cem:180,mal:210"),
+  (1,"Roof structure & sheets|Techo y lámina",8,"5",0,"car:200,hel:100,mad:350,l12:120,tor:600"),
+  (1,"Electrical|Eléctrico",8,"4SS+4",0,"ele:200,c12:400,k12:36,cr:36,led:30,cc:2"),
+  (1,"Sanitary|Sanitario",6,"4SS+4",0,"plo:100,p12:20,s2:12,reg:3"),
+  (1,"Plaster|Repello",10,"5,7,8",0,"mas:300,hel:300,cem:120,are:20"),
+  (1,"Floors|Pisos",8,"9",0,"mas:200,hel:200,cer:180,peg:60,gro:50"),
+  (1,"Paint|Pintura",6,"10SS+4",0,"pai:200,pin:28"),
+  (1,"Doors & windows|Puertas y ventanas",6,"11",0,"car:200,pue:8,ven:30"),
+  (1,"Fixtures & boards|Aparatos y tableros",4,"12",0,"ele:100,plo:100,tom:24,led:24,ino:4,lav:4"),
+  (1,"Cleaning & handover|Limpieza y entrega",3,"13",0,"hel:300,pm:100")]),
+ "Health clinic": ("Buildings", 0, [
+  (1,"Design & permits|Diseño y permisos",14,"",0,"arc:100,ing:100,pm:50"),
+  (1,"Site prep|Preparación de sitio",4,"1",0,"exc:100,hel:200"),
+  (1,"Foundations|Cimentación",10,"2",0,"mas:300,fie:200,cem:220,ace:2000"),
+  (1,"Structure frame|Marco estructural",12,"3",0,"car:200,fie:200,ace:2400,cem:240,mad:350"),
+  (1,"Masonry & partitions|Mampostería y divisiones",14,"4",0,"mas:300,hel:300,b15:2600,ply:60"),
+  (1,"Roof & waterproofing|Techo e impermeabilización",8,"5",0,"car:200,l12:110,imp:12"),
+  (1,"Electrical & backup|Eléctrico y respaldo",10,"5SS+5",0,"ele:300,c12:600,cc:3,brk:12,elo:2"),
+  (1,"Plumbing & medical points|Hidrosanitario y puntos médicos",10,"5SS+5",0,"plo:200,p12:50,s2:20,gp:6"),
+  (1,"HVAC mini-split|A/C mini-split",6,"6,7",0,"hva:200,ele:100"),
+  (1,"Plaster & tile|Repello y enchape",12,"6,8",0,"mas:300,hel:300,cem:110,cer:200,cew:60,peg:80"),
+  (1,"Washable paint|Pintura lavable",6,"10",0,"pai:200,pin:26"),
+  (1,"Doors & windows|Puertas y ventanas",6,"11",0,"car:200,pue:12,ven:26"),
+  (1,"Fixtures & equipment|Aparatos y equipo",5,"12",0,"ele:100,plo:100,tom:40,led:36,ino:6,lav:6"),
+  (1,"Commissioning & handover|Puesta en marcha y entrega",4,"9,13",0,"ing:100,ele:100,pm:100")]),
+ "Perimeter wall (block)": ("Structure & civil", 0, [
   (1,"Layout & clearing|Trazo y limpieza",2,"",0,"hel:200,mas:50"),
   (1,"Trench excavation|Zanja de cimiento",3,"1",0,"hel:300"),
-  (1,"Footing concrete|Cimiento corrido",3,"2",0,"mas:200,hel:300,con:9,reb:360"),
-  (1,"Tie columns|Columnas 15x15",4,"3",0,"car:100,fie:100,con:5,reb:800"),
-  (1,"Block masonry|Mampostería de bloque",8,"4",0,"mas:300,hel:300,blk:1100"),
-  (1,"Top beam|Solera superior",3,"5",0,"mas:100,fie:100,con:4,reb:420"),
-  (1,"Plaster (2 faces)|Repello dos caras",6,"6",0,"mas:200,hel:200,cem:26,snd:5"),
-  (1,"Barbed wire|Alambre de púas",2,"7",0,"hel:100"),
-  (1,"Paint & handover|Pintura y entrega",3,"8",0,"pai:100,pnt:8")]),
- "Concrete slab & floor": ("Construction", 0, [
+  (1,"Foundation concrete|Cimiento corrido",3,"2",0,"mas:200,hel:300,cem:110,are:7,gra:9"),
+  (1,"Tie columns|Columnas de amarre",4,"3",0,"car:100,fie:100,ace:800,cem:60,mad:150"),
+  (1,"Block masonry|Mampostería de bloque",8,"4",0,"mas:300,hel:300,b15:1100,cem:35"),
+  (1,"Top beam|Solera superior",3,"5",0,"mas:100,fie:100,ace:420,cem:45"),
+  (1,"Plaster 2 faces|Repello dos caras",6,"6",0,"mas:200,hel:200,cem:50,are:9"),
+  (1,"Barbed wire|Alambre de púas",2,"7",0,"hel:100,pua:120"),
+  (1,"Paint|Pintura",3,"8",0,"pai:100,pex:8"),
+  (1,"Handover|Entrega",0,"9",0,"pm:50")]),
+ "Chain-link fence": ("Structure & civil", 0, [
+  (1,"Layout & clearing|Trazo y limpieza",2,"",0,"hel:200"),
+  (1,"Post holes|Hoyos para postes",2,"1",0,"hel:200"),
+  (1,"Concrete posts|Postes de concreto",3,"2",0,"mas:100,hel:100,pos:22,cem:30"),
+  (1,"Post setting & curing|Colocación y curado",3,"3",0,"hel:100"),
+  (1,"Chain-link mesh|Malla ciclónica",4,"4",0,"mas:100,hel:100,cic:180,ala:10"),
+  (1,"Tension wire & braces|Tensor y puntales",2,"5",0,"mas:100,pua:60"),
+  (1,"Gate fabrication & install|Fabricación e instalación de portón",3,"4",0,"sol:100,ant:4,pac:4"),
+  (1,"Inspection|Inspección",0,"6,7",0,"pm:50")]),
+ "Retaining wall": ("Structure & civil", 0, [
+  (1,"Layout & excavation|Trazo y excavación",4,"",0,"exc:100,hel:200"),
+  (1,"Levelling concrete|Concreto de limpieza",1,"1",0,"mas:100,cem:20,are:2,gra:3"),
+  (1,"Footing rebar & concrete|Zapata: acero y concreto",5,"2",0,"fie:200,mas:200,ace:1200,cem:150,are:9,gra:12"),
+  (1,"Wall stem|Muro de contención",8,"3",0,"mas:300,fie:200,ace:1600,cem:220,mad:300"),
+  (1,"Weep holes & filter|Lloraderos y filtro",2,"4",0,"mas:100,s2:12,gra:15"),
+  (1,"Backfill & compaction|Relleno y compactación",5,"5",0,"hel:300,cmp:100,raf:60"),
+  (1,"Drainage blanket|Capa drenante",2,"6",0,"hel:100,gra:20"),
+  (1,"Facing & finish|Acabado de cara",3,"7",0,"mas:100,cem:25"),
+  (1,"Handover|Entrega",0,"8",0,"ing:50")]),
+ "Footings & concrete frame": ("Structure & civil", 0, [
+  (1,"Layout & levels|Trazo y niveles",2,"",0,"mas:100,hel:100,sur:50"),
+  (1,"Excavation|Excavación",4,"1",0,"exc:100,hel:200"),
+  (1,"Levelling concrete|Concreto de limpieza",1,"2",0,"mas:100,cem:25"),
+  (1,"Footing rebar|Acero de zapatas",3,"3",0,"fie:200,ace:1500,ala:35"),
+  (1,"Footing concrete|Concreto de zapatas",3,"4",0,"mas:200,hel:400,cem:180,are:11,gra:14,mix:100,vib:100"),
+  (1,"Column rebar & forms|Acero y formaleta de columnas",5,"5",0,"fie:200,car:200,ace:1800,mad:350,cl2:40"),
+  (1,"Column concrete|Concreto de columnas",3,"6",0,"mas:200,hel:300,cem:150,are:9,gra:12,vib:100"),
+  (1,"Beam forms & rebar|Formaleta y acero de vigas",6,"7",0,"car:200,fie:200,ace:2000,mad:400"),
+  (1,"Beam concrete|Concreto de vigas",3,"8",0,"mas:200,hel:400,cem:200,gra:16,vib:100"),
+  (1,"Curing & stripping|Curado y desencofrado",7,"9",0,"hel:100")]),
+ "Vigueta & bovedilla slab": ("Structure & civil", 0, [
+  (1,"Layout & shoring|Trazo y apuntalamiento",3,"",0,"car:200,hel:200,and:300,mad:200"),
+  (1,"Vigueta placement|Colocación de vigueta",2,"1",0,"mas:200,hel:200,vig:180"),
+  (1,"Bovedilla placement|Colocación de bovedilla",2,"2",0,"mas:200,hel:200,bov:1100"),
+  (1,"Mesh & conduits|Malla y tubería",2,"3",0,"fie:100,mal:130,k12:12"),
+  (1,"Compression concrete|Concreto de compresión",2,"4",0,"mas:200,hel:300,cem:110,are:7,gra:9,mix:100,vib:100"),
+  (1,"Curing|Curado",7,"5",0,"hel:50"),
+  (1,"Stripping shoring|Desapuntalamiento",2,"6",0,"car:100,hel:100"),
+  (1,"Inspection|Inspección",0,"7",0,"ing:50")]),
+ "Concrete floor & paving": ("Structure & civil", 0, [
   (1,"Layout & levels|Trazo y niveles",1,"",0,"mas:100,hel:100"),
-  (1,"Excavation & haul|Excavación y acarreo",3,"1",0,"exc:100,dri:100"),
-  (1,"Compacted fill|Relleno compactado",3,"2",0,"hel:300,cmp:100,sel:35"),
-  (1,"Vapor barrier|Barrera de vapor",1,"3",0,"hel:200"),
-  (1,"Mesh & dowels|Malla y dovelas",2,"4",0,"fie:200,reb:900"),
-  (1,"Concrete pour|Fundición de concreto",2,"5",0,"mas:200,hel:400,con:22,mix:100"),
+  (1,"Excavation & haul|Excavación y acarreo",3,"1",0,"exc:100,vol:8"),
+  (1,"Compacted base|Base compactada",3,"2",0,"hel:300,cmp:100,raf:40"),
+  (1,"Vapor barrier|Barrera de vapor",1,"3",0,"hel:200,pla:120"),
+  (1,"Mesh & dowels|Malla y dovelas",2,"4",0,"fie:200,mal:120,ace:200"),
+  (1,"Concrete pour|Fundición de concreto",2,"5",0,"mas:200,hel:400,cem:180,are:11,gra:14,mix:100,vib:100"),
   (1,"Curing|Curado",7,"6",0,"hel:50"),
-  (1,"Saw-cut joints|Corte de juntas",1,"7",0,"hel:100"),
-  (1,"Floor tile|Colocación de cerámica",5,"8",0,"mas:200,til:100,mor:26"),
-  (1,"Sealing & cleaning|Sellado y limpieza",2,"9",0,"hel:200")]),
- "Roofing & structure": ("Construction", 0, [
-  (1,"Survey existing roof|Levantamiento de techo",1,"",0,"car:100,sur:50"),
-  (1,"Remove old roofing|Desmontaje de lámina",2,"1",0,"hel:300"),
-  (1,"Timber trusses|Tijerales de madera",4,"2",0,"car:200,wod:220"),
-  (1,"Purlins 2x4|Costaneras 2x4",3,"3",0,"car:200,wod:160"),
-  (1,"Roofing sheets|Lámina galvanizada",4,"4",0,"car:100,hel:200,rof:95"),
-  (1,"Ridge caps|Cumalate",1,"5",0,"car:100"),
-  (1,"Gutters & flashings|Canales y remates",2,"6",0,"car:100,hel:100"),
-  (1,"Waterproofing|Impermeabilización",2,"7",0,"pai:100"),
-  (1,"Inspection|Inspección",0,"8",0,"pm:100")]),
- "Bathroom remodel": ("Construction", 0, [
-  (1,"Demolition|Demolición",2,"",0,"hel:300"),
-  (1,"Debris haul|Acarreo de escombro",1,"1",0,"dri:100"),
-  (1,"Plumbing rough-in|Plomería",3,"2",0,"plo:100,pvc:10"),
-  (1,"Electrical & lighting|Eléctrico e iluminación",2,"2",0,"ele:100,cab:40"),
-  (1,"Waterproofing|Impermeabilización",2,"3,4",0,"mas:100"),
-  (1,"Wall & floor tile|Enchape de pared y piso",5,"5",0,"mas:200,til:26,mor:12"),
-  (1,"Fixtures install|Instalación de aparatos",2,"6",0,"plo:100"),
-  (1,"Vanity & mirror|Mueble y espejo",1,"7",0,"car:100"),
-  (1,"Paint & sealant|Pintura y sellador",2,"8",0,"pai:100,pnt:3"),
-  (1,"Final cleaning|Limpieza final",1,"9",0,"hel:100")]),
- "Kitchen remodel": ("Construction", 0, [
-  (1,"Design & measure|Diseño y medidas",2,"",0,"arc:100"),
-  (1,"Demolition|Demolición",2,"1",0,"hel:300"),
-  (1,"Plumbing relocation|Reubicación de plomería",2,"2",0,"plo:100,pvc:8"),
-  (1,"Electrical circuits|Circuitos eléctricos",2,"2",0,"ele:100,cab:60"),
-  (1,"Wall repair & plaster|Resane y repello",3,"3,4",0,"mas:100,cem:10"),
-  (1,"Cabinet build|Fabricación de gabinetes",6,"1",0,"car:200,wod:180"),
-  (1,"Cabinet install|Instalación de gabinetes",3,"5,6",0,"car:200"),
-  (1,"Countertop|Cubierta de trabajo",2,"7",0,"mas:100,con:3"),
-  (1,"Backsplash tile|Enchape de respaldo",2,"8",0,"mas:100,til:8,mor:4"),
-  (1,"Sink & appliances|Fregadero y equipos",2,"9",0,"plo:100,ele:50"),
-  (1,"Paint & handover|Pintura y entrega",2,"10",0,"pai:100,pnt:4")]),
- "Water tank & septic": ("Construction", 0, [
-  (1,"Site layout|Trazo",1,"",0,"mas:100,hel:100"),
-  (1,"Septic excavation|Excavación de fosa",3,"1",0,"exc:100,hel:200"),
-  (1,"Septic concrete|Concreto de fosa",4,"2",0,"mas:200,hel:300,con:12,reb:700"),
-  (1,"Septic curing|Curado de fosa",7,"3",0,"hel:50"),
-  (1,"Tank base slab|Losa de base del tanque",2,"1",0,"mas:100,con:4,reb:200"),
-  (1,"Tank erection|Montaje de tanque",1,"5",0,"plo:100,hel:200"),
-  (1,"Supply line|Línea de alimentación",3,"6",0,"plo:100,pvc:16"),
-  (1,"Distribution & valves|Distribución y llaves",2,"7",0,"plo:100,pvc:12"),
-  (1,"Backfill & testing|Relleno y pruebas",2,"4,8",0,"hel:200,plo:50"),
-  (1,"Commissioning|Puesta en marcha",0,"9",0,"pm:100")]),
- "Earthworks & paving": ("Construction", 0, [
+  (1,"Saw-cut joints|Corte de juntas",1,"7",0,"hel:100,dis:6"),
+  (1,"Sealing & cleaning|Sellado y limpieza",2,"8",0,"hel:200,sel:8")]),
+ "Water tank & cistern": ("Structure & civil", 0, [
+  (1,"Layout & excavation|Trazo y excavación",3,"",0,"exc:100,hel:200"),
+  (1,"Cistern base slab|Losa de fondo de cisterna",2,"1",0,"mas:100,fie:100,cem:60,ace:250,are:4,gra:5"),
+  (1,"Cistern walls|Paredes de cisterna",4,"2",0,"mas:200,fie:100,b15:400,cem:50,ace:300"),
+  (1,"Waterproofing inside|Impermeabilización interior",2,"3",0,"mas:100,imp:8"),
+  (1,"Curing & testing|Curado y prueba",5,"4",0,"hel:50,plo:50"),
+  (1,"Tank base & tower|Base y torre del tanque",3,"1",0,"mas:100,fie:100,cem:50,ace:250,sol:100"),
+  (1,"Tank erection|Montaje de tanque",1,"6",0,"plo:100,hel:200,tnk:2"),
+  (1,"Supply & distribution|Alimentación y distribución",3,"7",0,"plo:100,p12:20,p34:8,llp:6"),
+  (1,"Pump & commissioning|Bomba y puesta en marcha",2,"5,8",0,"plo:100,ele:100,bmb:1,brk:2")]),
+ "Septic tank & soakaway": ("Site & infrastructure", 0, [
+  (1,"Layout & permits|Trazo y permisos",2,"",0,"pm:50,mas:50"),
+  (1,"Excavation|Excavación",3,"1",0,"exc:100,hel:200"),
+  (1,"Base slab|Losa de fondo",2,"2",0,"mas:100,fie:100,cem:50,ace:200"),
+  (1,"Septic walls & lid|Paredes y tapa",4,"3",0,"mas:200,fie:100,b15:350,cem:60,ace:300"),
+  (1,"Soakaway trench & gravel|Pozo de absorción",3,"2",0,"hel:200,gra:25,s2:10"),
+  (1,"Curing|Curado",7,"4",0,"hel:50"),
+  (1,"Inlet/outlet & vents|Entrada, salida y venteos",2,"6,5",0,"plo:100,s4:6,reg:3,trp:2"),
+  (1,"Backfill & handover|Relleno y entrega",2,"7",0,"hel:200,pm:50")]),
+ "Earthworks & site prep": ("Site & infrastructure", 0, [
   (1,"Topographic survey|Levantamiento topográfico",2,"",0,"sur:100"),
   (1,"Clearing & grubbing|Limpieza y descapote",3,"1",0,"exc:100,hel:200"),
-  (1,"Cut & fill|Corte y relleno",5,"2",0,"exc:100,dri:200,sel:120"),
+  (1,"Cut & fill|Corte y relleno",5,"2",0,"exc:100,vol:20,raf:150"),
   (1,"Subgrade compaction|Compactación de subrasante",3,"3",0,"cmp:100,hel:200"),
-  (1,"Base course|Base granular",4,"4",0,"dri:200,grv:90,cmp:100"),
-  (1,"Edge forms|Encofrado de bordes",2,"5",0,"car:100,wod:60"),
-  (1,"Concrete paving|Pavimento de concreto",5,"6",0,"mas:300,hel:400,con:60,mix:100"),
-  (1,"Curing & joints|Curado y juntas",7,"7",0,"hel:100"),
-  (1,"Drainage works|Obras de drenaje",4,"5",0,"mas:100,hel:200,pvc:20"),
+  (1,"Select base course|Base selecta",4,"4",0,"vol:15,gra:120,cmp:100"),
+  (1,"Temporary drainage|Drenaje temporal",2,"4",0,"hel:200,s2:8"),
+  (1,"Site fencing & signage|Cercado y señalización",2,"1",0,"hel:100,cic:60,pos:10"),
+  (1,"Platform handover|Entrega de plataforma",0,"5,6,7",0,"sur:50,pm:50")]),
+ "Access road & paving": ("Site & infrastructure", 0, [
+  (1,"Survey & setting out|Topografía y replanteo",2,"",0,"sur:100"),
+  (1,"Clearing|Limpieza",3,"1",0,"exc:100,hel:200"),
+  (1,"Cut & fill|Corte y relleno",5,"2",0,"exc:100,vol:20,raf:180"),
+  (1,"Subgrade compaction|Compactación de subrasante",3,"3",0,"cmp:100,hel:200"),
+  (1,"Granular base|Base granular",4,"4",0,"vol:15,gra:140,cmp:100"),
+  (1,"Edge forms & curbs|Bordes y cunetas",3,"5",0,"car:100,mas:100,cem:60,mad:80"),
+  (1,"Adoquín paving|Adoquinado",5,"6",0,"mas:300,hel:300,ado:260,are:12"),
+  (1,"Sand bedding & compaction|Cama de arena y compactación",2,"7",0,"hel:200,are:10,cmp:100"),
+  (1,"Drainage & culverts|Drenaje y alcantarillas",4,"5",0,"mas:100,hel:200,s4:12,cem:40"),
   (1,"Signage & handover|Señalización y entrega",2,"8,9",0,"hel:100,pm:50")]),
- "Solar PV 10 kW": ("Engineering", 0, [
-  (1,"Site & load assessment|Evaluación de sitio y carga",2,"",0,"eng:100,sol:100"),
-  (1,"System design|Diseño del sistema",3,"1",0,"eng:100"),
+ "Storm drainage & culverts": ("Site & infrastructure", 0, [
+  (1,"Survey & layout|Topografía y trazo",2,"",0,"sur:100"),
+  (1,"Trench excavation|Excavación de zanja",4,"1",0,"exc:100,hel:200"),
+  (1,"Bedding concrete|Cama de concreto",2,"2",0,"mas:100,cem:40,are:4,gra:5"),
+  (1,"Pipe laying|Tendido de tubería",4,"3",0,"plo:200,hel:200,s4:24"),
+  (1,"Manholes & boxes|Pozos y cajas",4,"4",0,"mas:200,hel:200,b15:400,cem:50,reg:8"),
+  (1,"Headwalls & aprons|Cabezales y delantales",3,"5",0,"mas:100,fie:100,cem:45,ace:250"),
+  (1,"Flow test|Prueba de flujo",1,"6",0,"plo:100"),
+  (1,"Backfill & compaction|Relleno y compactación",4,"7",0,"hel:300,cmp:100,raf:60"),
+  (1,"Surface restoration|Restitución de superficie",3,"8",0,"mas:100,hel:100,ado:60")]),
+ "Water supply line": ("Site & infrastructure", 0, [
+  (1,"Route survey|Trazo de ruta",2,"",0,"sur:100"),
+  (1,"Permits & easements|Permisos y servidumbres",10,"1",0,"pm:50"),
+  (1,"Material delivery|Entrega de material",4,"2",0,"vol:6,p12:60,p34:30"),
+  (1,"Trenching|Apertura de zanja",6,"3",0,"exc:100,hel:300"),
+  (1,"Pipe laying & joints|Tendido y juntas",8,"4",0,"plo:200,hel:300,gp:8"),
+  (1,"Valves & chambers|Válvulas y cajas",4,"5SS+4",0,"plo:200,mas:100,llp:12,reg:6"),
+  (1,"Pressure test|Prueba de presión",2,"6",0,"plo:100"),
+  (1,"Backfill & compaction|Relleno y compactación",5,"7",0,"hel:300,cmp:100"),
+  (1,"Disinfection & handover|Desinfección y entrega",2,"8",0,"plo:100,pm:50")]),
+ "Sports court": ("Site & infrastructure", 0, [
+  (1,"Layout & clearing|Trazo y limpieza",2,"",0,"hel:200,mas:50,sur:50"),
+  (1,"Excavation & base|Excavación y base",4,"1",0,"exc:100,vol:12,raf:80"),
+  (1,"Compaction|Compactación",2,"2",0,"cmp:100,hel:200"),
+  (1,"Perimeter curbs|Bordillos",2,"3",0,"mas:100,car:100,cem:40"),
+  (1,"Concrete slab|Losa de concreto",4,"4",0,"mas:300,hel:400,cem:280,are:17,gra:22,mal:300,mix:100"),
+  (1,"Curing|Curado",7,"5",0,"hel:50"),
+  (1,"Fence & posts|Cerca y postes",4,"3",0,"mas:100,hel:100,cic:220,pos:24"),
+  (1,"Lighting|Iluminación",3,"7",0,"ele:100,c12:180,k34:12,led:12,cc:1"),
+  (1,"Surface paint & marking|Pintura y demarcación",3,"6,8",0,"pai:100,pin:12")]),
+ "Roof structure & sheets": ("Roofing & envelope", 0, [
+  (1,"Survey existing|Levantamiento existente",1,"",0,"car:100,sur:50"),
+  (1,"Timber trusses|Tijerales de madera",4,"1",0,"car:200,hel:100,mad:260,cl3:35"),
+  (1,"Purlins 2x4|Costaneras 2x4",3,"2",0,"car:200,mad:180"),
+  (1,"Roofing sheets|Lámina",4,"3",0,"car:100,hel:200,l12:100,tor:500"),
+  (1,"Ridge caps|Cumalate",1,"4",0,"car:100,cum:8"),
+  (1,"Gutters & flashings|Canales y remates",2,"5",0,"car:100,hel:100,sel:6"),
+  (1,"Insulation & barrier|Aislante y barrera",2,"4",0,"hel:100,pla:80"),
+  (1,"Waterproofing|Impermeabilización",2,"6,7",0,"pai:100,imp:10"),
+  (1,"Inspection|Inspección",0,"8",0,"pm:50")]),
+ "Re-roofing & repair": ("Roofing & envelope", 0, [
+  (1,"Inspection & measure|Inspección y medidas",1,"",0,"car:100,pm:50"),
+  (1,"Remove old sheets|Desmontaje de lámina",2,"1",0,"hel:300"),
+  (1,"Debris haul|Acarreo de escombro",1,"2",0,"vol:4"),
+  (1,"Repair purlins|Reparación de costaneras",3,"3",0,"car:200,mad:120,cl3:20"),
+  (1,"New sheets|Lámina nueva",4,"4",0,"car:100,hel:200,l12:95,tor:480"),
+  (1,"Ridge & flashings|Cumalate y remates",2,"5",0,"car:100,cum:7,sel:6"),
+  (1,"Gutters|Canales",2,"6",0,"car:100"),
+  (1,"Leak test & handover|Prueba y entrega",1,"7",0,"hel:100,pm:50")]),
+ "Waterproofing & roof repair": ("Roofing & envelope", 0, [
+  (1,"Inspection & leak map|Inspección y mapa de filtraciones",1,"",0,"pai:100,pm:50"),
+  (1,"Surface cleaning|Limpieza de superficie",2,"1",0,"hel:200"),
+  (1,"Crack & joint sealing|Sellado de grietas y juntas",2,"2",0,"mas:100,sel:10"),
+  (1,"Primer coat|Primario",1,"3",0,"pai:100,imp:6"),
+  (1,"First membrane coat|Primera capa",2,"4",0,"pai:200,imp:12"),
+  (1,"Second coat|Segunda capa",2,"5",0,"pai:200,imp:12"),
+  (1,"Flood test & handover|Prueba de inundación y entrega",2,"6",0,"hel:100,pm:50")]),
+ "Bathroom remodel": ("Finishes & remodel", 0, [
+  (1,"Demolition|Demolición",2,"",0,"hel:300"),
+  (1,"Debris haul|Acarreo de escombro",1,"1",0,"vol:2"),
+  (1,"Plumbing rough-in|Plomería",3,"2",0,"plo:100,p12:8,s2:6,gp:2"),
+  (1,"Electrical & lighting|Eléctrico e iluminación",2,"2",0,"ele:100,c12:40,cr:6,led:4"),
+  (1,"Waterproofing|Impermeabilización",2,"3,4",0,"mas:100,imp:5"),
+  (1,"Wall & floor tile|Enchape de pared y piso",5,"5",0,"mas:200,hel:100,cer:26,cew:20,peg:16,gro:12"),
+  (1,"Fixtures install|Instalación de aparatos",2,"6",0,"plo:100,ino:1,lav:1,lll:1,mez:1"),
+  (1,"Vanity & mirror|Mueble y espejo",1,"7",0,"car:100"),
+  (1,"Paint & sealant|Pintura y sellador",2,"8",0,"pai:100,pin:3,sel:3"),
+  (1,"Final cleaning|Limpieza final",1,"9",0,"hel:100")]),
+ "Kitchen remodel": ("Finishes & remodel", 0, [
+  (1,"Design & measure|Diseño y medidas",2,"",0,"arc:100"),
+  (1,"Demolition|Demolición",2,"1",0,"hel:300"),
+  (1,"Plumbing relocation|Reubicación de plomería",2,"2",0,"plo:100,p12:6,s2:4"),
+  (1,"Electrical circuits|Circuitos eléctricos",2,"2",0,"ele:100,c12:60,cr:8,brk:2"),
+  (1,"Wall repair & plaster|Resane y repello",3,"3,4",0,"mas:100,cem:12"),
+  (1,"Cabinet build|Fabricación de gabinetes",6,"1",0,"car:200,mad:200,tdw:200"),
+  (1,"Cabinet install|Instalación de gabinetes",3,"5,6",0,"car:200"),
+  (1,"Countertop|Cubierta de trabajo",2,"7",0,"mas:100,fie:50,cem:30,ace:120"),
+  (1,"Backsplash tile|Enchape de respaldo",2,"8",0,"mas:100,cew:10,peg:5,gro:4"),
+  (1,"Sink & appliances|Fregadero y equipos",2,"9",0,"plo:100,ele:50,lvt:1,lll:1"),
+  (1,"Paint & handover|Pintura y entrega",2,"10",0,"pai:100,pin:4")]),
+ "Interior finishes package": ("Finishes & remodel", 0, [
+  (1,"Surface prep & protection|Preparación y protección",2,"",0,"hel:200,pla:60"),
+  (1,"Plaster walls|Repello de muros",8,"1",0,"mas:300,hel:300,cem:110,are:18"),
+  (1,"Plaster ceilings|Repello de techos",5,"2",0,"mas:200,hel:200,cem:60,are:10"),
+  (1,"Floor screed|Contrapiso",4,"3",0,"mas:100,hel:200,cem:50,are:8"),
+  (1,"Floor tile|Piso cerámico",8,"4",0,"mas:200,hel:200,cer:160,peg:55,gro:45"),
+  (1,"Wall tile wet areas|Enchape de áreas húmedas",4,"5",0,"mas:100,cew:40,peg:15,gro:12"),
+  (1,"Skirting & trims|Zócalos y remates",3,"6",0,"mas:100,cer:20,peg:8"),
+  (1,"Paint 2 coats|Pintura dos manos",6,"7",0,"pai:300,pin:30,lij:30,rod:6,bro:6"),
+  (1,"Doors & hardware|Puertas y herrajes",4,"8",0,"car:200,pue:8,crr:8,bis:24"),
+  (1,"Cleaning & handover|Limpieza y entrega",2,"9",0,"hel:300,pm:50")]),
+ "Plycem partitions & ceiling": ("Finishes & remodel", 0, [
+  (1,"Layout & framing lines|Trazo de divisiones",1,"",0,"car:100,mas:50"),
+  (1,"Timber/metal framing|Estructura de divisiones",4,"1",0,"car:200,mad:220,cl3:25"),
+  (1,"Electrical boxes & conduit|Cajas y tubería eléctrica",2,"2SS+2",0,"ele:100,k12:14,cr:14"),
+  (1,"Insulation & barrier|Aislante y barrera",2,"3",0,"hel:100,pla:60"),
+  (1,"Plycem boards one side|Placas Plycem una cara",3,"4",0,"car:200,ply:40,tdw:600"),
+  (1,"Close second side|Cierre segunda cara",3,"5",0,"car:200,ply:40,tdw:600"),
+  (1,"Ceiling boards|Cielo raso",4,"6",0,"car:200,hel:100,ply:45,tdw:700,and:200"),
+  (1,"Joint finish & paint|Tratamiento de juntas y pintura",4,"7",0,"pai:200,pin:14,gro:10")]),
+ "Doors & windows package": ("Finishes & remodel", 0, [
+  (1,"Measure & schedule|Medidas y catálogo",2,"",0,"car:100,arc:50"),
+  (1,"Procurement|Compra",10,"1",0,"pm:50,pue:10,ven:24"),
+  (1,"Opening preparation|Preparación de vanos",3,"2",0,"mas:200,hel:200,cem:25"),
+  (1,"Door install & hardware|Instalación de puertas y herrajes",4,"3",0,"car:200,crr:10,bis:30,cl2:20"),
+  (1,"Window install & glazing|Instalación de ventanas y vidrio",4,"3",0,"mas:200,vid:24,sel:12"),
+  (1,"Sealing & flashing|Sellado y remates",2,"4,5",0,"mas:100,sel:14"),
+  (1,"Adjust & handover|Ajuste y entrega",1,"6",0,"car:100,pm:50")]),
+ "Electrical installation": ("MEP & energy", 0, [
+  (1,"Load study & layout|Estudio de carga y trazo",2,"",0,"ele:100,ing:50"),
+  (1,"Conduit & boxes|Tubería y cajas",5,"1",0,"ele:200,hel:100,k12:40,cr:36,co:16"),
+  (1,"Wiring pulls|Tendido de cable",5,"2",0,"ele:200,c12:600,c10:120,c8:60"),
+  (1,"Load center & breakers|Centro de carga y breakers",2,"3",0,"ele:100,cc:2,brk:10"),
+  (1,"Devices & fixtures|Salidas y luminarias",4,"4",0,"ele:200,tom:36,int:18,led:30"),
+  (1,"Grounding system|Sistema de tierra",2,"4",0,"ele:100,elo:2,c8:30"),
+  (1,"Circuit testing|Pruebas de circuitos",2,"5,6",0,"ele:100,ing:50"),
+  (1,"Utility connection|Conexión a la red",3,"7",0,"ele:100,pm:50"),
+  (1,"As-built & handover|Planos as-built y entrega",1,"8",0,"ele:50,pm:50")]),
+ "Plumbing & sanitary": ("MEP & energy", 0, [
+  (1,"Layout & fixture schedule|Trazo y catálogo de aparatos",2,"",0,"plo:100,ing:50"),
+  (1,"Trenches & sleeves|Zanjas y pasos",3,"1",0,"hel:200,s2:6"),
+  (1,"Cold & hot water piping|Tubería de agua fría y caliente",5,"2",0,"plo:200,p12:40,p34:12,gp:6"),
+  (1,"Sanitary drainage|Drenaje sanitario",5,"2",0,"plo:200,s2:20,s4:10,gp:6"),
+  (1,"Vents & traps|Venteos y trampas",2,"4",0,"plo:100,trp:6,reg:4"),
+  (1,"Pressure & leak test|Prueba de presión y fugas",2,"3,5",0,"plo:100"),
+  (1,"Fixture setting|Colocación de aparatos",4,"6",0,"plo:200,ino:3,lav:3,lll:3,mez:3,lvt:1"),
+  (1,"Tank & pump tie-in|Conexión de tanque y bomba",3,"7",0,"plo:100,tnk:1,bmb:1,llp:6"),
+  (1,"Cleaning & handover|Limpieza y entrega",1,"8",0,"plo:50,pm:50")]),
+ "Solar PV 10 kW": ("MEP & energy", 0, [
+  (1,"Site & load assessment|Evaluación de sitio y carga",2,"",0,"ing:100,hva:50"),
+  (1,"System design|Diseño del sistema",3,"1",0,"ing:100"),
   (1,"Utility permit|Permiso de la eléctrica",10,"2",0,"pm:50"),
   (1,"Procurement|Compra de equipos",12,"2",0,"pm:100"),
-  (1,"Roof reinforcement|Refuerzo de techo",3,"4",0,"car:200,wod:80"),
+  (1,"Roof reinforcement|Refuerzo de techo",3,"4",0,"car:200,mad:100"),
   (1,"Mounting structure|Estructura de montaje",3,"5,4",0,"sol:200"),
   (1,"Panel installation|Instalación de paneles",3,"6",0,"sol:200,ele:100"),
-  (1,"Inverter & DC wiring|Inversor y cableado DC",3,"7",0,"ele:200,cab:180"),
-  (1,"AC connection & grounding|Conexión AC y tierra",2,"8",0,"ele:200"),
-  (1,"Testing & commissioning|Pruebas y puesta en marcha",2,"9,3",0,"eng:100,sol:100"),
-  (1,"Monitoring & handover|Monitoreo y entrega",1,"10",0,"tec:100,pm:50")]),
- "Warehouse build": ("Engineering", 0, [
-  (1,"Design & permits|Diseño y permisos",15,"",0,"arc:100,eng:100,pm:50"),
-  (1,"Earthworks|Movimiento de tierras",8,"1",0,"exc:100,dri:200,cmp:100"),
-  (1,"Foundations|Cimentaciones",12,"2",0,"mas:300,fie:200,con:70,reb:5200"),
-  (1,"Steel fabrication|Fabricación de estructura",15,"1",0,"eng:50"),
-  (1,"Steel erection|Montaje de estructura",10,"3,4",0,"fie:300,car:100"),
-  (1,"Floor slab|Losa de piso",10,"5",0,"mas:300,hel:400,con:120"),
-  (1,"Roofing & cladding|Cubierta y cerramiento",10,"5",0,"car:200,hel:200,rof:420"),
-  (1,"Electrical & lighting|Eléctrico e iluminación",8,"7",0,"ele:200,cab:600"),
-  (1,"Fire & sanitary|Contra incendio y sanitario",6,"7",0,"plo:200,pvc:40"),
-  (1,"Dock & doors|Andenes y portones",5,"6",0,"car:200"),
-  (1,"Paving & yard|Pavimento y patio",6,"6",0,"mas:200,con:40,cmp:100"),
-  (1,"Commissioning|Puesta en marcha",3,"8,9,10,11",0,"eng:100,pm:100")]),
- "Water supply line": ("Engineering", 0, [
-  (1,"Route survey|Trazo de ruta",3,"",0,"sur:100"),
-  (1,"Permits & easements|Permisos y servidumbres",12,"1",0,"pm:50,law:50"),
-  (1,"Material delivery|Entrega de material",5,"2",0,"dri:100,pvc:120"),
-  (1,"Trenching|Apertura de zanja",8,"3",0,"exc:100,hel:300"),
-  (1,"Pipe laying|Tendido de tubería",10,"4",0,"plo:200,hel:300"),
-  (1,"Valves & chambers|Válvulas y cajas",4,"5SS+4",0,"plo:200,mas:100"),
-  (1,"Pressure test|Prueba de presión",2,"6",0,"plo:100,tec:100"),
-  (1,"Backfill & compaction|Relleno y compactación",6,"7",0,"hel:300,cmp:100"),
-  (1,"Surface restoration|Restitución de superficie",5,"8",0,"mas:200,con:12"),
-  (1,"Disinfection & handover|Desinfección y entrega",2,"9",0,"tec:100,pm:50")]),
- "Survey & design package": ("Engineering", 0, [
-  (1,"Client brief|Requerimientos del cliente",2,"",0,"arc:100,pm:50"),
-  (1,"Topographic survey|Levantamiento topográfico",4,"1",0,"sur:200"),
-  (1,"Soil investigation|Estudio de suelos",6,"1",0,"eng:100"),
-  (1,"Architectural concept|Anteproyecto arquitectónico",8,"2",0,"arc:100,des:50"),
-  (1,"Client review|Revisión del cliente",3,"4",0,"pm:50"),
-  (1,"Structural design|Diseño estructural",8,"5,3",0,"eng:100"),
-  (1,"MEP design|Diseño de instalaciones",6,"5",0,"eng:100,ele:50,plo:50"),
-  (1,"Quantity take-off|Cuantificación de obra",5,"6,7",0,"ana:100"),
-  (1,"Budget & schedule|Presupuesto y cronograma",4,"8",0,"pm:100,ana:50"),
-  (1,"Permit submission|Entrega a permisos",3,"9",0,"pm:50"),
-  (1,"Design handover|Entrega de diseño",0,"10",0,"arc:50")]),
- "Software release": ("Software", 0, [
-  (1,"Discovery|Descubrimiento",5,"",0,"po:100,des:50"),
-  (1,"Architecture|Arquitectura",4,"1",0,"dev:100"),
-  (1,"UI design|Diseño de interfaz",6,"1SS+2",0,"des:100"),
-  (1,"Sprint 1 — core|Sprint 1 — núcleo",10,"2",0,"dev:200"),
-  (1,"Sprint 2 — features|Sprint 2 — funciones",10,"4",0,"dev:200"),
-  (1,"Sprint 3 — polish|Sprint 3 — pulido",5,"5",0,"dev:100,des:50"),
-  (1,"QA & hardening|QA y estabilización",8,"5SS+5",0,"qa:100"),
-  (1,"Beta|Beta",0,"6,7",0,""),
-  (1,"Bug fixing|Corrección de defectos",5,"8",0,"dev:100,qa:50"),
-  (1,"Release candidate|Versión candidata",2,"9",0,"ops:100,qa:50"),
-  (1,"Launch|Lanzamiento",0,"10",0,"po:100")]),
- "Agile sprint (2 weeks)": ("Software", 0, [
-  (1,"Backlog refinement|Refinamiento del backlog",1,"",0,"po:100,dev:50"),
-  (1,"Sprint planning|Planificación del sprint",1,"1",0,"po:100,dev:100,qa:50"),
-  (1,"Development|Desarrollo",6,"2",0,"dev:300"),
-  (1,"Code review|Revisión de código",6,"3SS+1",0,"dev:100"),
-  (1,"Test automation|Automatización de pruebas",4,"3SS+2",0,"qa:100"),
-  (1,"Functional testing|Pruebas funcionales",3,"4,5",0,"qa:200"),
-  (1,"Bug fixing|Corrección de defectos",2,"6",0,"dev:200"),
-  (1,"Demo preparation|Preparación de demo",1,"7",0,"po:50,des:50"),
-  (1,"Sprint review & demo|Revisión y demo",1,"8",0,"po:100"),
-  (1,"Retrospective|Retrospectiva",1,"9",0,"dev:100,qa:50,po:50"),
-  (1,"Deploy to production|Despliegue a producción",0,"9",0,"ops:100")]),
- "ERP migration": ("Software", 0, [
-  (1,"Assessment & scope|Evaluación y alcance",8,"",0,"ana:100,pm:100"),
-  (1,"Vendor selection|Selección de proveedor",10,"1",0,"pm:100,acc:50"),
-  (1,"Process mapping|Mapeo de procesos",12,"2",0,"ana:200,acc:100"),
-  (1,"Data cleansing|Depuración de datos",15,"3SS+5",0,"ana:200"),
-  (1,"Configuration|Configuración",20,"3",0,"dev:200,ops:100"),
-  (1,"Integrations|Integraciones",15,"5SS+5",0,"dev:200"),
-  (1,"Data migration scripts|Scripts de migración",10,"4,5",0,"dev:100"),
-  (1,"User acceptance tests|Pruebas de aceptación",12,"6,7",0,"qa:200,acc:100"),
-  (1,"Training|Capacitación",8,"8SS+4",0,"po:100,ana:100"),
-  (1,"Dry-run cutover|Ensayo de corte",3,"8,9",0,"ops:200,dev:100"),
-  (1,"Go-live|Puesta en marcha",2,"10",0,"ops:200,pm:100"),
-  (1,"Hypercare|Soporte post-arranque",15,"11",0,"ops:100,dev:100")]),
- "Mobile app MVP": ("Software", 0, [
-  (1,"User research|Investigación de usuarios",5,"",0,"des:100,po:100"),
-  (1,"Wireframes|Wireframes",4,"1",0,"des:100"),
-  (1,"API contract|Contrato de API",3,"1",0,"dev:100"),
-  (1,"Backend build|Desarrollo de backend",12,"3",0,"dev:200"),
-  (1,"App UI build|Desarrollo de interfaz",12,"2,3",0,"dev:200,des:50"),
-  (1,"Auth & payments|Autenticación y pagos",6,"4SS+6",0,"dev:100"),
-  (1,"Integration|Integración",5,"4,5",0,"dev:200"),
-  (1,"QA & device matrix|QA y matriz de dispositivos",6,"7",0,"qa:200"),
-  (1,"Store assets|Recursos para tiendas",3,"2",0,"des:100,mkt:50"),
-  (1,"Beta testing|Pruebas beta",8,"8,9",0,"qa:100,po:50"),
-  (1,"Store submission|Envío a tiendas",2,"10",0,"dev:50,po:100"),
-  (1,"Public launch|Lanzamiento público",0,"11",0,"mkt:100")]),
- "Corporate event": ("Business", 0, [
-  (1,"Objective & budget|Objetivo y presupuesto",2,"",0,"pm:100,acc:50"),
-  (1,"Venue booking|Reserva de salón",3,"1",0,"coo:100,ven:1"),
-  (1,"Catering contract|Contrato de catering",3,"2",0,"coo:100,cat:1"),
-  (1,"Invitations & RSVP|Invitaciones y confirmaciones",6,"2",0,"mkt:100,coo:50"),
-  (1,"Program & speakers|Programa y conferencistas",8,"1",0,"pm:100,coo:100"),
-  (1,"AV & staging|Audio, video y escenario",4,"2",0,"tec:200"),
-  (1,"Branding & signage|Marca y señalización",5,"4SS+2",0,"des:100"),
-  (1,"Registration setup|Registro de asistentes",3,"4",0,"coo:100"),
-  (1,"Rehearsal|Ensayo",1,"5,6,7,8",0,"coo:100,tec:100"),
-  (1,"Event day|Día del evento",1,"9",0,"coo:200,tec:200,cat:1"),
-  (1,"Wrap-up & report|Cierre e informe",3,"10",0,"coo:100,acc:50")]),
- "Marketing campaign": ("Business", 0, [
-  (1,"Market research|Investigación de mercado",5,"",0,"mkt:100,ana:100"),
-  (1,"Positioning & messaging|Posicionamiento y mensaje",4,"1",0,"mkt:100,po:50"),
-  (1,"Creative concept|Concepto creativo",6,"2",0,"des:200,mkt:100"),
-  (1,"Landing page|Página de aterrizaje",5,"3SS+3",0,"dev:100,des:50"),
-  (1,"Content production|Producción de contenido",8,"3",0,"des:100,mkt:100"),
-  (1,"Media plan & buying|Plan y compra de medios",4,"4,5",0,"mkt:100,adv:1"),
-  (1,"Email & CRM setup|Correo y CRM",3,"4",0,"mkt:100,ops:50"),
-  (1,"Launch|Lanzamiento",1,"6,7",0,"mkt:200"),
-  (1,"Monitoring & optimization|Monitoreo y optimización",15,"8",0,"mkt:100,ana:100"),
-  (1,"Results report|Informe de resultados",3,"9",0,"ana:100,pm:50")]),
- "Office relocation": ("Business", 0, [
-  (1,"Requirements & budget|Requerimientos y presupuesto",3,"",0,"pm:100,acc:50"),
-  (1,"Site search|Búsqueda de local",10,"1",0,"coo:100"),
-  (1,"Lease negotiation|Negociación de contrato",6,"2",0,"law:100,pm:50"),
-  (1,"Layout & fit-out design|Diseño de distribución",6,"3",0,"arc:100"),
-  (1,"Fit-out works|Adecuación del local",15,"4",0,"mas:200,car:200,ele:100"),
-  (1,"IT & network install|Instalación de TI y red",6,"5SS+9",0,"ops:200,tec:100"),
-  (1,"Furniture procurement|Compra de mobiliario",12,"3",0,"coo:100"),
-  (1,"Furniture install|Instalación de mobiliario",4,"5,7",0,"car:200,hel:200"),
-  (1,"Packing & labeling|Empaque y etiquetado",4,"6,8",0,"hel:400,coo:100"),
-  (1,"Move weekend|Fin de semana de mudanza",2,"9",0,"dri:200,hel:400"),
-  (1,"Setup & handover|Montaje y entrega",3,"10",0,"tec:200,coo:100")]),
- "Hiring & onboarding": ("Business", 0, [
-  (1,"Job description|Descripción del puesto",2,"",0,"hr:100,pm:50"),
-  (1,"Posting & sourcing|Publicación y búsqueda",7,"1",0,"hr:100"),
-  (1,"Screening|Filtrado de candidatos",5,"2",0,"hr:100"),
-  (1,"Technical interviews|Entrevistas técnicas",5,"3",0,"pm:100,hr:50"),
-  (1,"Final interview & offer|Entrevista final y oferta",3,"4",0,"pm:100,hr:100"),
-  (1,"Contract & background|Contrato y verificación",5,"5",0,"hr:100,law:50"),
-  (1,"Equipment & accounts|Equipo y cuentas",3,"6",0,"ops:100,tec:100"),
-  (1,"Start date|Fecha de ingreso",0,"7",0,"hr:50"),
-  (1,"Onboarding week|Semana de inducción",5,"8",0,"hr:100,pm:50"),
-  (1,"30-60-90 plan|Plan 30-60-90",3,"9",0,"pm:100"),
-  (1,"Probation review|Evaluación de prueba",1,"10",0,"pm:100,hr:100")]),
- "ISO 9001 audit prep": ("Business", 0, [
-  (1,"Gap analysis|Análisis de brechas",8,"",0,"ana:100,pm:100"),
-  (1,"Quality manual|Manual de calidad",10,"1",0,"ana:100"),
-  (1,"Process documentation|Documentación de procesos",15,"2SS+5",0,"ana:200"),
-  (1,"Records & forms|Registros y formatos",8,"3",0,"ana:100"),
-  (1,"Staff training|Capacitación del personal",6,"4",0,"pm:100,hr:100"),
-  (1,"Internal audit|Auditoría interna",5,"5",0,"ana:100,acc:50"),
-  (1,"Corrective actions|Acciones correctivas",12,"6",0,"ana:100,pm:50"),
-  (1,"Management review|Revisión por la dirección",2,"7",0,"pm:100"),
-  (1,"Certification audit|Auditoría de certificación",3,"8",0,"pm:100,ana:100"),
-  (1,"Certificate|Certificación",0,"9",0,"pm:50")]),
- "Wedding": ("Personal", 0, [
-  (1,"Budget & guest list|Presupuesto y lista de invitados",3,"",0,"coo:100"),
-  (1,"Venue & date|Salón y fecha",5,"1",0,"coo:100,ven:1"),
-  (1,"Catering & cake|Catering y pastel",4,"2",0,"coo:100,cat:1"),
-  (1,"Photography & video|Fotografía y video",3,"2",0,"coo:50"),
-  (1,"Attire|Vestimenta",12,"1",0,"coo:50"),
-  (1,"Invitations|Invitaciones",4,"2",0,"des:100"),
-  (1,"Music & DJ|Música y DJ",3,"2",0,"coo:50"),
-  (1,"Flowers & decor|Flores y decoración",5,"2",0,"des:100"),
-  (1,"Legal paperwork|Trámites legales",6,"1",0,"law:50"),
-  (1,"Rehearsal dinner|Cena de ensayo",1,"3,4,5,6,7,8,9",0,"coo:100"),
-  (1,"Wedding day|Día de la boda",1,"10",0,"coo:200,cat:1")]),
- "Thesis / research": ("Personal", 0, [
-  (1,"Topic & advisor approval|Tema y aprobación del asesor",5,"",0,"pm:50"),
-  (1,"Literature review|Revisión de literatura",15,"1",0,"ana:100"),
-  (1,"Research proposal|Propuesta de investigación",8,"2",0,"ana:100"),
-  (1,"Methodology design|Diseño metodológico",6,"3",0,"ana:100,pm:50"),
-  (1,"Data collection|Recolección de datos",20,"4",0,"ana:200"),
-  (1,"Data analysis|Análisis de datos",12,"5",0,"ana:200"),
-  (1,"Draft writing|Redacción del borrador",20,"6SS+6",0,"ana:100"),
-  (1,"Advisor revisions|Revisiones del asesor",10,"7",0,"pm:50,ana:100"),
-  (1,"Final formatting|Formato final",4,"8",0,"des:50,ana:100"),
-  (1,"Submission|Entrega",1,"9",0,"ana:50"),
-  (1,"Defense|Defensa",0,"10",0,"pm:100")]),
- "Home move": ("Personal", 0, [
-  (1,"Declutter|Depuración",4,"",0,"hel:100"),
-  (1,"Find new place|Buscar nueva vivienda",12,"",0,"coo:100"),
-  (1,"Lease & deposit|Contrato y depósito",3,"2",0,"coo:100,law:50"),
-  (1,"Utilities transfer|Traspaso de servicios",4,"3",0,"coo:100"),
-  (1,"Packing|Empaque",6,"1,3",0,"hel:200"),
-  (1,"Moving company|Mudanza",1,"5,4",0,"dri:200,hel:300"),
-  (1,"Unpacking|Desempaque",5,"6",0,"hel:200"),
-  (1,"Repairs & painting|Reparaciones y pintura",4,"6",0,"pai:100,mas:50,pnt:4"),
-  (1,"Address updates|Actualización de direcciones",2,"6",0,"coo:50"),
-  (1,"Old place handover|Entrega del inmueble anterior",1,"7,8",0,"coo:100")]),
+  (1,"Inverter & DC wiring|Inversor y cableado DC",3,"7",0,"ele:200,c12:180,k34:16"),
+  (1,"AC connection & grounding|Conexión AC y tierra",2,"8",0,"ele:200,brk:4,elo:2,cc:1"),
+  (1,"Testing & commissioning|Pruebas y puesta en marcha",2,"9,3",0,"ing:100,sol:100"),
+  (1,"Monitoring & handover|Monitoreo y entrega",1,"10",0,"hva:100,pm:50")]),
+ "Demolition & site clearing": ("Specialty", 0, [
+  (1,"Survey & permits|Levantamiento y permisos",2,"",0,"pm:100,sur:50"),
+  (1,"Disconnect utilities|Desconexión de servicios",1,"1",0,"ele:100,plo:100"),
+  (1,"Soft strip (doors, windows)|Desmontaje de puertas y ventanas",2,"2",0,"car:200,hel:200"),
+  (1,"Structural demolition|Demolición estructural",4,"3",0,"exc:100,hel:400"),
+  (1,"Debris sorting & haul|Clasificación y acarreo",4,"4",0,"vol:20,hel:300"),
+  (1,"Site grading & compaction|Nivelación y compactación",3,"5",0,"exc:100,cmp:100"),
+  (1,"Clean site handover|Entrega de sitio limpio",0,"6",0,"pm:50,sur:50")]),
+ "Swimming pool": ("Specialty", 0, [
+  (1,"Design & layout|Diseño y trazo",3,"",0,"ing:100,sur:50"),
+  (1,"Excavation|Excavación",4,"1",0,"exc:100,hel:200"),
+  (1,"Base slab & rebar|Losa de fondo y acero",4,"2",0,"fie:200,mas:200,cem:120,ace:900,are:7,gra:9"),
+  (1,"Pool walls & forms|Paredes y formaleta",6,"3",0,"fie:200,car:200,ace:1400,cem:180,mad:250"),
+  (1,"Pool concrete|Concreto de piscina",3,"4",0,"mas:200,hel:400,cem:200,gra:16,vib:100"),
+  (1,"Curing|Curado",7,"5",0,"hel:50"),
+  (1,"Plumbing & fittings|Plomería y accesorios",4,"6",0,"plo:200,p34:20,s2:10,llp:8,reg:4"),
+  (1,"Waterproofing|Impermeabilización",3,"7",0,"mas:100,imp:14"),
+  (1,"Tile & coping|Enchape y borde",6,"8",0,"mas:200,cew:60,cer:40,peg:25,gro:20"),
+  (1,"Pump room & equipment|Cuarto de bombas y equipo",4,"9",0,"plo:100,ele:100,bmb:2,brk:3,cc:1"),
+  (1,"Deck & paving|Deck y pavimento",5,"10",0,"mas:200,hel:200,ado:120,gra:25"),
+  (1,"Fill, test & handover|Llenado, prueba y entrega",3,"11",0,"plo:100,ele:50,pm:100")]),
 }
 
 def build_template(key):
@@ -863,48 +1046,16 @@ def seed_demo():
             t["actual_start"] = r["es"].isoformat()
             if t["pct"] >= 100: t["actual_finish"] = r["ef"].isoformat()
     set_baseline(P, s0)
-    if len(P["tasks"]) > 22:
-        P["tasks"][12]["duration"] = 12.0; P["tasks"][21]["duration"] = 9.0
-        P["tasks"][12]["notes"] = bi("Re-estimated after soil report.|Reestimado tras el estudio de suelos.")
-        P["tasks"][21]["deadline"] = (date.today() + timedelta(days=45)).isoformat()
+    for t in P["tasks"]:
+        n = t["name"]
+        if "Masonry walls" in n or "Muros de bloque" in n:
+            t["duration"] = 12.0
+            t["notes"] = bi("Re-estimated after soil report: extra block course.|"
+                            "Reestimado tras el estudio de suelos: hilada adicional.")
+        if "Plaster" in n or "Repello" in n:
+            t["duration"] = 9.0
+            t["deadline"] = (date.today() + timedelta(days=45)).isoformat()
     return P
-
-QTO_MAP = {
- "mo_ayudante":("Helper|Ayudante","jornal",330,"w"), "mo_albanil":("Mason|Albañil","jornal",460,"w"),
- "mo_maestro":("Foreman|Maestro de obra","jornal",620,"w"), "mo_fierrero":("Ironworker|Fierrero","jornal",500,"w"),
- "mo_carpintero":("Carpenter|Carpintero","jornal",500,"w"), "mo_electricista":("Electrician|Electricista","jornal",540,"w"),
- "mo_plomero":("Plumber|Plomero","jornal",520,"w"), "mo_pintor":("Painter|Pintor","jornal",430,"w"),
- "eq_mezcladora":("Mixer|Mezcladora","día",450,"w"), "eq_vibrador":("Vibrator|Vibrador","día",400,"w"),
- "eq_compactadora":("Compactor|Compactadora","día",650,"w"), "eq_andamio":("Scaffold|Andamio","día",120,"w"),
- "eq_retro":("Excavator|Retroexcavadora","hora",1500,"w"),
- "cem_gris_425":("Cement 42.5 kg|Cemento 42.5 kg","saco",228,"m"), "arena":("River sand|Arena de río","m³",500,"m"),
- "grava_34":("Gravel 3/4|Grava 3/4","m³",620,"m"), "rafaga":("Select fill|Ráfaga","m³",450,"m"),
- "agua":("Water|Agua","m³",60,"m"), "acero_kg":("Rebar|Acero de refuerzo","kg",47.5,"m"),
- "alambre_amarre":("Tie wire|Alambre de amarre","lb",38,"m"), "bloque15":("Block 15 cm|Bloque 15 cm","u",26,"m"),
- "bloque10":("Block 10 cm|Bloque 10 cm","u",21,"m"), "madera_pino":("Pine lumber|Madera de pino","pt",24,"m"),
- "clavos_25":("Nails 2.5|Clavos 2.5","lb",32,"m"), "clavos_3":("Nails 3|Clavos 3","lb",30,"m"),
- "lamina_g26_12":("Roofing sheet 12'|Lámina 12 pies","pieza",352,"m"),
- "tornillo_lamina":("Roofing screw|Tornillo de lámina","u",4,"m"),
- "ceramica_piso":("Floor tile box|Caja de cerámica","caja",295,"m"),
- "pega_ceramica":("Tile adhesive|Pega cerámica","saco",150,"m"), "grout":("Grout|Boquilla","kg",45,"m"),
- "pintura_latex":("Latex paint|Pintura látex","gal",465,"m"), "lija":("Sandpaper|Lija","u",12,"m"),
- "puerta_madera":("Wood door|Puerta de madera","u",2350,"m"), "bisagra":("Hinge|Bisagra","u",45,"m"),
- "cerradura":("Lock|Cerradura","u",385,"m"), "ventana_alum":("Aluminium window|Ventana de aluminio","m²",1650,"m"),
- "cable_thw12":("THW #12 cable|Cable THW #12","m",14,"m"), "conduit_pvc12":("Conduit 1/2|Conduit 1/2","tubo",28,"m"),
- "caja_rect":("Rectangular box|Caja rectangular","u",12,"m"), "tomacorriente":("Outlet|Tomacorriente","u",68,"m"),
- "interruptor":("Switch|Interruptor","u",55,"m"), "breaker_1x20":("Breaker 1x20|Breaker 1x20","u",145,"m"),
- "centro_carga":("Load center|Centro de carga","u",520,"m"), "foco_led":("LED bulb|Foco LED","u",65,"m"),
- "pvc_san2":("PVC sanitary 2|PVC sanitario 2","tubo",135,"m"), "pvc_san4":("PVC sanitary 4|PVC sanitario 4","tubo",295,"m"),
- "pvc_pres12":("PVC pressure 1/2|PVC presión 1/2","tubo",92,"m"), "codo_pvc2":("Elbow 2|Codo 2","u",18,"m"),
- "codo_pvc12":("Elbow 1/2|Codo 1/2","u",8,"m"), "tee_pvc12":("Tee 1/2|Tee 1/2","u",12,"m"),
- "pega_pvc":("PVC glue|Pegamento PVC","u",185,"m"), "inodoro":("Toilet|Inodoro","u",1450,"m"),
- "lavamanos":("Sink|Lavamanos","u",1250,"m"), "lavatrastos":("Kitchen sink|Lavatrastos","u",1850,"m"),
- "llave_lav":("Faucet|Llave de lavamanos","u",450,"m"), "mezcl_ducha":("Shower mixer|Mezcladora de ducha","u",850,"m"),
- "registro":("Inspection box|Caja de registro","u",185,"m"), "tanque_1100":("Water tank 1100 L|Tanque 1100 L","u",1650,"m"),
- "plastico_negro":("Polyethylene|Polietileno negro","m²",12,"m"), "malla_electro":("Welded mesh|Malla electrosoldada","m²",88,"m"),
- "vigueta":("Prestressed joist|Vigueta","m",98,"m"), "bovedilla":("Vault block|Bovedilla","u",36,"m"),
- "viaje_acarreo":("Haul trip 6 m³|Viaje de acarreo 6 m³","viaje",1500,"m"),
-}
 
 def import_qto(text, sequential=True):
     d = json.loads(text)
@@ -915,21 +1066,17 @@ def import_qto(text, sequential=True):
                           "Importado de QTO Honduras. Duraciones = cantidad ÷ rendimiento diario.")
     rmap = {}
     def res(rid):
-        if rid in rmap: return rmap[rid]
-        e = QTO_MAP.get(rid)
-        if not e: return None
-        if e[3] == "w":
-            per_h = e[2] / 8.0 if e[1] != "hora" else e[2]
-            r = mk_res(P, bi(e[0]), "work", round(per_h, 2), 400, tr("Labor"))
-        else:
-            r = mk_res(P, bi(e[0]), "material", e[2], 0, tr("Materials"), e[1])
-        P["resources"].append(r); rmap[rid] = r; return r
+        k = QTO_LOOKUP.get(rid)
+        if not k: return None
+        if k in rmap: return rmap[k]
+        e = POOL[k]
+        r = mk_res(P, bi(e[0] + "|" + e[1]), e[2], e[3], e[4], tr(e[5]), e[6])
+        P["resources"].append(r); rmap[k] = r; return r
     prev_last = None
     for ch in chs:
         items = ch.get("items") or []
         if not items: continue
-        head = mk_task(P, str(ch.get("nombre") or "Chapter"), 0, 1)
-        P["tasks"].append(head); last = None
+        P["tasks"].append(mk_task(P, str(ch.get("nombre") or "Chapter"), 0, 1)); last = None
         for it in items:
             apu = it.get("apu") or {}
             qty = float(pnum(it.get("cantidad"), 1) or 1)
@@ -950,7 +1097,8 @@ def import_qto(text, sequential=True):
                 if r: P["assignments"].append(mk_asg(P, t["uid"], r["uid"], float(n) * 100))
             for eid, c in (apu.get("eq") or []):
                 r = res(eid)
-                if r: P["assignments"].append(mk_asg(P, t["uid"], r["uid"], round(float(c) * qty * 100 / max(days, 1), 1)))
+                if r: P["assignments"].append(mk_asg(P, t["uid"], r["uid"],
+                                                    round(float(c) * qty * 100 / max(days, 1), 1)))
             if it.get("override") is not None:
                 t["fixed_cost"] = round(float(pnum(it["override"], 0) or 0) * qty, 2)
         prev_last = last or prev_last
@@ -2642,6 +2790,8 @@ class SettingsView(ttk.Frame):
 # ------------------------------------------------------------------ app
 FILTERS = ["All tasks","Critical","Milestones","Summary tasks","Incomplete","Completed","Overdue",
            "Due in 7 days","Overallocated","Manual","Has notes","Has deadline"]
+CATS = ("Buildings","Structure & civil","Site & infrastructure","Roofing & envelope",
+        "Finishes & remodel","MEP & energy","Specialty")
 
 class App:
     def __init__(self, root):
@@ -2706,7 +2856,7 @@ class App:
         fm = tk.Menu(m, tearoff=0)
         tm = tk.Menu(fm, tearoff=0); cats = {}
         for k,(cat,_,_) in TEMPLATES.items(): cats.setdefault(cat,[]).append(k)
-        for cat in ("Construction","Engineering","Software","Business","Personal"):
+        for cat in CATS:
             sub = tk.Menu(tm, tearoff=0)
             for k in cats.get(cat,[]): add(sub,k,lambda x=k: self.new_project(x))
             tm.add_cascade(label=tr(cat),menu=sub)
@@ -2954,7 +3104,7 @@ class App:
             if not nm: continue
             rr = next((r for r in self.P["resources"] if nm.lower() in r["name"].lower()),None)
             if rr is None:
-                rr = mk_res(self.P,nm.title(),"work",0,100,tr("Team") if LANG=="en" else "Equipo")
+                rr = mk_res(self.P,nm.title(),"work",0,100,tr("Labor"))
                 self.P["resources"].append(rr)
             asg.append((rr,un)); s = s.replace("@"+seg," ")
         ms = "!" in s; s = s.replace("!"," ")
@@ -3371,11 +3521,13 @@ class App:
         info("Quick-add syntax", bi(
  "Type a task and press Enter:\n\n  Excavate footings 4d after 3,5FS+2d @Mason 200% @Excavator p:30\n\n"
  "  4d / 2w        duration (days / working weeks)\n  after 3,5SS+2  predecessors by row ID, type FS/SS/FF/SF, lag ±days\n"
- "  @Name 150%     assign resource (created if missing)\n  p:30           percent complete\n  !              milestone\n\n"
+ "  @Name 150%     crew size % or material quantity (resource created if missing)\n"
+ "  p:30           percent complete\n  !              milestone\n\n"
  "Everything else becomes the task name. Templates: File → New from template.|"+
  "Escriba una tarea y presione Enter:\n\n  Excavar zapatas 4d después de 3,5FS+2d @Albañil 200% @Retroexcavadora p:30\n\n"
  "  4d / 2sem      duración (días / semanas laborales)\n  después de 3,5SS+2  predecesoras por ID de fila, tipo FS/SS/FF/SF, desfase ±días\n"
- "  @Nombre 150%   asigna recurso (se crea si no existe)\n  p:30           porcentaje de avance\n  !              hito\n\n"
+ "  @Nombre 150%   cuadrilla en % o cantidad de material (se crea el recurso si no existe)\n"
+ "  p:30           porcentaje de avance\n  !              hito\n\n"
  "Lo demás será el nombre de la tarea. Plantillas: Archivo → Nuevo desde plantilla."))
     def help_keys(self):
         info("Shortcuts & calculation notes", bi(
@@ -3387,7 +3539,8 @@ class App:
  "CPM forward/backward pass over the working calendar (weekends, holidays, hours/day).\n"
  "Finish dates are inclusive; FS successors of milestones start the same day; lag is in working days.\n"
  "Critical = total float ≤ threshold. EV/AC default to cost × % complete unless actuals are entered.\n"
- "Leveling is a priority-based heuristic. QTO import: duration = quantity ÷ crew daily output.|"+
+ "Crew rates = jornal ÷ 8 h; equipment day rental ÷ 8 h. Materials are total quantities per task.\n"
+ "QTO import: duration = quantity ÷ crew daily output (rendimiento).|"+
  "Ctrl+N/O/S nuevo/abrir/guardar · Ctrl+Z/Y deshacer/rehacer · Ins nueva tarea · Supr eliminar · Enter/F2 información\n"
  "Alt+←/→ quitar/sangrar · Alt+↑/↓ mover · Ctrl+L/U vincular/desvincular · Ctrl+C/V copiar/pegar tareas\n"
  "Ctrl+F buscar · F5 recalcular · Ctrl+rueda zoom\n"
@@ -3396,12 +3549,13 @@ class App:
  "CPM con pasada hacia adelante y atrás sobre el calendario laboral (fines de semana, feriados, horas/día).\n"
  "Fechas de fin inclusivas; el sucesor FS de un hito inicia el mismo día; el desfase es en días laborales.\n"
  "Crítica = holgura total ≤ umbral. VG/CR por defecto = costo × % avance salvo que se registren reales.\n"
- "La nivelación es heurística por prioridad. Importación QTO: duración = cantidad ÷ rendimiento diario."))
+ "Tarifas de cuadrilla = jornal ÷ 8 h; alquiler de equipo por día ÷ 8 h. Materiales = cantidad total por tarea.\n"
+ "Importación QTO: duración = cantidad ÷ rendimiento diario de la cuadrilla."))
     def about(self):
         info("About", f"{APP_NAME} {VERSION}\n\n" + bi(
- "Gantt scheduling · resources · baselines · earned value\nMS Project XML / CSV / QTO interop · PDF · network calendars & FX|"
- "Cronograma Gantt · recursos · líneas base · valor ganado\nInteroperabilidad MS Project XML / CSV / QTO · PDF · calendarios y TC en red")
- + f"\n\n{DATA_DIR}\n{len(TEMPLATES)} " + bi("templates|plantillas")
+ "Construction scheduling · crews & materials · baselines · earned value\nMS Project XML / CSV / QTO interop · PDF · network calendars & FX|"
+ "Cronograma de construcción · cuadrillas y materiales · líneas base · valor ganado\nInteroperabilidad MS Project XML / CSV / QTO · PDF · calendarios y TC en red")
+ + f"\n\n{DATA_DIR}\n{len(TEMPLATES)} " + bi("construction templates|plantillas de construcción")
  + "\npyinstaller --onefile --noconsole --name ProjectDesk projectdesk.py")
     def tk_error(self,exc,val,tb):
         log("Tk error:","".join(traceback.format_exception(exc,val,tb)))
